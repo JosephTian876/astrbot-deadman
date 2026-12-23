@@ -93,6 +93,50 @@ def _ps_single_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+_WIN_SCHTASKS_STATUS_KEYS = frozenset({"status", "模式", "状态", "狀態"})
+_WIN_SCHTASKS_NEXT_RUN_KEYS = frozenset({"next run time", "下次运行时间", "下次執行時間"})
+_WIN_SCHTASKS_LAST_RUN_KEYS = frozenset({"last run time", "上次运行时间", "上次執行時間"})
+_WIN_SCHTASKS_STATUS_MAP: Mapping[str, str] = {
+    "ready": "Ready",
+    "running": "Running",
+    "disabled": "Disabled",
+    "queued": "Queued",
+    "就绪": "Ready",
+    "就緒": "Ready",
+    "正在运行": "Running",
+    "正在執行": "Running",
+    "已禁用": "Disabled",
+    "已停用": "Disabled",
+    "排队": "Queued",
+    "排隊": "Queued",
+}
+
+
+def _parse_schtasks_list_output(stdout: str, entry: Dict[str, Any]) -> bool:
+    """Parse `schtasks /Query /FO LIST /V` output into entry (EN + CJK locales).
+
+    Returns True when a recognized status field was parsed.
+    """
+    matched_status = False
+    for raw_line in (stdout or "").splitlines():
+        if ":" not in raw_line:
+            continue
+        key, val = raw_line.split(":", 1)
+        k = key.strip().lower()
+        v = val.strip()
+        if k in _WIN_SCHTASKS_STATUS_KEYS and v:
+            normalized = _WIN_SCHTASKS_STATUS_MAP.get(v.lower())
+            entry["status"] = (
+                normalized if normalized is not None else _WIN_SCHTASKS_STATUS_MAP.get(v, v)
+            )
+            matched_status = True
+        elif k in _WIN_SCHTASKS_NEXT_RUN_KEYS and v:
+            entry["next_run"] = v
+        elif k in _WIN_SCHTASKS_LAST_RUN_KEYS and v:
+            entry["last_run"] = v
+    return matched_status
+
+
 class WindowsTaskSchedulerProvider(SchedulerProvider):
     """Windows Task Scheduler provider using PowerShell ScheduledTasks & schtasks."""
 
@@ -208,6 +252,44 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
         ]
         return "\n".join(lines)
 
+    def _inspect_via_powershell(self, task_name: str, entry: Dict[str, Any]) -> None:
+        """Locale-independent PowerShell fallback for non-EN/CJK Windows locales."""
+        ps = self._which("powershell.exe") or self._which("powershell")
+        if not ps:
+            return
+        script = (
+            f"$t = Get-ScheduledTask -TaskName {_ps_single_quote(task_name)} -ErrorAction Stop; "
+            f"$i = Get-ScheduledTaskInfo -TaskName {_ps_single_quote(task_name)} "
+            "-ErrorAction SilentlyContinue; "
+            "$obj = [ordered]@{"
+            "state = $t.State.ToString(); "
+            "next_run = if ($i -and $i.NextRunTime) "
+            "{ $i.NextRunTime.ToString('yyyy/MM/dd H:mm:ss') } else { '' }; "
+            "last_run = if ($i -and $i.LastRunTime -and $i.LastRunTime.Year -gt 2000) "
+            "{ $i.LastRunTime.ToString('yyyy/MM/dd H:mm:ss') } else { '' }"
+            "}; "
+            "$obj | ConvertTo-Json -Compress"
+        )
+        try:
+            proc = self._run(
+                [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+                **self._subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                import json
+
+                parsed = json.loads(proc.stdout.strip())
+                if isinstance(parsed, Mapping):
+                    st = str(parsed.get("state") or "").strip()
+                    if st:
+                        entry["status"] = st
+                    if parsed.get("next_run"):
+                        entry["next_run"] = str(parsed["next_run"]).strip()
+                    if parsed.get("last_run"):
+                        entry["last_run"] = str(parsed["last_run"]).strip()
+        except Exception:
+            pass
+
     def inspect(self) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         schtasks = self._which("schtasks.exe") or self._which("schtasks") or "schtasks"
@@ -221,25 +303,32 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
                 "provider": self.name,
             }
             try:
+                kwargs = self._subprocess_kwargs()
                 proc = self._run(
                     [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
-                    **self._subprocess_kwargs(),
+                    **kwargs,
                 )
                 if proc.returncode == 0:
                     entry["exists"] = True
                     entry["status"] = "registered"
-                    for raw_line in (proc.stdout or "").splitlines():
-                        if ":" not in raw_line:
-                            continue
-                        key, val = raw_line.split(":", 1)
-                        k = key.strip().lower()
-                        v = val.strip()
-                        if k == "status":
-                            entry["status"] = v
-                        elif k == "next run time":
-                            entry["next_run"] = v
-                        elif k == "last run time":
-                            entry["last_run"] = v
+                    matched = _parse_schtasks_list_output(proc.stdout or "", entry)
+                    if (
+                        not matched
+                        and sys.platform.startswith("win")
+                        and self._run is subprocess.run
+                    ):
+                        # Under PYTHONUTF8=1 / pythonw.exe with CREATE_NO_WINDOW, schtasks.exe
+                        # writes localized labels using the Windows OEM console codepage.
+                        oem_kwargs = dict(kwargs)
+                        oem_kwargs["encoding"] = "oem"
+                        oem_proc = self._run(
+                            [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
+                            **oem_kwargs,
+                        )
+                        if oem_proc.returncode == 0:
+                            matched = _parse_schtasks_list_output(oem_proc.stdout or "", entry)
+                        if not matched:
+                            self._inspect_via_powershell(task_name, entry)
             except Exception as exc:
                 entry["status"] = f"error: {exc}"
             results.append(entry)

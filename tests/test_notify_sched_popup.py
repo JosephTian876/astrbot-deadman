@@ -1086,6 +1086,34 @@ def test_windows_task_scheduler_gbk_output_no_unicode_decode_error(
     assert "none present" in msg
 
 
+def test_windows_task_scheduler_chinese_localized_schtasks_inspect() -> None:
+    """Localized Chinese schtasks output normalizes status to canonical 'Ready'."""
+
+    def fake_zh_run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if "/Query" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "文件夹: \\\n"
+                    "任务名: \\AstrBotDeadmanTick\n"
+                    "下次运行时间: 2026/05/01 04:15:00\n"
+                    "模式: 就绪\n"
+                    "上次运行时间: 2026/05/01 04:00:00\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    win = WindowsTaskSchedulerProvider(run_fn=fake_zh_run, which_fn=lambda b: b)
+    inspected = win.inspect()
+    assert len(inspected) == 2
+    assert all(item["exists"] is True and item["status"] == "Ready" for item in inspected)
+    assert inspected[0]["next_run"] == "2026/05/01 04:15:00"
+    assert inspected[0]["last_run"] == "2026/05/01 04:00:00"
+
+
 def test_daemon_scheduler_and_auto_detection(tmp_path: Path) -> None:
     pid_file = tmp_path / "daemon.pid"
     pid_file.write_text(str(os.getpid()), encoding="utf-8")
