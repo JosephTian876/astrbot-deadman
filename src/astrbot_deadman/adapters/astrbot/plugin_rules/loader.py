@@ -17,6 +17,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from astrbot_deadman.core.runtime import bundle_asset_path, is_frozen
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SCHEMA_VERSION = 1
@@ -506,8 +508,20 @@ class PluginRuleRegistry:
         return loaded
 
     def load_builtins(self) -> int:
-        """Load all built-in declarative JSON rules packaged via ``importlib.resources``."""
+        """Load all built-in declarative JSON rules packaged with astrbot-deadman."""
         loaded = 0
+        if is_frozen():
+            frozen_rules_dir = bundle_asset_path("adapters", "astrbot", "plugin_rules")
+            if frozen_rules_dir.is_dir():
+                for json_path in sorted(frozen_rules_dir.glob("*.json")):
+                    if not json_path.is_file():
+                        continue
+                    raw_text = json_path.read_text(encoding="utf-8-sig")
+                    self.load_json_text(raw_text, source=f"builtin:{json_path.name}")
+                    loaded += 1
+                if loaded > 0:
+                    return loaded
+
         pkg_root = resources.files(_BUILTIN_RULES_PACKAGE)
         entries = sorted(
             (entry for entry in pkg_root.iterdir() if entry.name.endswith(".json")),

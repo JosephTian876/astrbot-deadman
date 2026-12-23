@@ -20,10 +20,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from astrbot_deadman.core.interfaces import PopupProvider
 from astrbot_deadman.core.models import NotifyEvent, PopupOutcome
+from astrbot_deadman.core.runtime import bundle_asset_path, is_frozen
 
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
-TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+TEMPLATES_DIR = bundle_asset_path("templates")
 
 EXIT_CODE_TO_OUTCOME: Dict[int, PopupOutcome] = {
     0: "cancel",
@@ -60,8 +61,9 @@ class WindowsWpfPopupProvider(PopupProvider):
         run_fn: Optional[RunFn] = None,
         which_fn: Callable[[str], Optional[str]] = shutil.which,
     ) -> None:
-        self.script_path = script_path or (TEMPLATES_DIR / "popup_confirm.ps1")
-        self.vbs_launcher_path = vbs_launcher_path or (TEMPLATES_DIR / "launch_popup.vbs")
+        base_templates = bundle_asset_path("templates") if is_frozen() else TEMPLATES_DIR
+        self.script_path = script_path or (base_templates / "popup_confirm.ps1")
+        self.vbs_launcher_path = vbs_launcher_path or (base_templates / "launch_popup.vbs")
         self.use_vbs_launcher = bool(use_vbs_launcher)
         self._run = run_fn or subprocess.run
         self._which = which_fn

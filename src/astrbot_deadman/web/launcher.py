@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from astrbot_deadman import APP_NAME
 from astrbot_deadman.core.config import DeadmanConfig, load_config
+from astrbot_deadman.core.runtime import detached_subprocess_env, is_frozen, runtime_base_dir
 from astrbot_deadman.web.server import CONSOLE_SERVER_META_FILENAME
 
 
@@ -285,14 +286,22 @@ def build_server_command(
     python_exe: Optional[str] = None,
     platform_name: Optional[str] = None,
 ) -> List[str]:
-    """Build the argv command to launch ``astrbot_deadman.web.server``."""
+    """Build the argv command to launch the Web Console server.
+
+    - Frozen binary (PyInstaller): runs ``<exe> console --foreground ...`` directly.
+    - Unfrozen Python: runs ``<pythonw|python> -m astrbot_deadman.web.server ...``.
+    """
     plat = (platform_name or sys.platform).lower()
-    exe = (
-        _preferred_windows_python(python_exe)
-        if plat.startswith("win")
-        else (python_exe or sys.executable)
-    )
-    cmd = [exe, "-m", "astrbot_deadman.web.server"]
+    if is_frozen():
+        exe = str(python_exe) if python_exe else str(Path(sys.executable).resolve())
+        cmd = [exe, "console", "--foreground"]
+    else:
+        exe = (
+            _preferred_windows_python(python_exe)
+            if plat.startswith("win")
+            else (python_exe or sys.executable)
+        )
+        cmd = [exe, "-m", "astrbot_deadman.web.server"]
     if config_path is not None:
         cmd.extend(["--config", str(config_path)])
     if host:
@@ -325,7 +334,8 @@ def spawn_detached_server(
         python_exe=python_exe,
         platform_name=plat,
     )
-    cwd = str(cfg.base_dir) if cfg.base_dir is not None else str(Path.cwd())
+    cwd = str(cfg.base_dir) if cfg.base_dir is not None else str(runtime_base_dir())
+    child_env = detached_subprocess_env()
     log_path = cfg.resolve_path(cfg.state_dir) / "console_server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -341,6 +351,7 @@ def spawn_detached_server(
                 proc = popen_fn(
                     cmd,
                     cwd=cwd,
+                    env=child_env,
                     stdin=subprocess.DEVNULL,
                     stdout=log_fh,
                     stderr=log_fh,
@@ -352,6 +363,7 @@ def spawn_detached_server(
                 proc = popen_fn(
                     cmd,
                     cwd=cwd,
+                    env=child_env,
                     stdin=subprocess.DEVNULL,
                     stdout=log_fh,
                     stderr=log_fh,
@@ -363,6 +375,7 @@ def spawn_detached_server(
         proc = popen_fn(
             cmd,
             cwd=cwd,
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
@@ -477,11 +490,21 @@ def launch_console(
     port: Optional[int] = None,
     no_browser: bool = False,
     demo_mode: bool = False,
-    startup_timeout: float = 10.0,
+    startup_timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Start (or reuse) a detached Web Console server and optionally open the browser."""
-    resolved = Path(config_path).expanduser().resolve() if config_path is not None else None
+    if config_path is not None:
+        resolved: Optional[Path] = Path(config_path).expanduser().resolve()
+    elif is_frozen():
+        resolved = (runtime_base_dir() / "config.json").resolve()
+    else:
+        resolved = None
     cfg = load_config(resolved, missing_ok=True)
+    effective_timeout = (
+        float(startup_timeout)
+        if startup_timeout is not None
+        else (25.0 if is_frozen() else 10.0)
+    )
 
     target_host = (host or cfg.web.bind_host or "127.0.0.1").strip()
     target_port = int(port if port is not None else cfg.web.port)
@@ -514,7 +537,7 @@ def launch_console(
             port=target_port,
             demo_mode=demo_mode,
         )
-        deadline = time.monotonic() + max(2.0, float(startup_timeout))
+        deadline = time.monotonic() + max(2.0, effective_timeout)
         while time.monotonic() < deadline:
             meta = read_console_metadata(cfg)
             probe_port = (

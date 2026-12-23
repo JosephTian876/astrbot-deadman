@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from astrbot_deadman.core.interfaces import SchedulerProvider
+from astrbot_deadman.core.runtime import build_self_command
 
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -69,11 +70,23 @@ def _extract_runtime_options(
     return python_exe, config_path, workdir, tick_minutes, backup_time
 
 
-def _build_cli_args(subcommand: str, config_path: Optional[str]) -> List[str]:
-    args = ["-m", "astrbot_deadman", subcommand]
+def _build_scheduled_command(
+    subcommand: str,
+    config_path: Optional[str],
+    *,
+    python_exe: Optional[str] = None,
+    background: bool = False,
+    platform_name: Optional[str] = None,
+) -> List[str]:
+    cli_args = [subcommand]
     if config_path:
-        args.extend(["--config", config_path])
-    return args
+        cli_args.extend(["--config", config_path])
+    return build_self_command(
+        cli_args,
+        background=background,
+        python_exe=python_exe,
+        platform_name=platform_name,
+    )
 
 
 def _ps_single_quote(value: str) -> str:
@@ -141,8 +154,23 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             default_tick_minutes=self.tick_interval_minutes,
             default_backup_time=self.backup_time,
         )
-        tick_args = subprocess.list2cmdline(_build_cli_args("tick", config_path))
-        backup_args = subprocess.list2cmdline(_build_cli_args("backup-sync", config_path))
+        tick_cmd = _build_scheduled_command(
+            "tick",
+            config_path,
+            python_exe=python_exe,
+            background=True,
+            platform_name="win32",
+        )
+        backup_cmd = _build_scheduled_command(
+            "backup-sync",
+            config_path,
+            python_exe=python_exe,
+            background=True,
+            platform_name="win32",
+        )
+        exec_bin = tick_cmd[0]
+        tick_args = subprocess.list2cmdline(tick_cmd[1:])
+        backup_args = subprocess.list2cmdline(backup_cmd[1:])
         wd_clause = f" -WorkingDirectory {_ps_single_quote(workdir)}" if workdir else ""
 
         lines = [
@@ -154,7 +182,7 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             ),
             (
                 f"$tickAction = New-ScheduledTaskAction "
-                f"-Execute {_ps_single_quote(python_exe)} "
+                f"-Execute {_ps_single_quote(exec_bin)} "
                 f"-Argument {_ps_single_quote(tick_args)}{wd_clause}"
             ),
             (
@@ -168,7 +196,7 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             ),
             (
                 f"$backupAction = New-ScheduledTaskAction "
-                f"-Execute {_ps_single_quote(python_exe)} "
+                f"-Execute {_ps_single_quote(exec_bin)} "
                 f"-Argument {_ps_single_quote(backup_args)}{wd_clause}"
             ),
             f"$backupTrigger = New-ScheduledTaskTrigger -Daily -At {_ps_single_quote(backup_time)}",
@@ -318,10 +346,16 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
         )
         hour, minute = _parse_hhmm(backup_time)
         tick_exec = " ".join(
-            shlex.quote(p) for p in [python_exe, *_build_cli_args("tick", config_path)]
+            shlex.quote(p)
+            for p in _build_scheduled_command(
+                "tick", config_path, python_exe=python_exe, platform_name="linux"
+            )
         )
         backup_exec = " ".join(
-            shlex.quote(p) for p in [python_exe, *_build_cli_args("backup-sync", config_path)]
+            shlex.quote(p)
+            for p in _build_scheduled_command(
+                "backup-sync", config_path, python_exe=python_exe, platform_name="linux"
+            )
         )
         wd_line = f"WorkingDirectory={workdir}\n" if workdir else ""
 
@@ -566,10 +600,16 @@ class CronSchedulerProvider(SchedulerProvider):
         )
         hour, minute = _parse_hhmm(backup_time)
         tick_cmd = " ".join(
-            shlex.quote(p) for p in [python_exe, *_build_cli_args("tick", config_path)]
+            shlex.quote(p)
+            for p in _build_scheduled_command(
+                "tick", config_path, python_exe=python_exe, platform_name="linux"
+            )
         )
         backup_cmd = " ".join(
-            shlex.quote(p) for p in [python_exe, *_build_cli_args("backup-sync", config_path)]
+            shlex.quote(p)
+            for p in _build_scheduled_command(
+                "backup-sync", config_path, python_exe=python_exe, platform_name="linux"
+            )
         )
         if workdir:
             cd_prefix = f"cd {shlex.quote(workdir)} && "
@@ -744,13 +784,17 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
 
         tick_dict: Dict[str, Any] = {
             "Label": tick_label,
-            "ProgramArguments": [python_exe, *_build_cli_args("tick", config_path)],
+            "ProgramArguments": _build_scheduled_command(
+                "tick", config_path, python_exe=python_exe, platform_name="darwin"
+            ),
             "StartInterval": tick_minutes * 60,
             "RunAtLoad": True,
         }
         backup_dict: Dict[str, Any] = {
             "Label": backup_label,
-            "ProgramArguments": [python_exe, *_build_cli_args("backup-sync", config_path)],
+            "ProgramArguments": _build_scheduled_command(
+                "backup-sync", config_path, python_exe=python_exe, platform_name="darwin"
+            ),
             "StartCalendarInterval": {"Hour": hour, "Minute": minute},
             "RunAtLoad": False,
         }

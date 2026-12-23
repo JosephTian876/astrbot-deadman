@@ -71,11 +71,23 @@ Different continuity tools solve different problems. This factual comparison out
 
 ## 3-Minute Quickstart
 
+### 🚀 Windows Zero-Install One-Click Experience (No Python Required)
+
+> **Windows Beginner One-Click Quickstart: Download `astrbot-deadman-windows-x64.exe` from [Releases](https://github.com/JosephTian876/astrbot-deadman/releases/latest) and double-click to run (no Python installation required).**
+
+1. Download the single-file executable `astrbot-deadman-windows-x64.exe` from [**GitHub Releases**](https://github.com/JosephTian876/astrbot-deadman/releases/latest) (optionally verify its checksum against `SHA256SUMS.txt`).
+2. Drop `astrbot-deadman-windows-x64.exe` into any dedicated folder (e.g. `D:\astrbot-deadman\`) and **double-click** it—the detached background server starts silently and opens the bilingual Black-Box Web Console in a native desktop app window.
+3. **100% Portable**: `config.json`, `state/`, and `output/` live right next to the `.exe` (never hidden in `%TEMP%`). Every CLI subcommand also works directly (`.\astrbot-deadman-windows-x64.exe demo`, `status`, `discover`, `decrypt`, `tasks install`).
+
 ### 0. Explore Risk-Free in Demo Mode (30 Seconds)
 
 Want to inspect the entire workflow before configuring a GitHub token or touching any files?
 
 ```bash
+# Option A: Portable Windows EXE (no Python required)
+.\astrbot-deadman-windows-x64.exe demo
+
+# Option B: Cross-platform Python install
 pip install "astrbot-deadman[all]"
 astrbot-deadman demo
 ```

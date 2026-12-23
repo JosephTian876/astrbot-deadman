@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional, Sequence
 from astrbot_deadman import APP_NAME, __version__
 from astrbot_deadman.core.config import CLOUD_CHECK_INTERVALS, load_config
 from astrbot_deadman.core.controller import DeadmanController
+from astrbot_deadman.core.runtime import runtime_base_dir
 from astrbot_deadman.core.scheduler import create_scheduler_provider
 from astrbot_deadman.core.secret_store import create_default_secret_store
 from astrbot_deadman.crypto.aead import (
@@ -34,15 +35,13 @@ from astrbot_deadman.web.server import (
 )
 
 
-def _resolve_config_path(explicit: Optional[Path]) -> Optional[Path]:
+def _resolve_config_path(explicit: Optional[Path]) -> Path:
     if explicit is not None:
         return explicit.expanduser().resolve()
     env_cfg = os.environ.get("ASTRBOT_DEADMAN_CONFIG", "").strip()
     if env_cfg:
         return Path(env_cfg).expanduser().resolve()
-    default_local = Path.cwd() / "config.json"
-    if default_local.is_file():
-        return default_local.resolve()
+    default_local = runtime_base_dir() / "config.json"
     return default_local.resolve()
 
 
@@ -101,6 +100,8 @@ def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
             demo_mode=True if demo else None,
         )
         server.bind()
+        if server.is_headless_auth_required():
+            server.ensure_headless_auth_token()
         mode_tag = " [DEMO]" if server.demo_mode else ""
         print(f"{APP_NAME} Web Console{mode_tag} serving at {server.base_url}/", flush=True)
         server.serve_forever()
@@ -480,7 +481,7 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
     sched_cfg: Dict[str, Any] = {
         "python_exe": sys.executable,
         "config_path": str(cfg_path) if cfg_path else None,
-        "workdir": str(cfg.base_dir) if cfg.base_dir else str(Path.cwd()),
+        "workdir": str(cfg.base_dir) if cfg.base_dir else str(runtime_base_dir()),
     }
 
     action = args.task_action
@@ -801,8 +802,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     cmd = args.command
     if not cmd:
-        parser.print_help()
-        return 0
+        # Zero-argument invocation (e.g. double-clicking the standalone Windows .exe)
+        # defaults cleanly to launching the Black-Box Web Console.
+        args.host = None
+        args.port = None
+        args.no_browser = False
+        args.foreground = False
+        args.demo = False
+        args.stop = False
+        args.status = False
+        cmd = "console"
 
     try:
         if cmd == "console":

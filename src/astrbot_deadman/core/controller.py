@@ -80,6 +80,7 @@ from astrbot_deadman.core.models import (
 )
 from astrbot_deadman.core.notifier import NotificationHub
 from astrbot_deadman.core.popup import create_popup_provider
+from astrbot_deadman.core.runtime import bundle_asset_path
 from astrbot_deadman.core.secret_store import create_default_secret_store
 from astrbot_deadman.core.state import StateStore
 
@@ -291,7 +292,7 @@ def _delete_files_fail_closed(paths: Iterable[Path]) -> List[Path]:
 
 
 def _standalone_decrypt_source_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "crypto" / STANDALONE_DECRYPT_FILENAME
+    return bundle_asset_path("crypto", STANDALONE_DECRYPT_FILENAME)
 
 
 def _create_default_cipher() -> ArchiveCipher:

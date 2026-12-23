@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from astrbot_deadman.core.models import PLUGIN_POLICIES, PluginPolicy
+from astrbot_deadman.core.runtime import is_frozen, runtime_base_dir
 
 logger = logging.getLogger(__name__)
 
@@ -1192,7 +1193,7 @@ def resolve_path(
     candidate = Path(rel_or_abs).expanduser()
     if candidate.is_absolute():
         return candidate.resolve()
-    anchor = Path(base_dir).expanduser() if base_dir is not None else Path.cwd()
+    anchor = Path(base_dir).expanduser() if base_dir is not None else runtime_base_dir()
     return (anchor / candidate).resolve()
 
 
@@ -1318,6 +1319,8 @@ def load_config(
             merged = _deep_merge(merged, file_data)
         elif not missing_ok:
             raise FileNotFoundError(f"Config file not found: {cfg_file}")
+    elif resolved_base is None and is_frozen():
+        resolved_base = runtime_base_dir()
 
     effective_env = env if env is not None else os.environ
     env_overlay = _extract_env_overrides(effective_env)

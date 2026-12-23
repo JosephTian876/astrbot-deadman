@@ -57,6 +57,7 @@ from astrbot_deadman.core.models import (
     format_utc_datetime,
     utc_now,
 )
+from astrbot_deadman.core.runtime import bundle_asset_path
 from astrbot_deadman.core.secret_store import create_default_secret_store
 from astrbot_deadman.crypto.aead import StreamingAeadCipher, inspect_envelope, is_encrypted_envelope
 
@@ -1679,9 +1680,7 @@ class FolderAdapter(ArchiveAdapter):
                 cipher = self._get_cipher()
                 cipher.encrypt_file(plain_zip_path, final_archive_path, passphrase)
 
-                standalone_src = (
-                    Path(__file__).resolve().parent.parent / "crypto" / "standalone_decrypt.py"
-                )
+                standalone_src = bundle_asset_path("crypto", "standalone_decrypt.py")
                 if standalone_src.is_file():
                     decrypt_script_path = output_path / "decrypt_archive.py"
                     shutil.copyfile(standalone_src, decrypt_script_path)

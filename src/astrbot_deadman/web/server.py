@@ -82,6 +82,7 @@ from astrbot_deadman.core.notifier import (
     SUPPORTED_WEBHOOK_PROVIDERS,
     UniversalWebhookChannel,
 )
+from astrbot_deadman.core.runtime import bundle_asset_path, is_frozen, runtime_base_dir
 from astrbot_deadman.core.scheduler import create_scheduler_provider
 from astrbot_deadman.core.secret_store import create_default_secret_store, scrub_secret
 from astrbot_deadman.crypto.aead import assess_passphrase_strength
@@ -89,7 +90,7 @@ from astrbot_deadman.templates.workflow_renderer import render_deadman_workflow
 
 logger = logging.getLogger(__name__)
 
-UI_DIR = Path(__file__).resolve().parent / "ui"
+UI_DIR = bundle_asset_path("web", "ui")
 SESSION_COOKIE_NAME = "deadman_session"
 SESSION_TTL_SECONDS = 12 * 3600
 ONE_TIME_TOKEN_TTL_SECONDS = 300
@@ -582,9 +583,12 @@ def auto_detect_astrbot_candidates(cfg: DeadmanConfig) -> List[str]:
     if env_dir:
         _add(env_dir)
 
+    base_dir = runtime_base_dir()
     cwd = Path.cwd()
     home = Path.home()
     probes: List[Path] = [
+        base_dir / "data",
+        base_dir / "AstrBot" / "data",
         cwd / "data",
         cwd / "AstrBot" / "data",
         home / "AstrBot" / "data",
@@ -1989,7 +1993,11 @@ class DeadmanWebServer:
         ).strip() or "127.0.0.1"
         self._requested_port: int = int(port if port is not None else cfg.web.port)
         self.allowed_hosts: frozenset[str] = build_allowed_hosts(cfg, bind_host=self.bind_host)
-        self.ui_dir: Path = Path(ui_dir) if ui_dir is not None else UI_DIR
+        self.ui_dir: Path = (
+            Path(ui_dir)
+            if ui_dir is not None
+            else (bundle_asset_path("web", "ui") if is_frozen() else UI_DIR)
+        )
         self.write_meta_file: bool = bool(write_meta_file)
 
         self._github_transport = github_transport
@@ -3478,7 +3486,7 @@ class DeadmanWebServer:
         sched_cfg: Dict[str, Any] = {
             "python_exe": sys.executable,
             "config_path": str(self.config_path) if self.config_path else None,
-            "workdir": str(self.cfg.base_dir) if self.cfg.base_dir else str(Path.cwd()),
+            "workdir": str(self.cfg.base_dir) if self.cfg.base_dir else str(runtime_base_dir()),
         }
         if install:
             ok, detail = self.scheduler_provider.install(sched_cfg)

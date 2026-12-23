@@ -101,6 +101,7 @@ from astrbot_deadman.core.models import (
     format_utc_datetime,
     utc_now,
 )
+from astrbot_deadman.core.runtime import is_frozen
 
 logger = logging.getLogger(__name__)
 
@@ -1346,7 +1347,13 @@ def _discover_astrbot_python_candidates(
                 app_dir.parent / ".venv" / "bin" / "python",
             ]
         )
-    raw_candidates.append(Path(sys.executable))
+    if not is_frozen():
+        raw_candidates.append(Path(sys.executable))
+    else:
+        for host_py in ("python3", "python"):
+            found = shutil.which(host_py)
+            if found:
+                raw_candidates.append(Path(found))
 
     seen: Set[str] = set()
     ordered: List[Path] = []
@@ -1463,6 +1470,8 @@ def _run_sandbox_importer_subprocess(
     env["PYTHONIOENCODING"] = "utf-8"
 
     py_candidates = _discover_astrbot_python_candidates(app_dir, importer_root)
+    if not py_candidates:
+        return "skipped_no_python_interpreter", None
     last_skipped: Tuple[str, Optional[str]] = ("skipped_subprocess_error", None)
 
     for py_exe in py_candidates:

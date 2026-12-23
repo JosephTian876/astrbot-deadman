@@ -7,6 +7,8 @@ import secrets
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
+from astrbot_deadman.core.runtime import bundle_asset_path, is_frozen
+
 try:
     import yaml  # type: ignore[import-untyped]
 except ImportError:  # pragma: no cover - optional dependency
@@ -21,7 +23,7 @@ MAX_MOBILE_DESCRIPTION_LEN: int = 8
 PINNED_CHECKOUT_ACTION: str = (
     "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
 )
-DEFAULT_WORKFLOW_PATH: Path = Path(__file__).resolve().with_name("deadman-watch.yml")
+DEFAULT_WORKFLOW_PATH: Path = bundle_asset_path("templates", "deadman-watch.yml")
 
 ALLOWED_COMMIT_MESSAGES: Tuple[str, ...] = (
     "chore(deadman): cloud keepalive [skip ci]",
@@ -140,7 +142,12 @@ def estimate_monthly_actions_minutes(
 
 def load_default_workflow_template() -> str:
     """Load the bundled canonical deadman-watch.yml workflow template."""
-    return DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    path = (
+        bundle_asset_path("templates", "deadman-watch.yml")
+        if is_frozen()
+        else DEFAULT_WORKFLOW_PATH
+    )
+    return path.read_text(encoding="utf-8")
 
 
 def _get_on_section(parsed: Dict[str, Any]) -> Dict[str, Any]:

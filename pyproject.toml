@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astrbot-deadman"
-version = "1.0.0"
+version = "1.1.0"
 description = "Cross-platform dead-man's switch engine with pluggable sanitized archive adapters for AstrBot and generic folders."
 readme = "README.md"
 license = { text = "MIT" }
@@ -75,7 +75,7 @@ astrbot_deadman = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
-src = ["src", "tests", "scripts"]
+src = ["src", "tests", "scripts", "packaging"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]

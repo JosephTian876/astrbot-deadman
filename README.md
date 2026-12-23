@@ -71,11 +71,23 @@
 
 ## 3 分钟快速上手
 
+### 🚀 Windows 小白免安装一键体验（无需安装 Python）
+
+> **Windows 小白免安装一键体验：直接去 [Releases](https://github.com/JosephTian876/astrbot-deadman/releases/latest) 下载 `astrbot-deadman-windows-x64.exe` 双击即可运行（无需安装 Python）**
+
+1. 前往 [**GitHub Releases**](https://github.com/JosephTian876/astrbot-deadman/releases/latest) 下载单文件可执行程序 `astrbot-deadman-windows-x64.exe`（可选对照同页 `SHA256SUMS.txt` 校验哈希）。
+2. 将 `astrbot-deadman-windows-x64.exe` 放到任意固定文件夹（如 `D:\astrbot-deadman\`），**直接双击**即可自动拉起无黑框后台服务，并以独立桌面窗口打开双语黑匣子 Web 控制台。
+3. **100% 绿色便携**：`config.json`、`state/`、`output/` 全部就地保存在 `.exe` 同级目录，不污染系统目录或 `%TEMP%`；命令行下同样支持全部子命令（例如 `.\astrbot-deadman-windows-x64.exe demo`、`status`、`discover`、`decrypt`、`tasks install`）。
+
 ### 0. 先体验零风险 Demo 模式（30 秒）
 
 不想先配置 GitHub Token 或动任何本地文件？直接用内建演练数据启动控制台体验全流程：
 
 ```bash
+# 方式 A：Windows 绿色版 EXE 直接运行
+.\astrbot-deadman-windows-x64.exe demo
+
+# 方式 B：Python / 跨平台环境安装后运行
 pip install "astrbot-deadman[all]"
 astrbot-deadman demo
 ```

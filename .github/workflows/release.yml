@@ -1,0 +1,222 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.0). Leave empty for dry-run build verification."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-python:
+    name: Build Python Wheel, SDist & Decryptor
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build & verification dependencies
+        run: |
+          python -m pip install --upgrade pip build wheel
+          python -m pip install -e ".[all,dev]"
+
+      - name: Verify lint, personal-leak audit & unit tests
+        run: |
+          ruff check src/ scripts/ tests/ packaging/
+          python scripts/check_no_personal_leaks.py
+          pytest -n auto
+
+      - name: Build wheel & source distribution
+        run: |
+          rm -rf dist
+          python -m build --outdir dist/
+          cp src/astrbot_deadman/crypto/standalone_decrypt.py dist/standalone_decrypt.py
+          ls -lh dist/
+
+      - name: Upload Python release artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: python-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/standalone_decrypt.py
+          if-no-files-found: error
+
+  build-windows-exe:
+    name: Build & Smoke-Test Windows Standalone EXE
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install runtime dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[all]" pyinstaller
+
+      - name: Build astrbot-deadman-windows-x64.exe
+        shell: pwsh
+        run: |
+          python packaging/build_exe.py --distpath dist-exe --workpath build-exe --clean
+
+      - name: Smoke-test standalone EXE with ZERO Python on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVersion = (Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $isolatedDir = Join-Path $env:RUNNER_TEMP 'astrbot-deadman-exe-smoke'
+          if (Test-Path $isolatedDir) { Remove-Item -Recurse -Force $isolatedDir }
+          New-Item -ItemType Directory -Path $isolatedDir | Out-Null
+          $exePath = Join-Path $isolatedDir 'astrbot-deadman-windows-x64.exe'
+          Copy-Item -Path 'dist-exe\astrbot-deadman-windows-x64.exe' -Destination $exePath
+
+          # Strip Python completely from PATH before invoking the frozen binary.
+          $cleanPath = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          $oldPath = $env:PATH
+          $env:PATH = $cleanPath
+          Push-Location $isolatedDir
+          try {
+            $verOut = (& $exePath --version | Out-String).Trim()
+            Write-Host "EXE --version: $verOut"
+            if ($verOut -ne "astrbot-deadman $expectedVersion") {
+              throw "Unexpected version output: '$verOut' (expected 'astrbot-deadman $expectedVersion')"
+            }
+
+            $launchRaw = & $exePath demo --port 18976 --no-browser --json | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "demo launch failed: $launchRaw" }
+            $launchObj = $launchRaw | ConvertFrom-Json
+            if (-not $launchObj.ok -or -not $launchObj.pid) {
+              throw "Invalid demo launch response: $launchRaw"
+            }
+
+            $health = Invoke-WebRequest -NoProxy -UseBasicParsing -Uri 'http://127.0.0.1:18976/health' -TimeoutSec 10
+            if ($health.StatusCode -ne 200) { throw "/health returned $($health.StatusCode)" }
+            $root = Invoke-WebRequest -NoProxy -UseBasicParsing -Uri 'http://127.0.0.1:18976/' -TimeoutSec 10
+            if ($root.StatusCode -ne 200) { throw "/ returned $($root.StatusCode)" }
+            foreach ($asset in @('styles.css', 'app.js', 'i18n.js')) {
+              $resp = Invoke-WebRequest -NoProxy -UseBasicParsing -Uri "http://127.0.0.1:18976/$asset" -TimeoutSec 10
+              if ($resp.StatusCode -ne 200) { throw "/$asset returned $($resp.StatusCode)" }
+            }
+            $boot = Invoke-RestMethod -NoProxy -Uri 'http://127.0.0.1:18976/api/bootstrap' -TimeoutSec 10
+            if (-not $boot.demo_mode) { throw "/api/bootstrap missing demo_mode=true" }
+
+            $stopRaw = & $exePath demo --port 18976 --stop --json | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "demo --stop failed: $stopRaw" }
+            $stopObj = $stopRaw | ConvertFrom-Json
+            if (-not $stopObj.ok -or -not $stopObj.stopped) {
+              throw "Console did not stop cleanly: $stopRaw"
+            }
+
+            $discRaw = & $exePath discover --adapter folder --path . --json | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "discover failed: $discRaw" }
+            $discObj = $discRaw | ConvertFrom-Json
+            if (-not $discObj.ok) { throw "discover returned ok=false: $discRaw" }
+            if (-not (Test-Path (Join-Path $isolatedDir 'state'))) {
+              throw "Expected portable state/ directory beside EXE"
+            }
+          } finally {
+            try { & $exePath demo --port 18976 --stop | Out-Null } catch {}
+            Pop-Location
+            $env:PATH = $oldPath
+          }
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-exe
+          path: dist-exe/astrbot-deadman-windows-x64.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-python, build-windows-exe]
+
+    steps:
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: release-assets
+
+      - name: Download Windows standalone EXE artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-exe
+          path: release-assets
+
+      - name: Verify all 4 release assets & generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          test -f astrbot-deadman-windows-x64.exe
+          test -f standalone_decrypt.py
+          ls -1 *.whl >/dev/null
+          ls -1 *.tar.gz >/dev/null
+          LC_ALL=C sha256sum astrbot-deadman-windows-x64.exe *.whl *.tar.gz standalone_decrypt.py > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAG=""
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            RELEASE_TAG="${INPUT_TAG}"
+          fi
+
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "No release tag specified (workflow_dispatch dry-run); skipping GitHub Release publish."
+            exit 0
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          cat <<'EOF' > "${NOTES_FILE}"
+          ## Release Assets
+
+          - **`astrbot-deadman-windows-x64.exe`** — Portable Windows standalone executable (zero Python required; drop into any folder and double-click to open the bilingual Black-Box Web Console).
+          - **`astrbot_deadman-*.whl` & `astrbot_deadman-*.tar.gz`** — Cross-platform Python packages (`pip install "astrbot-deadman[all]"`).
+          - **`standalone_decrypt.py`** — Zero-dependency offline decryptor for optional `ADME1` AEAD-encrypted continuity archives.
+          - **`SHA256SUMS.txt`** — Unified SHA-256 checksums for all release artifacts.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${RELEASE_TAG}" --notes-file "${NOTES_FILE}" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "astrbot-deadman ${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --generate-notes
+          fi
