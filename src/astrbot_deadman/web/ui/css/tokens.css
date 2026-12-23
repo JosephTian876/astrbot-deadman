@@ -94,7 +94,9 @@
   --surface-panel: #10131a;
   --surface-panel-elevated: #141822;
   --surface-panel-hover: #171c27;
+  --surface-active: #191f2d;
   --surface-inset: #090b10;
+  --accent-solid: #8aa3d4;
   --surface-well: #06070a;
   --surface-housing-top: #181c25;
   --surface-housing-bot: #0d1016;
@@ -260,6 +262,27 @@
   --fill-warn: rgba(240, 178, 60, 0.26);
   --fill-danger: rgba(238, 76, 76, 0.34);
 
+  /* Swiss/Braun Precision Lifeline Gauge Tokens */
+  --lifeline-well-bg: #07090d;
+  --lifeline-well-border: #202634;
+  --lifeline-well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.72), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+  --lifeline-safe-rail: rgba(52, 208, 127, 0.44);
+  --lifeline-safe-wash: rgba(52, 208, 127, 0.03);
+  --lifeline-warn-rail: #f0b23c;
+  --lifeline-warn-wash: rgba(240, 178, 60, 0.055);
+  --lifeline-warn-pin: rgba(240, 178, 60, 0.86);
+  --lifeline-grace-rail: #ee4c4c;
+  --lifeline-grace-wash: rgba(238, 76, 76, 0.085);
+  --lifeline-grace-hatch: rgba(238, 76, 76, 0.24);
+  --lifeline-grace-pin: rgba(238, 76, 76, 0.92);
+  --lifeline-elapsed-normal: linear-gradient(90deg, rgba(123, 155, 214, 0.1) 0%, rgba(154, 184, 236, 0.36) 100%);
+  --lifeline-elapsed-warn: linear-gradient(90deg, rgba(240, 178, 60, 0.14) 0%, rgba(240, 178, 60, 0.36) 100%);
+  --lifeline-elapsed-danger: linear-gradient(90deg, rgba(238, 76, 76, 0.18) 0%, rgba(238, 76, 76, 0.44) 100%);
+  --lifeline-tick-minor: rgba(255, 255, 255, 0.16);
+  --lifeline-tick-major: rgba(255, 255, 255, 0.42);
+  --lifeline-leader: rgba(255, 255, 255, 0.22);
+  --lifeline-needle-shadow: 0 0 8px rgba(244, 246, 250, 0.82), 0 0 2px rgba(244, 246, 250, 0.95);
+
   /* 3D Polycarbonate Safety Cover & Toggle Bat */
   --guard-stripe-red: rgba(232, 68, 68, 0.36);
   --guard-stripe-dark: rgba(14, 17, 24, 0.66);
@@ -341,7 +364,9 @@
   --surface-panel: #ffffff;
   --surface-panel-elevated: #ffffff;
   --surface-panel-hover: #f8f9fc;
+  --surface-active: #eef1f7;
   --surface-inset: #eef0f5;
+  --accent-solid: #232b3a;
   --surface-well: #e9ecf3;
   --surface-housing-top: #e2e6ee;
   --surface-housing-bot: #d2d7e2;
@@ -506,6 +531,27 @@
   --fill-normal: rgba(45, 66, 104, 0.16);
   --fill-warn: rgba(199, 125, 14, 0.24);
   --fill-danger: rgba(207, 46, 46, 0.26);
+
+  /* Swiss/Braun Precision Lifeline Gauge Tokens */
+  --lifeline-well-bg: #ebeff5;
+  --lifeline-well-border: #c5ccd9;
+  --lifeline-well-shadow: inset 0 1px 2px rgba(18, 22, 34, 0.11), inset 0 -1px 0 rgba(255, 255, 255, 0.88);
+  --lifeline-safe-rail: rgba(18, 153, 84, 0.5);
+  --lifeline-safe-wash: rgba(18, 153, 84, 0.035);
+  --lifeline-warn-rail: #d08510;
+  --lifeline-warn-wash: rgba(199, 125, 14, 0.065);
+  --lifeline-warn-pin: rgba(199, 125, 14, 0.84);
+  --lifeline-grace-rail: #cf2e2e;
+  --lifeline-grace-wash: rgba(207, 46, 46, 0.08);
+  --lifeline-grace-hatch: rgba(207, 46, 46, 0.2);
+  --lifeline-grace-pin: rgba(207, 46, 46, 0.88);
+  --lifeline-elapsed-normal: linear-gradient(90deg, rgba(37, 107, 214, 0.08) 0%, rgba(37, 107, 214, 0.28) 100%);
+  --lifeline-elapsed-warn: linear-gradient(90deg, rgba(199, 125, 14, 0.1) 0%, rgba(199, 125, 14, 0.32) 100%);
+  --lifeline-elapsed-danger: linear-gradient(90deg, rgba(207, 46, 46, 0.12) 0%, rgba(207, 46, 46, 0.36) 100%);
+  --lifeline-tick-minor: rgba(18, 22, 34, 0.18);
+  --lifeline-tick-major: rgba(18, 22, 34, 0.44);
+  --lifeline-leader: rgba(18, 22, 34, 0.24);
+  --lifeline-needle-shadow: 0 0 5px rgba(22, 26, 36, 0.32);
 
   /* 3D Polycarbonate Safety Cover & Toggle Bat */
   --guard-stripe-red: rgba(214, 42, 42, 0.36);

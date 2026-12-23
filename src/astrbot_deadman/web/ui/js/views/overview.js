@@ -411,16 +411,139 @@ function renderLivenessSignals(signals, actCfg) {
   });
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const CLEAN_HOUR_STEPS = [1, 2, 3, 4, 6, 8, 10, 12, 24, 48, 72, 96, 120, 168, 240, 360];
+
+function isCleanDivisor(total, step) {
+  if (!step || step <= 0) return false;
+  const rem = total % step;
+  return rem < 1e-6 || Math.abs(rem - step) < 1e-6;
+}
+
+function chooseVernierSteps(warnH, trigH) {
+  let best = 12;
+  let bestScore = -Infinity;
+  for (const step of CLEAN_HOUR_STEPS) {
+    const divs = trigH / step;
+    if (divs < 2.5 || divs > 12) continue;
+    let score = 0;
+    const divTrig = isCleanDivisor(trigH, step);
+    const divWarn = isCleanDivisor(warnH, step);
+    if (divTrig && divWarn) score += 100;
+    else if (divTrig) score += 55;
+    else if (divWarn) score += 20;
+    // Prefer 4..8 major divisions (Swiss watch bezel rhythm)
+    score -= Math.abs(divs - 6) * 6;
+    if (score > bestScore) {
+      bestScore = score;
+      best = step;
+    }
+  }
+  const majorDivs = trigH / best;
+  const minorPerMajor = majorDivs <= 6.5 ? 4 : majorDivs <= 9.5 ? 3 : 2;
+  return { majorStepH: best, minorStepH: best / minorPerMajor };
+}
+
+function computeLifelineGeometry(warnH, trigH, popupSec, graceMin) {
+  const naturalGraceH = Math.max(popupSec / 3600, graceMin / 60);
+  const naturalTailPct = (naturalGraceH / (trigH + naturalGraceH)) * 100;
+  // Reserve a generous 14%-22% visual grace tail so trigger label sits dead-center over its coral pin
+  const tailPct = clamp(naturalTailPct, 14, 22);
+  const mainSpanPct = 100 - tailPct;
+  const trigPct = mainSpanPct;
+  const warnPct = clamp((warnH / trigH) * mainSpanPct, 8, mainSpanPct - 6);
+  return {
+    tailPct,
+    mainSpanPct,
+    warnPct,
+    trigPct,
+    graceH: Math.max(naturalGraceH, 1 / 12),
+  };
+}
+
+function renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct) {
+  const svg = $('lifeline-scale-svg');
+  if (!svg) return;
+  const trackEl = $('lifeline-track');
+  const width = Math.max(240, Math.round((svg.clientWidth || (trackEl && trackEl.clientWidth) || 600)));
+  const height = 12;
+  const cacheKey = `${width}|${warnH}|${trigH}|${warnPct.toFixed(2)}|${trigPct.toFixed(2)}`;
+  if (svg.dataset.scaleKey === cacheKey) return;
+  svg.dataset.scaleKey = cacheKey;
+
+  clearEl(svg);
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
+  const pctToX = (pct) => {
+    if (pct <= 0) return 0.5;
+    if (pct >= 100) return width - 0.5;
+    return clamp(Math.round((pct / 100) * (width - 1)) + 0.5, 0.5, width - 0.5);
+  };
+
+  const addTick = (x, y2, cls, kind) => {
+    const line = document.createElementNS(SVG_NS, 'line');
+    line.setAttribute('x1', String(x));
+    line.setAttribute('x2', String(x));
+    line.setAttribute('y1', '0');
+    line.setAttribute('y2', String(y2));
+    line.setAttribute('class', cls);
+    if (kind) line.setAttribute('data-kind', kind);
+    svg.appendChild(line);
+  };
+
+  const milestoneXs = [pctToX(0), pctToX(warnPct), pctToX(trigPct), pctToX(100)];
+  const minClearPx = Math.max(3.5, width * 0.0075);
+  const nearMilestone = (x) => milestoneXs.some((mx) => Math.abs(x - mx) < minClearPx);
+
+  const { majorStepH, minorStepH } = chooseVernierSteps(warnH, trigH);
+  const majorXs = [];
+
+  // Regular major ticks across 0..trigH (excluding endpoints & milestones)
+  for (let h = majorStepH; h < trigH - 1e-6; h += majorStepH) {
+    const pct = (h / trigH) * trigPct;
+    const x = pctToX(pct);
+    if (nearMilestone(x)) continue;
+    majorXs.push(x);
+    addTick(x, 8.5, 'lifeline-tick lifeline-tick-major', 'major');
+  }
+
+  // Minor vernier ticks across 0..trigH
+  const nearMajor = (x) => majorXs.some((mx) => Math.abs(x - mx) < 2.2);
+  if (minorStepH > 0) {
+    for (let h = minorStepH; h < trigH - 1e-6; h += minorStepH) {
+      const pct = (h / trigH) * trigPct;
+      const x = pctToX(pct);
+      if (nearMilestone(x) || nearMajor(x)) continue;
+      addTick(x, 4.5, 'lifeline-tick lifeline-tick-minor', 'minor');
+    }
+  }
+
+  // Subtle vernier subdivisions inside the confirmation grace tail (trigPct..100%)
+  const tailPct = 100 - trigPct;
+  [0.33, 0.67].forEach((frac) => {
+    const x = pctToX(trigPct + tailPct * frac);
+    if (!nearMilestone(x)) {
+      addTick(x, 4.5, 'lifeline-tick lifeline-tick-minor', 'minor');
+    }
+  });
+
+  // Guaranteed dead-center milestone ticks
+  addTick(milestoneXs[0], 10.5, 'lifeline-tick lifeline-tick-major lifeline-tick-start', 'major');
+  addTick(milestoneXs[1], 11.5, 'lifeline-tick lifeline-tick-major lifeline-tick-warn', 'warn');
+  addTick(milestoneXs[2], 11.5, 'lifeline-tick lifeline-tick-major lifeline-tick-trigger', 'trigger');
+  addTick(milestoneXs[3], 10.5, 'lifeline-tick lifeline-tick-major lifeline-tick-end', 'end');
+}
+
 export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
-  const rulerLabels = document.querySelector('.ruler-labels');
-  const startLabel = document.querySelector('.ruler-lbl-start');
+  const header = $('lifeline-header');
+  const startLabel = $('ruler-start-label');
   const warnLabel = $('ruler-warn-label');
   const trigLabel = $('ruler-trigger-label');
-  const endLabel = document.querySelector('.ruler-lbl-end');
+  const endLabel = $('ruler-end-label');
 
   const popupShort = formatPopupShort(popupSec);
-  const containerW = rulerLabels ? rulerLabels.clientWidth : 0;
-  const isNarrow = (containerW > 0 && containerW < 460) || (containerW === 0 && window.innerWidth <= 520);
+  const containerW = header ? header.clientWidth : 0;
+  const isNarrow = (containerW > 0 && containerW < 440) || (containerW === 0 && window.innerWidth <= 480);
 
   if (warnLabel) warnLabel.textContent = t('overview.ruler_warn', { h: warnH });
   if (trigLabel) {
@@ -432,35 +555,41 @@ export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
   if (!warnLabel || !trigLabel) return;
 
   if (containerW <= 0) {
-    const safeTrigPct = isNarrow ? clamp(trigPct, 66, 70) : clamp(trigPct, 68, 78);
-    const safeWarnPct = clamp(warnPct, 18, safeTrigPct - 16);
-    warnLabel.style.left = `${safeWarnPct}%`;
+    warnLabel.style.left = `${warnPct.toFixed(2)}%`;
     warnLabel.style.transform = 'translateX(-50%)';
-    trigLabel.style.left = `${safeTrigPct}%`;
-    trigLabel.style.transform = 'translateX(-100%)';
+    trigLabel.style.left = `${trigPct.toFixed(2)}%`;
+    trigLabel.style.transform = 'translateX(-50%)';
     return;
   }
 
-  const gap = 12;
+  const gap = isNarrow ? 6 : 10;
   const wStart = startLabel ? startLabel.offsetWidth : 0;
   const wWarn = warnLabel.offsetWidth;
   const wTrig = trigLabel.offsetWidth;
   const wEnd = endLabel ? endLabel.offsetWidth : 0;
 
+  const warnCenterX = (warnPct / 100) * containerW;
+  const trigCenterX = (trigPct / 100) * containerW;
+
+  // Ideal dead-center alignment over each milestone pin, clamped safely against neighbors
   const maxTrigLeft = Math.max(0, containerW - wEnd - gap - wTrig);
   const minTrigLeft = Math.min(maxTrigLeft, wStart + gap + wWarn + gap);
-  const desiredTrigLeft = (trigPct / 100) * containerW - wTrig;
-  const trigLeft = clamp(desiredTrigLeft, minTrigLeft, maxTrigLeft);
+  const trigLeft = clamp(trigCenterX - wTrig / 2, minTrigLeft, maxTrigLeft);
 
   const maxWarnLeft = Math.max(0, trigLeft - gap - wWarn);
   const minWarnLeft = Math.min(maxWarnLeft, wStart + gap);
-  const desiredWarnLeft = (warnPct / 100) * containerW - wWarn / 2;
-  const warnLeft = clamp(desiredWarnLeft, minWarnLeft, maxWarnLeft);
+  const warnLeft = clamp(warnCenterX - wWarn / 2, minWarnLeft, maxWarnLeft);
+
+  const warnShifted = Math.abs((warnLeft + wWarn / 2) - warnCenterX) > 3;
+  const trigShifted = Math.abs((trigLeft + wTrig / 2) - trigCenterX) > 3;
 
   warnLabel.style.left = `${warnLeft.toFixed(1)}px`;
   warnLabel.style.transform = 'none';
+  warnLabel.classList.toggle('is-shifted', warnShifted);
+
   trigLabel.style.left = `${trigLeft.toFixed(1)}px`;
   trigLabel.style.transform = 'none';
+  trigLabel.classList.toggle('is-shifted', trigShifted);
 }
 
 export function tickOverviewClock() {
@@ -473,23 +602,37 @@ export function tickOverviewClock() {
   const trigH = isFiniteNum(status.trigger_hours) && status.trigger_hours > warnH ? status.trigger_hours : 72;
   const popupSec = isFiniteNum(status.popup_seconds) ? status.popup_seconds : 300;
   const graceMin = isFiniteNum(status.cloud_grace_minutes) ? status.cloud_grace_minutes : 15;
-  const extraH = Math.max(popupSec / 3600, graceMin / 60, trigH * 0.06);
-  const totalScaleH = trigH + extraH;
 
-  const warnPct = clamp((warnH / totalScaleH) * 100, 10, 80);
-  const trigPct = clamp((trigH / totalScaleH) * 100, warnPct + 6, 95);
+  const { tailPct, mainSpanPct, warnPct, trigPct, graceH } = computeLifelineGeometry(
+    warnH,
+    trigH,
+    popupSec,
+    graceMin
+  );
+
   layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct);
+  renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct);
 
+  const safeZone = $('lifeline-zone-safe');
   const warnZone = $('ruler-warn-zone');
   const finalZone = $('ruler-final-zone');
+  const pinWarn = $('lifeline-pin-warn');
+  const pinTrig = $('lifeline-pin-trigger');
+
+  if (safeZone) {
+    safeZone.style.left = '0%';
+    safeZone.style.width = `${warnPct.toFixed(3)}%`;
+  }
   if (warnZone) {
-    warnZone.style.left = `${warnPct}%`;
-    warnZone.style.width = `${Math.max(0, trigPct - warnPct)}%`;
+    warnZone.style.left = `${warnPct.toFixed(3)}%`;
+    warnZone.style.width = `${Math.max(0, trigPct - warnPct).toFixed(3)}%`;
   }
   if (finalZone) {
-    finalZone.style.left = `${trigPct}%`;
-    finalZone.style.width = `${Math.max(0, 100 - trigPct)}%`;
+    finalZone.style.left = `${trigPct.toFixed(3)}%`;
+    finalZone.style.width = `${Math.max(0, 100 - trigPct).toFixed(3)}%`;
   }
+  if (pinWarn) pinWarn.style.left = `${warnPct.toFixed(3)}%`;
+  if (pinTrig) pinTrig.style.left = `${trigPct.toFixed(3)}%`;
 
   const elapsedSecSinceSync = st.lastSyncLocalMs > 0 ? Math.max(0, (Date.now() - st.lastSyncLocalMs) / 1000) : 0;
   const baseIdleSec = isFiniteNum(status.idle_hours) ? status.idle_hours * 3600 : 0;
@@ -591,15 +734,31 @@ export function tickOverviewClock() {
     if (phaseCap) phaseCap.textContent = t('overview.phase_normal');
   }
 
-  const fillPct = status.trigger_locked ? 100 : clamp((liveIdleH / totalScaleH) * 100, 0, 100);
+  // Piecewise scale mapping: 0..trigH -> 0..mainSpanPct, grace tail -> mainSpanPct..100%
+  let fillPct = 0;
+  if (status.trigger_locked) {
+    fillPct = 100;
+  } else if (liveIdleH <= trigH) {
+    fillPct = clamp((liveIdleH / trigH) * mainSpanPct, 0, mainSpanPct);
+  } else {
+    fillPct = clamp(mainSpanPct + ((liveIdleH - trigH) / graceH) * tailPct, mainSpanPct, 100);
+  }
+
+  const zoneTone = (status.trigger_locked || liveIdleH >= trigH)
+    ? ' is-danger'
+    : liveIdleH >= warnH
+      ? ' is-warn'
+      : '';
+
   const scaleFill = $('scale-fill');
   const scaleNeedle = $('scale-needle');
   if (scaleFill) {
     scaleFill.style.width = `${fillPct.toFixed(2)}%`;
-    scaleFill.className = `scale-fill${fillPct >= trigPct ? ' is-danger' : fillPct >= warnPct ? ' is-warn' : ''}`;
+    scaleFill.className = `lifeline-elapsed${zoneTone}`;
   }
   if (scaleNeedle) {
-    scaleNeedle.style.left = `${clamp(fillPct, 0, 99.6).toFixed(2)}%`;
+    scaleNeedle.style.left = `${clamp(fillPct, 0.5, 99.5).toFixed(2)}%`;
+    scaleNeedle.className = `lifeline-needle${zoneTone}`;
   }
 }
 

@@ -41,7 +41,11 @@ const _ctx = {
   cloudIntervalSeg: null,
   smtpSecuritySeg: null,
   proxyModeSeg: null,
-  railObserver: null,
+  activeRailSection: 'profile',
+  railScrollLock: null,
+  railRafPending: false,
+  railResizeObserver: null,
+  railUserClickedBottom: false,
   whModalMode: 'webhook', // 'webhook' | 'contact'
   whEditIndex: -1,
   whSelectedProvider: 'telegram',
@@ -138,52 +142,250 @@ function mountProxyModeSegmented() {
 }
 
 /* ==========================================================================
-   Section Jump Rail (Sticky Smooth Scroll + Active Intersection Highlight)
+   Deterministic Sliding-Pill Sidebar Jump Rail (Zero Flicker Scroll-Spy)
    ========================================================================== */
+
+function positionRailPill(activeBtn, { instant = false } = {}) {
+  const pill = $('rules-rail-pill');
+  const listEl = $('rules-rail-list');
+  if (!pill || !listEl) return;
+
+  if (window.getComputedStyle(pill).display === 'none') {
+    return;
+  }
+
+  if (!activeBtn || activeBtn.offsetHeight === 0 || activeBtn.offsetWidth === 0) {
+    pill.style.opacity = '0';
+    return;
+  }
+
+  if (instant) {
+    pill.classList.add('is-instant');
+  }
+
+  pill.style.transform = `translate3d(0, ${activeBtn.offsetTop}px, 0)`;
+  pill.style.height = `${activeBtn.offsetHeight}px`;
+  pill.style.opacity = '1';
+
+  if (instant) {
+    void pill.offsetHeight;
+    requestAnimationFrame(() => {
+      pill.classList.remove('is-instant');
+    });
+  }
+}
+
+function setActiveRailSection(section, { instant = false } = {}) {
+  const rail = $('rules-rail');
+  if (!rail || !section) return;
+  _ctx.activeRailSection = section;
+
+  let activeBtn = null;
+  rail.querySelectorAll('.rail-link').forEach((btn) => {
+    const isAct = btn.dataset.section === section;
+    btn.classList.toggle('is-active', isAct);
+    if (isAct) {
+      btn.setAttribute('aria-current', 'true');
+      activeBtn = btn;
+    } else {
+      btn.removeAttribute('aria-current');
+    }
+  });
+
+  positionRailPill(activeBtn, { instant });
+}
+
+function releaseRailClickLock() {
+  const lock = _ctx.railScrollLock;
+  if (!lock) return;
+  if (lock.settleTimer !== null) window.clearTimeout(lock.settleTimer);
+  if (lock.maxTimer !== null) window.clearTimeout(lock.maxTimer);
+  if (lock.scrollEndHandler) {
+    window.removeEventListener('scrollend', lock.scrollEndHandler);
+  }
+  _ctx.railScrollLock = null;
+}
+
+function refreshRailSettleTimer(lock, delayMs = 220) {
+  if (!lock || _ctx.railScrollLock !== lock) return;
+  if (lock.settleTimer !== null) window.clearTimeout(lock.settleTimer);
+  lock.settleTimer = window.setTimeout(() => {
+    if (_ctx.railScrollLock === lock) {
+      releaseRailClickLock();
+    }
+  }, delayMs);
+}
+
+function engageRailClickLock(section, maxMs = 2600) {
+  releaseRailClickLock();
+  const now = Date.now();
+  const lock = {
+    targetId: section,
+    startedAt: now,
+    maxUntil: now + maxMs,
+    settleTimer: null,
+    maxTimer: null,
+    scrollEndHandler: null,
+  };
+  _ctx.railScrollLock = lock;
+  _ctx.railUserClickedBottom = true;
+
+  // Fallback settle timer if target is already in place (zero scroll events)
+  refreshRailSettleTimer(lock, 260);
+
+  // Hard upper ceiling so lock can never stick indefinitely
+  lock.maxTimer = window.setTimeout(() => {
+    if (_ctx.railScrollLock === lock) {
+      releaseRailClickLock();
+    }
+  }, maxMs);
+
+  // Arm scrollend on next frame (after scrollIntoView starts) and ignore
+  // early cancellation events (<160ms) from an interrupted previous smooth scroll
+  requestAnimationFrame(() => {
+    if (_ctx.railScrollLock !== lock) return;
+    const onScrollEnd = () => {
+      if (_ctx.railScrollLock !== lock) return;
+      if (Date.now() - lock.startedAt < 160) return;
+      releaseRailClickLock();
+    };
+    lock.scrollEndHandler = onScrollEnd;
+    window.addEventListener('scrollend', onScrollEnd);
+  });
+}
+
+function getVisibleRuleSections() {
+  return Array.from(document.querySelectorAll('#view-rules .rules-section')).filter(
+    (el) => el.offsetParent !== null
+  );
+}
+
+function syncRailFromScroll() {
+  const rulesView = $('view-rules');
+  if (!rulesView || rulesView.hidden || rulesView.offsetParent === null) return;
+
+  if (_ctx.railScrollLock) {
+    if (Date.now() < _ctx.railScrollLock.maxUntil) return;
+    releaseRailClickLock();
+  }
+
+  const sections = getVisibleRuleSections();
+  if (!sections.length) return;
+
+  const firstSec = sections[0].getAttribute('data-rule-section');
+  const lastSec = sections[sections.length - 1].getAttribute('data-rule-section');
+  const docEl = document.documentElement;
+  const nearTop = window.scrollY <= 16;
+  const nearBottom = (window.scrollY + window.innerHeight) >= (docEl.scrollHeight - 10);
+
+  let chosen = firstSec;
+
+  if (nearTop) {
+    _ctx.railUserClickedBottom = false;
+    chosen = firstSec;
+  } else if (nearBottom) {
+    // Keep explicitly clicked section if it is already visible in the bottom viewport
+    const curEl = sections.find((el) => el.getAttribute('data-rule-section') === _ctx.activeRailSection);
+    const curRect = curEl ? curEl.getBoundingClientRect() : null;
+    const curInView = Boolean(curRect && curRect.bottom > 100 && curRect.top < window.innerHeight);
+    chosen = (_ctx.railUserClickedBottom && curInView) ? _ctx.activeRailSection : lastSec;
+  } else {
+    _ctx.railUserClickedBottom = false;
+    for (const el of sections) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= 130) {
+        chosen = el.getAttribute('data-rule-section') || chosen;
+      } else {
+        break;
+      }
+    }
+  }
+
+  if (chosen && chosen !== _ctx.activeRailSection) {
+    setActiveRailSection(chosen, { instant: false });
+  }
+}
+
+export function syncRulesRail({ instant = true } = {}) {
+  const rulesView = $('view-rules');
+  if (!rulesView || rulesView.hidden) return;
+  if (!_ctx.railScrollLock) {
+    syncRailFromScroll();
+  }
+  const activeBtn = document.querySelector(`#rules-rail .rail-link[data-section="${_ctx.activeRailSection}"]`)
+    || document.querySelector('#rules-rail .rail-link.is-active')
+    || document.querySelector('#rules-rail .rail-link');
+  if (activeBtn) {
+    positionRailPill(activeBtn, { instant });
+  }
+}
 
 function setupJumpRail() {
   const rail = $('rules-rail');
+  const listEl = $('rules-rail-list');
   if (!rail) return;
 
   const links = Array.from(rail.querySelectorAll('.rail-link'));
-  const setActiveLink = (section) => {
-    links.forEach((btn) => {
-      btn.classList.toggle('is-active', btn.dataset.section === section);
-    });
-  };
-
   links.forEach((btn) => {
     btn.addEventListener('click', () => {
+      const section = btn.dataset.section;
       const targetId = btn.dataset.target;
       const targetEl = targetId ? $(targetId) : null;
-      if (targetEl) {
-        setActiveLink(btn.dataset.section);
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      if (!targetEl || !section) return;
+
+      setActiveRailSection(section, { instant: false });
+      engageRailClickLock(section);
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
   });
 
-  if (typeof IntersectionObserver === 'function') {
-    const cards = Array.from(document.querySelectorAll('#view-rules [data-rule-section]'));
-    const intersecting = new Map();
-    _ctx.railObserver = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((e) => {
-          const sec = e.target.getAttribute('data-rule-section');
-          if (!sec) return;
-          if (e.isIntersecting) intersecting.set(sec, e.target);
-          else intersecting.delete(sec);
-        });
-        if (intersecting.size > 0) {
-          const topmost = Array.from(intersecting.entries())
-            .sort((a, b) => a[1].getBoundingClientRect().top - b[1].getBoundingClientRect().top)[0];
-          if (topmost) setActiveLink(topmost[0]);
-        }
-      },
-      { rootMargin: '-12% 0px -68% 0px', threshold: 0 }
-    );
-    cards.forEach((c) => _ctx.railObserver.observe(c));
+  // Throttled geometric scroll-spy w/ trailing-edge click-lock settle refresh
+  const onScroll = () => {
+    const lock = _ctx.railScrollLock;
+    if (lock) {
+      if (Date.now() < lock.maxUntil) {
+        refreshRailSettleTimer(lock, 220);
+        return;
+      }
+      releaseRailClickLock();
+    }
+    if (_ctx.railRafPending) return;
+    _ctx.railRafPending = true;
+    requestAnimationFrame(() => {
+      _ctx.railRafPending = false;
+      syncRailFromScroll();
+    });
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+
+  // Immediately release click-lock on manual user scroll/navigation input
+  const releaseOnManual = () => {
+    _ctx.railUserClickedBottom = false;
+    releaseRailClickLock();
+  };
+  window.addEventListener('wheel', releaseOnManual, { passive: true });
+  window.addEventListener('touchstart', releaseOnManual, { passive: true });
+  window.addEventListener('pointerdown', (ev) => {
+    if (ev.target instanceof Element && ev.target.closest('#rules-rail')) return;
+    releaseOnManual();
+  }, { passive: true });
+  window.addEventListener('keydown', (ev) => {
+    if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(ev.key)) {
+      releaseOnManual();
+    }
+  });
+
+  // Keep pill aligned across resize, font/label width changes, and tab reveal
+  if (typeof ResizeObserver === 'function' && listEl) {
+    _ctx.railResizeObserver = new ResizeObserver(() => {
+      syncRulesRail({ instant: true });
+    });
+    _ctx.railResizeObserver.observe(listEl);
   }
+  window.addEventListener('resize', () => syncRulesRail({ instant: true }));
+
+  // Initial instant snap once mounted
+  setActiveRailSection(_ctx.activeRailSection, { instant: true });
 }
 
 export function updateRailDirtyDots() {
@@ -198,6 +400,11 @@ export function updateRailDirtyDots() {
 export function jumpToSection(sectionId) {
   const target = $(sectionId);
   if (!target) return;
+  const sec = target.getAttribute('data-rule-section');
+  if (sec) {
+    setActiveRailSection(sec, { instant: false });
+    engageRailClickLock(sec);
+  }
   target.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -208,6 +415,8 @@ export function jumpToCrypto({ enableEncryption = false } = {}) {
   setDrawerOpen($('crypto-passphrase-drawer'), true);
   const sec = $('sec-crypto');
   if (sec) {
+    setActiveRailSection('crypto', { instant: false });
+    engageRailClickLock('crypto');
     sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
   window.setTimeout(() => {
@@ -617,6 +826,8 @@ function renderWebhookPairingHint() {
 }
 
 function jumpToWebAutostart() {
+  setActiveRailSection('tasks', { instant: false });
+  engageRailClickLock('tasks');
   const card = $('autostart-card-web') || $('sec-tasks');
   if (card) {
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1058,6 +1269,9 @@ export function renderRules({ rebuildSegmented = false } = {}) {
   updateRailDirtyDots();
   renderTasks();
   if (_ctx.scopePicker && rebuildSegmented) _ctx.scopePicker.render();
+  if (rebuildSegmented) {
+    requestAnimationFrame(() => syncRulesRail({ instant: true }));
+  }
 }
 
 export function initRules({ onRefresh, confirmDialog } = {}) {
@@ -1214,4 +1428,11 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   store.subscribe(() => {
     renderRules({ rebuildSegmented: false });
   }, ['bootstrap', 'draft', 'dirty']);
+
+  // Instant pill sync when switching into #view-rules (no swoop from y=0!)
+  store.subscribe((st) => {
+    if (st.activeView === 'rules') {
+      requestAnimationFrame(() => syncRulesRail({ instant: true }));
+    }
+  }, ['view']);
 }

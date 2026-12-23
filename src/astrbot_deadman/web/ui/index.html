@@ -153,20 +153,25 @@
             <div id="liveness-signals-bar" class="signal-pills"></div>
           </div>
 
-          <div class="lifeline-block">
-            <div class="ruler-labels mono">
-              <span class="ruler-lbl ruler-lbl-start" data-i18n="overview.ruler_zero">0h 归零</span>
-              <span id="ruler-warn-label" class="ruler-lbl ruler-lbl-warn txt-warn">48h 提醒</span>
-              <span id="ruler-trigger-label" class="ruler-lbl ruler-lbl-trigger txt-coral">72h 弹5m窗</span>
-              <span class="ruler-lbl ruler-lbl-end txt-danger" data-i18n="overview.ruler_end">公开</span>
+          <div class="lifeline-wrap">
+            <div id="lifeline-header" class="lifeline-header mono">
+              <span id="ruler-start-label" class="lifeline-marker lifeline-marker-start" data-i18n="overview.ruler_zero">0h 归零</span>
+              <span id="ruler-warn-label" class="lifeline-marker lifeline-marker-warn txt-warn">48h 提醒</span>
+              <span id="ruler-trigger-label" class="lifeline-marker lifeline-marker-trigger txt-coral">72h 弹5m窗</span>
+              <span id="ruler-end-label" class="lifeline-marker lifeline-marker-end txt-danger" data-i18n="overview.ruler_end">公开</span>
             </div>
-            <div class="ruler-track panel-inset" aria-hidden="true">
-              <div id="ruler-warn-zone" class="ruler-warn-zone"></div>
-              <div id="ruler-final-zone" class="ruler-final-zone"></div>
-              <div class="ruler-ticks"></div>
-              <div id="scale-fill" class="scale-fill"></div>
-              <div id="scale-needle" class="scale-needle"></div>
+            <div id="lifeline-track" class="lifeline-track" aria-hidden="true">
+              <div id="lifeline-zone-safe" class="lifeline-zone-safe"></div>
+              <div id="ruler-warn-zone" class="lifeline-zone-warn"></div>
+              <div id="ruler-final-zone" class="lifeline-zone-grace"></div>
+              <div id="scale-fill" class="lifeline-elapsed"></div>
+              <div id="lifeline-pin-warn" class="lifeline-pin-warn"></div>
+              <div id="lifeline-pin-trigger" class="lifeline-pin-trigger"></div>
+              <div id="scale-needle" class="lifeline-needle">
+                <span class="lifeline-caret" aria-hidden="true"></span>
+              </div>
             </div>
+            <svg id="lifeline-scale-svg" class="lifeline-scale-svg" preserveAspectRatio="none" aria-hidden="true"></svg>
             <div class="ruler-foot">
               <span class="ruler-note" data-i18n="overview.ruler_note">本机定时自动同步心跳 · 手机 GitHub App 可随时远程重置</span>
               <span id="phase-caption" class="mono phase-caption">--</span>
@@ -375,44 +380,47 @@
         <!-- Desktop Sticky Section Jump Rail -->
         <aside id="rules-rail" class="panel rules-rail" aria-label="Configuration Sections">
           <div class="rules-rail-head mono" data-i18n="rules.rail.heading">配置分区导航</div>
-          <button type="button" class="rail-link is-active" data-section="profile" data-target="sec-profile">
-            <span class="rail-link-main"><span data-icon="sliders" data-icon-size="13"></span><span data-i18n="rules.rail.profile">控制台标识</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="liveness" data-target="sec-liveness">
-            <span class="rail-link-main"><span data-icon="activity" data-icon-size="13"></span><span data-i18n="rules.rail.liveness">活跃保活源</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="timing" data-target="sec-timing">
-            <span class="rail-link-main"><span data-icon="clock" data-icon-size="13"></span><span data-i18n="rules.rail.timing">周期与巡检</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="scope" data-target="sec-scope">
-            <span class="rail-link-main"><span data-icon="puzzle" data-icon-size="13"></span><span data-i18n="rules.rail.scope">数据与隐私范围</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="crypto" data-target="sec-crypto">
-            <span class="rail-link-main"><span data-icon="lock" data-icon-size="13"></span><span data-i18n="rules.rail.crypto">AEAD 加密</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="notifications" data-target="sec-notifications">
-            <span class="rail-link-main"><span data-icon="bell" data-icon-size="13"></span><span data-i18n="rules.rail.notifications">通知与联络</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="proxy" data-target="sec-proxy">
-            <span class="rail-link-main"><span data-icon="globe" data-icon-size="13"></span><span data-i18n="rules.rail.proxy">网络代理</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-link" data-section="tasks" data-target="sec-tasks">
-            <span class="rail-link-main"><span data-icon="shield" data-icon-size="13"></span><span data-i18n="rules.rail.tasks">开机自启与后台守护</span></span>
-            <span class="rail-dirty-dot" aria-hidden="true"></span>
-          </button>
+          <div id="rules-rail-list" class="rules-rail-list">
+            <div class="rail-active-pill" id="rules-rail-pill" aria-hidden="true"></div>
+            <button type="button" class="rail-link is-active" data-section="profile" data-target="sec-profile">
+              <span class="rail-link-main"><span data-icon="sliders" data-icon-size="13"></span><span data-i18n="rules.rail.profile">控制台标识</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="liveness" data-target="sec-liveness">
+              <span class="rail-link-main"><span data-icon="activity" data-icon-size="13"></span><span data-i18n="rules.rail.liveness">活跃保活源</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="timing" data-target="sec-timing">
+              <span class="rail-link-main"><span data-icon="clock" data-icon-size="13"></span><span data-i18n="rules.rail.timing">周期与巡检</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="scope" data-target="sec-scope">
+              <span class="rail-link-main"><span data-icon="puzzle" data-icon-size="13"></span><span data-i18n="rules.rail.scope">数据与隐私范围</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="crypto" data-target="sec-crypto">
+              <span class="rail-link-main"><span data-icon="lock" data-icon-size="13"></span><span data-i18n="rules.rail.crypto">AEAD 加密</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="notifications" data-target="sec-notifications">
+              <span class="rail-link-main"><span data-icon="bell" data-icon-size="13"></span><span data-i18n="rules.rail.notifications">通知与联络</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="proxy" data-target="sec-proxy">
+              <span class="rail-link-main"><span data-icon="globe" data-icon-size="13"></span><span data-i18n="rules.rail.proxy">网络代理</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="rail-link" data-section="tasks" data-target="sec-tasks">
+              <span class="rail-link-main"><span data-icon="shield" data-icon-size="13"></span><span data-i18n="rules.rail.tasks">开机自启与后台守护</span></span>
+              <span class="rail-dirty-dot" aria-hidden="true"></span>
+            </button>
+          </div>
         </aside>
 
         <div class="rules-content">
           <form id="config-form" class="view-stack" novalidate>
             <!-- Section 1: Profile -->
-            <article id="sec-profile" class="panel sec-card" data-rule-section="profile">
+            <article id="sec-profile" class="panel sec-card rules-section" data-rule-section="profile">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -435,7 +443,7 @@
             </article>
 
             <!-- Section 2: Liveness Signals -->
-            <article id="sec-liveness" class="panel corner-ticks sec-card" data-rule-section="liveness">
+            <article id="sec-liveness" class="panel corner-ticks sec-card rules-section" data-rule-section="liveness">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -517,7 +525,7 @@
             </article>
 
             <!-- Section 3: Timing & Cloud Watchdog -->
-            <article id="sec-timing" class="panel corner-ticks sec-card" data-rule-section="timing">
+            <article id="sec-timing" class="panel corner-ticks sec-card rules-section" data-rule-section="timing">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -605,7 +613,7 @@
             </article>
 
             <!-- Section 4: Unified Archive Scope & Privacy Picker (Mounted by scope-picker.js!) -->
-            <article id="sec-scope" class="panel corner-ticks sec-card" data-rule-section="scope">
+            <article id="sec-scope" class="panel corner-ticks sec-card rules-section" data-rule-section="scope">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -619,7 +627,7 @@
             </article>
 
             <!-- Section 5: Optional AEAD Encryption -->
-            <article id="sec-crypto" class="panel sec-card" data-rule-section="crypto">
+            <article id="sec-crypto" class="panel sec-card rules-section" data-rule-section="crypto">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -681,7 +689,7 @@
             </article>
 
             <!-- Section 6: Notifications, 10-Platform Webhooks & Post-Release Contacts -->
-            <article id="sec-notifications" class="panel sec-card" data-rule-section="notifications">
+            <article id="sec-notifications" class="panel sec-card rules-section" data-rule-section="notifications">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -837,7 +845,7 @@
             </article>
 
             <!-- Section 7: GitHub Network Proxy -->
-            <article id="sec-proxy" class="panel sec-card" data-rule-section="proxy">
+            <article id="sec-proxy" class="panel sec-card rules-section" data-rule-section="proxy">
               <div class="sec-head">
                 <div>
                   <div class="sec-head-title">
@@ -870,7 +878,7 @@
           </form>
 
           <!-- Section 8: Autostart & Background Guardian -->
-          <article id="sec-tasks" class="panel corner-ticks sec-card" data-rule-section="tasks">
+          <article id="sec-tasks" class="panel corner-ticks sec-card rules-section" data-rule-section="tasks">
             <div class="sec-head">
               <div>
                 <div class="sec-head-title">

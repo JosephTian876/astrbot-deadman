@@ -344,7 +344,11 @@ body.has-dirty-bar .shell {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  scroll-margin-top: 18px;
+  scroll-margin-top: 84px;
+}
+
+.rules-section {
+  scroll-margin-top: 84px;
 }
 
 .sec-head {
@@ -426,7 +430,7 @@ body.has-dirty-bar .shell {
 }
 
 /* ==========================================================================
-   Rules Tab: Desktop Sticky Section Jump Rail
+   Rules Tab: Desktop Sticky Section Jump Rail w/ Silky Sliding Active Pill
    ========================================================================== */
 .rules-layout {
   display: grid;
@@ -454,11 +458,48 @@ body.has-dirty-bar .shell {
   margin-bottom: 4px;
 }
 
+.rules-rail-list {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  isolation: isolate;
+}
+
+.rail-active-pill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-active);
+  border: 1px solid var(--border-strong);
+  box-shadow: inset 2px 0 0 var(--accent-solid), var(--specular-top);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform 220ms var(--ease-out-expo),
+    height 220ms var(--ease-out-expo),
+    opacity 160ms ease;
+  will-change: transform, height;
+}
+
+.rail-active-pill.is-instant,
+.rail-active-pill.no-transition,
+.rules-rail-list.is-instant .rail-active-pill {
+  transition: none !important;
+}
+
 .rail-link {
+  position: relative;
+  z-index: 1;
   appearance: none;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   padding: 7px 9px;
   font: inherit;
   font-size: var(--text-sm);
@@ -472,8 +513,7 @@ body.has-dirty-bar .shell {
   width: 100%;
   transition:
     background-color var(--dur-fast) var(--ease-mechanical),
-    color var(--dur-fast) var(--ease-mechanical),
-    border-color var(--dur-fast) var(--ease-mechanical);
+    color var(--dur-fast) var(--ease-mechanical);
 }
 
 .rail-link-main {
@@ -486,14 +526,14 @@ body.has-dirty-bar .shell {
   white-space: nowrap;
 }
 
-.rail-link:hover {
+.rail-link:hover:not(.is-active) {
   background: var(--surface-panel-hover);
   color: var(--text-primary);
 }
 
 .rail-link.is-active {
-  background: var(--surface-inset);
-  border-color: var(--border-strong);
+  background: transparent;
+  border-color: transparent;
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -1372,6 +1412,17 @@ body.has-dirty-bar .shell {
     gap: 4px;
   }
 
+  .rules-rail-list {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    gap: 4px;
+    width: max-content;
+  }
+
+  .rail-active-pill {
+    display: none;
+  }
+
   .rules-rail-head {
     display: none;
   }
@@ -1380,6 +1431,12 @@ body.has-dirty-bar .shell {
     width: auto;
     flex-shrink: 0;
     padding: 5px 10px;
+  }
+
+  .rail-link.is-active {
+    background: var(--surface-active);
+    border-color: var(--border-strong);
+    box-shadow: inset 0 -2px 0 var(--accent-solid);
   }
 }
 
