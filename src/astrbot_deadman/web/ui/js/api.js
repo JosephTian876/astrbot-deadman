@@ -167,8 +167,16 @@ export function unlockTrigger(confirmText) {
   return apiPost('/api/unlock-trigger', { confirm_text: confirmText });
 }
 
-export function manageTasks(install) {
-  return apiPost(install ? '/api/tasks/install' : '/api/tasks/uninstall', {});
+/**
+ * Install or uninstall background scheduled tasks for either scope.
+ * @param {boolean} install
+ * @param {'guardian' | 'web'} [scope='guardian']
+ */
+export function manageTasks(install, scope = 'guardian') {
+  return apiPost('/api/tasks', {
+    action: install ? 'install' : 'uninstall',
+    scope,
+  });
 }
 
 export function login(token) {

@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional, Sequence
 from astrbot_deadman import APP_NAME, __version__
 from astrbot_deadman.core.config import CLOUD_CHECK_INTERVALS, load_config
 from astrbot_deadman.core.controller import DeadmanController
-from astrbot_deadman.core.runtime import runtime_base_dir
+from astrbot_deadman.core.runtime import is_frozen, runtime_base_dir
 from astrbot_deadman.core.scheduler import create_scheduler_provider
 from astrbot_deadman.core.secret_store import create_default_secret_store
 from astrbot_deadman.crypto.aead import (
@@ -69,6 +69,24 @@ def _safe_default_decrypt_output(src: Path, header: Dict[str, Any]) -> Path:
     return src.with_name(src.name + ".decrypted")
 
 
+def _hide_owned_windows_console_if_standalone() -> None:
+    """Hide a newly-allocated Windows console window when frozen server runs silently."""
+    if not (sys.platform.startswith("win") and is_frozen()):
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        buf = (ctypes.c_uint32 * 4)()
+        if int(kernel32.GetConsoleProcessList(buf, 4)) == 1:
+            hwnd = kernel32.GetConsoleWindow()
+            if hwnd:
+                user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
 def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
     cfg_path = _resolve_config_path(args.config)
     demo = bool(force_demo or getattr(args, "demo", False))
@@ -91,6 +109,8 @@ def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
         return 0
 
     if getattr(args, "foreground", False):
+        if getattr(args, "no_browser", False):
+            _hide_owned_windows_console_if_standalone()
         cfg = load_config(cfg_path, missing_ok=True)
         server = DeadmanWebServer(
             cfg,
@@ -482,32 +502,99 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
         "python_exe": sys.executable,
         "config_path": str(cfg_path) if cfg_path else None,
         "workdir": str(cfg.base_dir) if cfg.base_dir else str(runtime_base_dir()),
+        "web_host": cfg.web.bind_host,
+        "web_port": cfg.web.port,
     }
 
     action = args.task_action
+    scope = getattr(args, "scope", "guardian") or "guardian"
+
     if action == "status":
-        tasks = provider.inspect()
-        lines = [f"Scheduler provider: {provider.name}"]
-        for item in tasks:
-            lines.append(
-                f"  - {item.get('name', 'task')}: {item.get('status', 'unknown')} "
-                f"(exists={item.get('exists', False)})"
+        lines = [f"Scheduler provider: {provider.name} (scope={scope})"]
+        payload: Dict[str, Any] = {"ok": True, "provider": provider.name, "scope": scope}
+        if scope in ("guardian", "all"):
+            tasks = provider.inspect()
+            payload["tasks"] = tasks
+            for item in tasks:
+                lines.append(
+                    f"  - {item.get('name', 'task')}: {item.get('status', 'unknown')} "
+                    f"(exists={item.get('exists', False)})"
+                )
+        if scope in ("web", "all"):
+            web_info = provider.inspect_web_autostart()
+            payload["web_autostart"] = web_info
+            web_label = web_info.get("name") or "web-console"
+            line = (
+                f"  - {web_label}: {web_info.get('status', 'unknown')} "
+                f"(supported={web_info.get('supported', False)}, "
+                f"enabled={web_info.get('enabled', False)})"
             )
-        _emit(
-            {"ok": True, "provider": provider.name, "tasks": tasks},
-            as_json=bool(args.json),
-            human_text="\n".join(lines),
-        )
+            if web_info.get("detail"):
+                line += f" — {web_info['detail']}"
+            lines.append(line)
+        _emit(payload, as_json=bool(args.json), human_text="\n".join(lines))
         return 0
 
-    if action == "install":
-        ok, detail = provider.install(sched_cfg)
-    else:
-        ok, detail = provider.uninstall(sched_cfg)
+    if scope == "guardian":
+        ok, detail = (
+            provider.install(sched_cfg) if action == "install" else provider.uninstall(sched_cfg)
+        )
+        tasks = provider.inspect()
+        _emit(
+            {
+                "ok": ok,
+                "provider": provider.name,
+                "scope": scope,
+                "detail": detail,
+                "tasks": tasks,
+            },
+            as_json=bool(args.json),
+            human_text=detail,
+        )
+        return 0 if ok else 1
 
-    tasks = provider.inspect()
+    if scope == "web":
+        ok, detail = (
+            provider.install_web_autostart(sched_cfg)
+            if action == "install"
+            else provider.uninstall_web_autostart(sched_cfg)
+        )
+        web_info = provider.inspect_web_autostart()
+        _emit(
+            {
+                "ok": ok,
+                "provider": provider.name,
+                "scope": scope,
+                "detail": detail,
+                "web_autostart": web_info,
+            },
+            as_json=bool(args.json),
+            human_text=detail,
+        )
+        return 0 if ok else 1
+
+    # scope == "all"
+    g_ok, g_detail = (
+        provider.install(sched_cfg) if action == "install" else provider.uninstall(sched_cfg)
+    )
+    w_ok, w_detail = (
+        provider.install_web_autostart(sched_cfg)
+        if action == "install"
+        else provider.uninstall_web_autostart(sched_cfg)
+    )
+    ok = g_ok and w_ok
+    detail = f"{g_detail}; {w_detail}"
     _emit(
-        {"ok": ok, "provider": provider.name, "detail": detail, "tasks": tasks},
+        {
+            "ok": ok,
+            "provider": provider.name,
+            "scope": scope,
+            "detail": detail,
+            "guardian_ok": g_ok,
+            "web_ok": w_ok,
+            "tasks": provider.inspect(),
+            "web_autostart": provider.inspect_web_autostart(),
+        },
         as_json=bool(args.json),
         human_text=detail,
     )
@@ -561,9 +648,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", metavar="<command>")
 
-    # console
+    # console (with 'web' alias)
     p_console = sub.add_parser(
         "console",
+        aliases=["web"],
         parents=[shared],
         help="Launch or manage the local/headless Web Console.",
     )
@@ -786,6 +874,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override auto-detected OS scheduler backend.",
     )
+    p_tasks.add_argument(
+        "--scope",
+        choices=("guardian", "web", "all"),
+        default="guardian",
+        help=(
+            "Target scope: guardian (tick + backup, default), "
+            "web (Web Console autostart), or all."
+        ),
+    )
 
     return parser
 
@@ -814,7 +911,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cmd = "console"
 
     try:
-        if cmd == "console":
+        if cmd in ("console", "web"):
             return _cmd_console(args, force_demo=False)
         if cmd == "demo":
             return _cmd_console(args, force_demo=True)

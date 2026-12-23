@@ -404,7 +404,7 @@
             <span class="rail-dirty-dot" aria-hidden="true"></span>
           </button>
           <button type="button" class="rail-link" data-section="tasks" data-target="sec-tasks">
-            <span class="rail-link-main"><span data-icon="calendar" data-icon-size="13"></span><span data-i18n="rules.rail.tasks">后台定时任务</span></span>
+            <span class="rail-link-main"><span data-icon="shield" data-icon-size="13"></span><span data-i18n="rules.rail.tasks">开机自启与后台守护</span></span>
             <span class="rail-dirty-dot" aria-hidden="true"></span>
           </button>
         </aside>
@@ -481,23 +481,38 @@
                   </div>
                 </div>
 
-                <label class="switch-row is-flat" for="cfg-webhook-keepalive">
-                  <div class="switch-copy">
-                    <span class="switch-title">
-                      <span data-i18n="rules.wh_keepalive_title">外部 Webhook 保活接口</span>
-                      <span id="badge-webhook-keepalive-token" class="tag tag-neutral mono">--</span>
-                      <button type="button" id="btn-copy-keepalive-endpoint" class="hw-btn hw-btn-micro mono">
-                        <span data-icon="copy" data-icon-size="11"></span>
-                        <span data-i18n="common.copy">复制</span>
-                      </button>
+                <div class="switch-group-nested">
+                  <label class="switch-row is-flat" for="cfg-webhook-keepalive">
+                    <div class="switch-copy">
+                      <span class="switch-title">
+                        <span data-i18n="rules.wh_keepalive_title">外部 Webhook 保活接口</span>
+                        <span id="badge-webhook-keepalive-token" class="tag tag-neutral mono">--</span>
+                        <button type="button" id="btn-copy-keepalive-endpoint" class="hw-btn hw-btn-micro mono">
+                          <span data-icon="copy" data-icon-size="11"></span>
+                          <span data-i18n="common.copy">复制</span>
+                        </button>
+                      </span>
+                      <span class="switch-desc" data-i18n="rules.wh_keepalive_desc">允许其他设备通过 POST /api/webhooks/keepalive 携带 Bearer 令牌远程打卡。</span>
+                    </div>
+                    <span class="hw-switch">
+                      <input type="checkbox" id="cfg-webhook-keepalive" role="switch">
+                      <span class="hw-switch-track"></span>
                     </span>
-                    <span class="switch-desc" data-i18n="rules.wh_keepalive_desc">允许其他设备通过 POST /api/webhooks/keepalive 携带 Bearer 令牌远程打卡。</span>
+                  </label>
+                  <div id="webhook-keepalive-hint-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                    <div class="hw-drawer-inner">
+                      <div class="nested-drawer-pad">
+                        <div class="autostart-pairing-hint" role="note">
+                          <div class="autostart-pairing-copy">
+                            <span class="autostart-pairing-icon" data-icon="info" data-icon-size="14"></span>
+                            <span data-i18n="rules.wh_autostart_hint">提示：你开启了外部 Webhook 续命，建议同时打开下方「开机静默启动 Web 控制台」，重启电脑后接口才不会断连。</span>
+                          </div>
+                          <button type="button" id="btn-jump-web-autostart" class="hw-btn hw-btn-xs autostart-jump-btn" data-i18n="rules.wh_autostart_hint_btn">去开启 →</button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
-                  <span class="hw-switch">
-                    <input type="checkbox" id="cfg-webhook-keepalive" role="switch">
-                    <span class="hw-switch-track"></span>
-                  </span>
-                </label>
+                </div>
               </div>
             </article>
 
@@ -854,23 +869,109 @@
             </article>
           </form>
 
-          <!-- Section 8: Cross-Platform OS Scheduled Tasks -->
-          <article id="sec-tasks" class="panel sec-card" data-rule-section="tasks">
+          <!-- Section 8: Autostart & Background Guardian -->
+          <article id="sec-tasks" class="panel corner-ticks sec-card" data-rule-section="tasks">
             <div class="sec-head">
               <div>
                 <div class="sec-head-title">
-                  <span class="sec-head-icon" data-icon="calendar" data-icon-size="15"></span>
-                  <h2 class="sec-title" data-i18n="rules.tasks_title">后台定时任务</h2>
+                  <span class="sec-head-icon" data-icon="shield" data-icon-size="15"></span>
+                  <h2 class="sec-title" data-i18n="rules.tasks_title">开机自启与后台守护</h2>
                 </div>
-                <p id="tasks-os-desc" class="sec-desc" data-i18n="rules.tasks_desc_generic">管理跨平台后台定时任务或容器守护进程。</p>
+                <p class="sec-desc" data-i18n="rules.tasks_subtitle">按需开启后台守护与静默控制台自启，关闭浏览器窗口或重启电脑后依然照常运行。</p>
               </div>
               <div class="sec-head-actions">
-                <button type="button" id="btn-tasks-install" class="hw-btn hw-btn-sm" data-i18n="rules.tasks_install">安装 / 修复任务</button>
-                <button type="button" id="btn-tasks-uninstall" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.tasks_uninstall">卸载任务</button>
+                <button type="button" id="btn-tasks-repair" class="hw-btn hw-btn-xs hw-btn-warn-outline is-hidden">
+                  <span data-icon="refresh" data-icon-size="12"></span>
+                  <span data-i18n="rules.autostart.repair_btn">一键修复 / 重装</span>
+                </button>
               </div>
             </div>
-            <div id="task-list" class="task-list">
-              <div class="empty-line mono" data-i18n="rules.tasks_empty">暂无已注册的后台定时任务。</div>
+
+            <!-- Dual Independent Tactile Hardware Switches -->
+            <div class="autostart-grid">
+              <!-- Switch 1: Silent Boot Guardian (0 MB) -->
+              <label id="autostart-card-guardian" class="autostart-card" for="cfg-autostart-guardian">
+                <div class="autostart-card-left">
+                  <span class="autostart-icon" data-icon="shield-check" data-icon-size="17"></span>
+                  <div class="autostart-copy">
+                    <div class="autostart-title-row">
+                      <span class="autostart-title" data-i18n="rules.autostart.guardian_title">开机静默守护（心跳与自动备份）</span>
+                      <span class="tag autostart-spec-pill is-recommended mono" data-i18n="rules.autostart.guardian_pill">平时 0 MB · 推荐</span>
+                      <span class="autostart-tip-hint" data-icon="info" data-icon-size="12" aria-hidden="true"></span>
+                    </div>
+                    <p id="autostart-guardian-desc" class="autostart-desc" data-i18n="rules.autostart.guardian_desc">登录电脑即刻唤醒 + 每 15 分钟静默同步心跳 + 每日自动检查补跑快照，关掉控制台窗口也照常守护。</p>
+                  </div>
+                </div>
+                <div class="autostart-card-right">
+                  <span id="autostart-guardian-badge" class="tag tag-neutral mono autostart-status-badge">
+                    <span id="autostart-guardian-led" class="led led-idle" aria-hidden="true"></span>
+                    <span id="autostart-guardian-status" data-i18n="rules.autostart.status_off">未开启</span>
+                  </span>
+                  <span class="hw-switch">
+                    <input type="checkbox" id="cfg-autostart-guardian" role="switch">
+                    <span class="hw-switch-track"></span>
+                  </span>
+                </div>
+              </label>
+
+              <!-- Switch 2: Silent Boot Web Console (~30 MB, Optional) -->
+              <label id="autostart-card-web" class="autostart-card" for="cfg-autostart-web">
+                <div class="autostart-card-left">
+                  <span class="autostart-icon" data-icon="gauge" data-icon-size="17"></span>
+                  <div class="autostart-copy">
+                    <div class="autostart-title-row">
+                      <span class="autostart-title" data-i18n="rules.autostart.web_title">开机静默启动 Web 控制台（可选）</span>
+                      <span class="tag autostart-spec-pill is-optional mono" data-i18n="rules.autostart.web_pill">约 30 MB · 不弹窗</span>
+                      <span class="autostart-tip-hint" data-icon="info" data-icon-size="12" aria-hidden="true"></span>
+                    </div>
+                    <p id="autostart-web-desc" class="autostart-desc" data-i18n="rules.autostart.web_desc">开机后在后台默默启动本机控制台端口（绝不自动弹出浏览器窗口），方便随时秒开或接收外部 Webhook 续命。</p>
+                  </div>
+                </div>
+                <div class="autostart-card-right">
+                  <span id="autostart-web-badge" class="tag tag-neutral mono autostart-status-badge">
+                    <span id="autostart-web-led" class="led led-idle" aria-hidden="true"></span>
+                    <span id="autostart-web-status" data-i18n="rules.autostart.status_off">未开启</span>
+                  </span>
+                  <span class="hw-switch">
+                    <input type="checkbox" id="cfg-autostart-web" role="switch">
+                    <span class="hw-switch-track"></span>
+                  </span>
+                </div>
+              </label>
+            </div>
+
+            <!-- Collapsible 0fr <-> 1fr Underlying OS Task Details Drawer -->
+            <div class="autostart-drawer-wrap">
+              <div class="autostart-drawer-bar">
+                <button
+                  type="button"
+                  id="btn-toggle-tasks-details"
+                  class="autostart-details-toggle"
+                  aria-expanded="false"
+                  aria-controls="tasks-details-drawer"
+                >
+                  <span data-icon="chevron-right" data-icon-size="13" data-icon-class="chevron-svg"></span>
+                  <span data-icon="terminal" data-icon-size="13"></span>
+                  <span data-i18n="rules.autostart.details_toggle">查看底层系统任务详情</span>
+                  <span id="tasks-details-count" class="tag tag-neutral mono">--</span>
+                </button>
+              </div>
+              <div id="tasks-details-drawer" class="hw-drawer is-collapsed" aria-hidden="true">
+                <div class="hw-drawer-inner">
+                  <div class="autostart-details-inner">
+                    <div class="autostart-details-meta">
+                      <span id="tasks-os-desc" class="autostart-os-desc" data-i18n="rules.tasks_desc_generic">管理跨平台后台定时任务或容器守护进程。</span>
+                      <button type="button" id="btn-tasks-reinstall" class="hw-btn hw-btn-micro">
+                        <span data-icon="refresh" data-icon-size="11"></span>
+                        <span data-i18n="rules.autostart.reinstall_btn">刷新 / 重装守护任务</span>
+                      </button>
+                    </div>
+                    <div id="task-list" class="task-list">
+                      <div class="empty-line mono" data-i18n="rules.tasks_empty">暂无已注册的后台定时任务。</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </article>
         </div>

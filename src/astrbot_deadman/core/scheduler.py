@@ -70,6 +70,45 @@ def _extract_runtime_options(
     return python_exe, config_path, workdir, tick_minutes, backup_time
 
 
+def _extract_web_options(
+    cfg: Any,
+    *,
+    default_python: Optional[str],
+    default_host: str = "127.0.0.1",
+    default_port: int = 18972,
+) -> Tuple[str, Optional[str], Optional[str], str, int]:
+    """Extract (python_exe, config_path, workdir, host, port) for Web Console autostart."""
+    python_exe = str(_get_cfg_attr(cfg, "python_exe", "") or default_python or sys.executable)
+    config_path_raw = _get_cfg_attr(cfg, "config_path", None)
+    config_path = str(config_path_raw) if config_path_raw else None
+    workdir_raw = _get_cfg_attr(cfg, "workdir", None) or _get_cfg_attr(cfg, "base_dir", None)
+    workdir = str(workdir_raw) if workdir_raw else None
+
+    web_section = _get_cfg_attr(cfg, "web", None)
+    raw_host = (
+        _get_cfg_attr(cfg, "web_host", None)
+        or _get_cfg_attr(web_section, "bind_host", None)
+        or _get_cfg_attr(web_section, "host", None)
+        or _get_cfg_attr(cfg, "host", None)
+        or default_host
+    )
+    host = str(raw_host).strip() or default_host
+
+    raw_port = _get_cfg_attr(cfg, "web_port", None)
+    if raw_port is None:
+        raw_port = _get_cfg_attr(web_section, "port", None)
+    if raw_port is None:
+        raw_port = _get_cfg_attr(cfg, "port", None)
+    if raw_port is None:
+        raw_port = default_port
+    if isinstance(raw_port, bool):
+        raise ValueError(f"Invalid web_port: {raw_port!r}")
+    port = int(raw_port)
+    if not (1 <= port <= 65535):
+        raise ValueError(f"web_port must be 1..65535, got {port}")
+    return python_exe, config_path, workdir, host, port
+
+
 def _build_scheduled_command(
     subcommand: str,
     config_path: Optional[str],
@@ -81,6 +120,28 @@ def _build_scheduled_command(
     cli_args = [subcommand]
     if config_path:
         cli_args.extend(["--config", config_path])
+    return build_self_command(
+        cli_args,
+        background=background,
+        python_exe=python_exe,
+        platform_name=platform_name,
+    )
+
+
+def _build_web_console_command(
+    config_path: Optional[str],
+    host: str,
+    port: int,
+    *,
+    python_exe: Optional[str] = None,
+    background: bool = False,
+    platform_name: Optional[str] = None,
+) -> List[str]:
+    """Build argv for silent foreground Web Console autostart across source & frozen builds."""
+    cli_args: List[str] = ["console", "--foreground"]
+    if config_path:
+        cli_args.extend(["--config", config_path])
+    cli_args.extend(["--host", host, "--port", str(port), "--no-browser"])
     return build_self_command(
         cli_args,
         background=background,
@@ -169,6 +230,10 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
     def backup_task_name(self) -> str:
         return f"{self.task_prefix}BackupSync"
 
+    @property
+    def web_task_name(self) -> str:
+        return f"{self.task_prefix}WebConsole"
+
     def _subprocess_kwargs(self) -> Dict[str, Any]:
         encoding = (
             (locale.getpreferredencoding(False) or "utf-8")
@@ -219,6 +284,7 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
 
         lines = [
             "$ErrorActionPreference = 'Stop'",
+            "$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name",
             (
                 "$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable "
                 "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
@@ -229,14 +295,16 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
                 f"-Execute {_ps_single_quote(exec_bin)} "
                 f"-Argument {_ps_single_quote(tick_args)}{wd_clause}"
             ),
+            "$tickLogonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser",
             (
-                f"$tickTrigger = New-ScheduledTaskTrigger -Once "
+                f"$tickRepeatTrigger = New-ScheduledTaskTrigger -Once "
                 f"-At ((Get-Date).AddMinutes(1)) "
                 f"-RepetitionInterval (New-TimeSpan -Minutes {tick_minutes})"
             ),
             (
                 f"Register-ScheduledTask -TaskName {_ps_single_quote(tick_name)} "
-                "-Action $tickAction -Trigger $tickTrigger -Settings $settings -Force | Out-Null"
+                "-Action $tickAction -Trigger @($tickLogonTrigger, $tickRepeatTrigger) "
+                "-Settings $settings -Force | Out-Null"
             ),
             (
                 f"$backupAction = New-ScheduledTaskAction "
@@ -247,6 +315,50 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             (
                 f"Register-ScheduledTask -TaskName {_ps_single_quote(backup_name)} "
                 "-Action $backupAction -Trigger $backupTrigger -Settings $settings "
+                "-Force | Out-Null"
+            ),
+        ]
+        return "\n".join(lines)
+
+    def build_web_register_script(self, cfg: Any) -> str:
+        """Render the PowerShell script that registers the independent WebConsole logon task."""
+        prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+        web_name = f"{prefix}WebConsole"
+        python_exe, config_path, workdir, host, port = _extract_web_options(
+            cfg,
+            default_python=self.python_exe,
+        )
+        web_cmd = _build_web_console_command(
+            config_path,
+            host,
+            port,
+            python_exe=python_exe,
+            background=True,
+            platform_name="win32",
+        )
+        exec_bin = web_cmd[0]
+        web_args = subprocess.list2cmdline(web_cmd[1:])
+        wd_clause = f" -WorkingDirectory {_ps_single_quote(workdir)}" if workdir else ""
+
+        lines = [
+            "$ErrorActionPreference = 'Stop'",
+            "$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name",
+            (
+                "$webSettings = New-ScheduledTaskSettingsSet "
+                "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+                "-MultipleInstances IgnoreNew "
+                "-ExecutionTimeLimit (New-TimeSpan -Seconds 0) "
+                "-RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)"
+            ),
+            (
+                f"$webAction = New-ScheduledTaskAction "
+                f"-Execute {_ps_single_quote(exec_bin)} "
+                f"-Argument {_ps_single_quote(web_args)}{wd_clause}"
+            ),
+            "$webTrigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser",
+            (
+                f"Register-ScheduledTask -TaskName {_ps_single_quote(web_name)} "
+                "-Action $webAction -Trigger $webTrigger -Settings $webSettings "
                 "-Force | Out-Null"
             ),
         ]
@@ -290,49 +402,93 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
         except Exception:
             pass
 
-    def inspect(self) -> List[Dict[str, Any]]:
-        results: List[Dict[str, Any]] = []
+    def _inspect_single_task(self, task_name: str) -> Dict[str, Any]:
         schtasks = self._which("schtasks.exe") or self._which("schtasks") or "schtasks"
-        for task_name in (self.tick_task_name, self.backup_task_name):
-            entry: Dict[str, Any] = {
-                "name": task_name,
-                "exists": False,
-                "status": "missing",
-                "next_run": "",
-                "last_run": "",
-                "provider": self.name,
-            }
+        entry: Dict[str, Any] = {
+            "name": task_name,
+            "exists": False,
+            "status": "missing",
+            "next_run": "",
+            "last_run": "",
+            "provider": self.name,
+        }
+        try:
+            kwargs = self._subprocess_kwargs()
+            proc = self._run(
+                [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
+                **kwargs,
+            )
+            if proc.returncode == 0:
+                entry["exists"] = True
+                entry["status"] = "registered"
+                matched = _parse_schtasks_list_output(proc.stdout or "", entry)
+                if not matched and sys.platform.startswith("win"):
+                    # Under PYTHONUTF8=1 / pythonw.exe with CREATE_NO_WINDOW, schtasks.exe
+                    # writes localized labels using the Windows OEM console codepage.
+                    oem_kwargs = dict(kwargs)
+                    oem_kwargs["encoding"] = "oem"
+                    oem_proc = self._run(
+                        [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
+                        **oem_kwargs,
+                    )
+                    if oem_proc.returncode == 0:
+                        matched = _parse_schtasks_list_output(oem_proc.stdout or "", entry)
+                    if not matched:
+                        self._inspect_via_powershell(task_name, entry)
+        except Exception as exc:
+            entry["status"] = f"error: {exc}"
+        return entry
+
+    def inspect(self) -> List[Dict[str, Any]]:
+        return [
+            self._inspect_single_task(self.tick_task_name),
+            self._inspect_single_task(self.backup_task_name),
+        ]
+
+    def inspect_web_autostart(self) -> Dict[str, Any]:
+        entry = self._inspect_single_task(self.web_task_name)
+        installed = bool(entry.get("exists", False))
+        status = str(entry.get("status") or ("registered" if installed else "missing"))
+        status_lower = status.lower()
+        enabled = (
+            installed
+            and status_lower not in ("disabled", "missing", "")
+            and not status_lower.startswith("error")
+        )
+        detail = status if status_lower.startswith("error") else ""
+        return {
+            "supported": True,
+            "installed": installed,
+            "enabled": enabled,
+            "status": status,
+            "name": self.web_task_name,
+            "provider": self.name,
+            "detail": detail,
+            "last_run": str(entry.get("last_run") or ""),
+            "next_run": str(entry.get("next_run") or ""),
+        }
+
+    def _delete_tasks(self, task_names: Tuple[str, ...]) -> Tuple[List[str], List[str]]:
+        schtasks = self._which("schtasks.exe") or self._which("schtasks") or "schtasks"
+        errors: List[str] = []
+        removed: List[str] = []
+        for task_name in task_names:
             try:
-                kwargs = self._subprocess_kwargs()
                 proc = self._run(
-                    [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
-                    **kwargs,
+                    [schtasks, "/Delete", "/TN", task_name, "/F"],
+                    **self._subprocess_kwargs(),
                 )
                 if proc.returncode == 0:
-                    entry["exists"] = True
-                    entry["status"] = "registered"
-                    matched = _parse_schtasks_list_output(proc.stdout or "", entry)
-                    if (
-                        not matched
-                        and sys.platform.startswith("win")
-                        and self._run is subprocess.run
-                    ):
-                        # Under PYTHONUTF8=1 / pythonw.exe with CREATE_NO_WINDOW, schtasks.exe
-                        # writes localized labels using the Windows OEM console codepage.
-                        oem_kwargs = dict(kwargs)
-                        oem_kwargs["encoding"] = "oem"
-                        oem_proc = self._run(
-                            [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
-                            **oem_kwargs,
-                        )
-                        if oem_proc.returncode == 0:
-                            matched = _parse_schtasks_list_output(oem_proc.stdout or "", entry)
-                        if not matched:
-                            self._inspect_via_powershell(task_name, entry)
+                    removed.append(task_name)
+                else:
+                    msg = (proc.stderr or proc.stdout or "").strip()
+                    lowered = msg.lower()
+                    if "cannot find" in lowered or "not exist" in lowered or "找不到" in lowered:
+                        continue
+                    errors.append(f"{task_name}: {msg or proc.returncode}")
             except Exception as exc:
-                entry["status"] = f"error: {exc}"
-            results.append(entry)
-        return results
+                errors.append(f"{task_name}: {exc}")
+        return removed, errors
 
     def install(self, cfg: Any) -> Tuple[bool, str]:
         ps = self._which("powershell.exe") or self._which("powershell") or "powershell.exe"
@@ -360,29 +516,44 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
 
     def uninstall(self, cfg: Any) -> Tuple[bool, str]:
         prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
-        schtasks = self._which("schtasks.exe") or self._which("schtasks") or "schtasks"
-        errors: List[str] = []
-        removed: List[str] = []
-        for task_name in (f"{prefix}Tick", f"{prefix}BackupSync"):
-            try:
-                proc = self._run(
-                    [schtasks, "/Delete", "/TN", task_name, "/F"],
-                    **self._subprocess_kwargs(),
-                )
-                if proc.returncode == 0:
-                    removed.append(task_name)
-                else:
-                    msg = (proc.stderr or proc.stdout or "").strip()
-                    lowered = msg.lower()
-                    if "cannot find" in lowered or "not exist" in lowered or "找不到" in lowered:
-                        continue
-                    errors.append(f"{task_name}: {msg or proc.returncode}")
-            except Exception as exc:
-                errors.append(f"{task_name}: {exc}")
-
+        removed, errors = self._delete_tasks((f"{prefix}Tick", f"{prefix}BackupSync"))
         if errors:
             return False, "; ".join(errors)
         return True, f"Removed Windows scheduled tasks: {', '.join(removed) or 'none present'}"
+
+    def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        ps = self._which("powershell.exe") or self._which("powershell") or "powershell.exe"
+        script = self.build_web_register_script(cfg)
+        try:
+            proc = self._run(
+                [
+                    ps,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ],
+                **self._subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+                return True, f"Registered Windows Web Console autostart task: {prefix}WebConsole"
+            err = (proc.stderr or proc.stdout or "").strip()
+            return False, f"Failed to register Web Console task ({proc.returncode}): {err}"
+        except Exception as exc:
+            return False, f"Failed to register Web Console task: {type(exc).__name__}: {exc}"
+
+    def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+        removed, errors = self._delete_tasks((f"{prefix}WebConsole",))
+        if errors:
+            return False, "; ".join(errors)
+        return (
+            True,
+            f"Removed Windows Web Console autostart task: {', '.join(removed) or 'none present'}",
+        )
 
 
 class LinuxSystemdSchedulerProvider(SchedulerProvider):
@@ -412,6 +583,10 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
     @property
     def name(self) -> str:
         return "linux_systemd_user"
+
+    @property
+    def web_service_name(self) -> str:
+        return f"{self.unit_prefix}-web.service"
 
     def _effective_user(self) -> str:
         if self.username:
@@ -493,6 +668,39 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
             f"{prefix}-backup.service": backup_service,
             f"{prefix}-backup.timer": backup_timer,
         }
+
+    def render_web_unit(self, cfg: Any) -> Tuple[str, str]:
+        """Render the independent systemd --user service unit for Web Console autostart."""
+        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        python_exe, config_path, workdir, host, port = _extract_web_options(
+            cfg,
+            default_python=self.python_exe,
+        )
+        web_exec = " ".join(
+            shlex.quote(p)
+            for p in _build_web_console_command(
+                config_path,
+                host,
+                port,
+                python_exe=python_exe,
+                platform_name="linux",
+            )
+        )
+        wd_line = f"WorkingDirectory={workdir}\n" if workdir else ""
+        content = (
+            "[Unit]\n"
+            "Description=AstrBot Deadman Web Console\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"{wd_line}"
+            f"ExecStart={web_exec}\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        return f"{prefix}-web.service", content
 
     def check_linger(self) -> Tuple[Optional[bool], str]:
         """Inspect systemd user linger state via `loginctl show-user`."""
@@ -646,6 +854,137 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
 
         return True, f"Removed systemd user units: {', '.join(removed) or 'none present'}"
 
+    def inspect_web_autostart(self) -> Dict[str, Any]:
+        service_name = self.web_service_name
+        service_path = self.unit_dir / service_name
+        installed = service_path.is_file()
+        if not installed:
+            return {
+                "supported": True,
+                "installed": False,
+                "enabled": False,
+                "status": "missing",
+                "name": service_name,
+                "provider": self.name,
+                "detail": "",
+                "path": str(service_path),
+            }
+
+        systemctl = self._which("systemctl") or "systemctl"
+        status = "installed"
+        enabled = False
+        detail = ""
+        try:
+            proc = self._run(
+                [systemctl, "--user", "is-enabled", service_name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            out = (proc.stdout or "").strip()
+            lowered = out.lower()
+            if proc.returncode == 0 or lowered in (
+                "enabled",
+                "enabled-runtime",
+                "static",
+                "linked",
+                "linked-runtime",
+                "indirect",
+            ):
+                status = out or "enabled"
+                enabled = True
+            else:
+                status = out or "disabled"
+                enabled = False
+                err = (proc.stderr or "").strip()
+                if err:
+                    detail = err
+        except Exception as exc:
+            status = f"error: {exc}"
+            enabled = False
+            detail = str(exc)
+
+        return {
+            "supported": True,
+            "installed": True,
+            "enabled": enabled,
+            "status": status,
+            "name": service_name,
+            "provider": self.name,
+            "detail": detail,
+            "path": str(service_path),
+        }
+
+    def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        filename, content = self.render_web_unit(cfg)
+        self.unit_dir.mkdir(parents=True, exist_ok=True)
+        (self.unit_dir / filename).write_text(content, encoding="utf-8", newline="\n")
+
+        systemctl = self._which("systemctl") or "systemctl"
+        try:
+            reload_proc = self._run(
+                [systemctl, "--user", "daemon-reload"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if reload_proc.returncode != 0:
+                err = (reload_proc.stderr or reload_proc.stdout or "").strip()
+                return False, f"systemctl daemon-reload failed: {err}"
+
+            enable_proc = self._run(
+                [systemctl, "--user", "enable", "--now", filename],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if enable_proc.returncode != 0:
+                err = (enable_proc.stderr or enable_proc.stdout or "").strip()
+                return False, f"systemctl enable failed: {err}"
+        except Exception as exc:
+            return False, f"Failed to activate Web Console service: {type(exc).__name__}: {exc}"
+
+        linger_ok, linger_hint = self.check_linger()
+        msg = f"Installed systemd user service {filename} in {self.unit_dir}"
+        if linger_ok is False:
+            msg = f"{msg} ({linger_hint})"
+        return True, msg
+
+    def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        service_name = f"{prefix}-web.service"
+        systemctl = self._which("systemctl") or "systemctl"
+        try:
+            self._run(
+                [systemctl, "--user", "disable", "--now", service_name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+        removed: List[str] = []
+        target = self.unit_dir / service_name
+        if target.exists():
+            target.unlink()
+            removed.append(service_name)
+
+        try:
+            self._run(
+                [systemctl, "--user", "daemon-reload"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except Exception:
+            pass
+
+        return (
+            True,
+            f"Removed systemd Web Console service: {', '.join(removed) or 'none present'}",
+        )
+
 
 class CronSchedulerProvider(SchedulerProvider):
     """POSIX crontab fallback provider with idempotent fenced markers."""
@@ -678,6 +1017,14 @@ class CronSchedulerProvider(SchedulerProvider):
     @property
     def end_marker(self) -> str:
         return f"# {self.marker_prefix}:end"
+
+    @property
+    def web_begin_marker(self) -> str:
+        return f"# BEGIN {self.marker_prefix}-web"
+
+    @property
+    def web_end_marker(self) -> str:
+        return f"# END {self.marker_prefix}-web"
 
     def render_cron_block(self, cfg: Any) -> str:
         """Build the fenced crontab block for tick and backup-sync jobs."""
@@ -716,16 +1063,16 @@ class CronSchedulerProvider(SchedulerProvider):
             ]
         )
 
-    def strip_crontab_text(self, existing: str) -> str:
-        """Remove any existing fenced block while preserving all unrelated lines."""
+    @staticmethod
+    def _strip_fenced_block(existing: str, begin_marker: str, end_marker: str) -> str:
         kept: List[str] = []
         inside = False
         for line in existing.splitlines():
             stripped = line.strip()
-            if stripped == self.begin_marker:
+            if stripped == begin_marker:
                 inside = True
                 continue
-            if stripped == self.end_marker:
+            if stripped == end_marker:
                 inside = False
                 continue
             if not inside:
@@ -733,13 +1080,59 @@ class CronSchedulerProvider(SchedulerProvider):
         cleaned = "\n".join(kept).strip()
         return (cleaned + "\n") if cleaned else ""
 
-    def merge_crontab_text(self, existing: str, block: str) -> str:
-        """Idempotently replace or append the fenced block inside crontab text."""
-        base = self.strip_crontab_text(existing).rstrip("\n")
+    @classmethod
+    def _merge_fenced_block(
+        cls, existing: str, block: str, begin_marker: str, end_marker: str
+    ) -> str:
+        base = cls._strip_fenced_block(existing, begin_marker, end_marker).rstrip("\n")
         block_clean = block.strip()
         if not base:
             return block_clean + "\n"
         return f"{base}\n{block_clean}\n"
+
+    def strip_crontab_text(self, existing: str) -> str:
+        """Remove any existing guardian fenced block while preserving all unrelated lines."""
+        return self._strip_fenced_block(existing, self.begin_marker, self.end_marker)
+
+    def merge_crontab_text(self, existing: str, block: str) -> str:
+        """Idempotently replace or append the guardian fenced block inside crontab text."""
+        return self._merge_fenced_block(existing, block, self.begin_marker, self.end_marker)
+
+    def render_web_cron_block(self, cfg: Any) -> str:
+        """Build the independent fenced crontab block for Web Console @reboot autostart."""
+        python_exe, config_path, workdir, host, port = _extract_web_options(
+            cfg,
+            default_python=self.python_exe,
+        )
+        web_cmd = " ".join(
+            shlex.quote(p)
+            for p in _build_web_console_command(
+                config_path,
+                host,
+                port,
+                python_exe=python_exe,
+                platform_name="linux",
+            )
+        )
+        if workdir:
+            web_cmd = f"cd {shlex.quote(workdir)} && {web_cmd}"
+        return "\n".join(
+            [
+                self.web_begin_marker,
+                f"@reboot {web_cmd} >/dev/null 2>&1 &",
+                self.web_end_marker,
+            ]
+        )
+
+    def strip_web_crontab_text(self, existing: str) -> str:
+        """Remove only the Web Console fenced block while preserving guardian & user lines."""
+        return self._strip_fenced_block(existing, self.web_begin_marker, self.web_end_marker)
+
+    def merge_web_crontab_text(self, existing: str, block: str) -> str:
+        """Idempotently replace or append only the Web Console fenced block."""
+        return self._merge_fenced_block(
+            existing, block, self.web_begin_marker, self.web_end_marker
+        )
 
     def _read_crontab(self) -> Tuple[bool, str]:
         crontab = self._which("crontab") or "crontab"
@@ -830,6 +1223,69 @@ class CronSchedulerProvider(SchedulerProvider):
             return False, detail
         return True, f"Removed crontab entries under {self.begin_marker}"
 
+    def inspect_web_autostart(self) -> Dict[str, Any]:
+        block_name = f"{self.marker_prefix}-web"
+        ok, content = self._read_crontab()
+        if not ok:
+            return {
+                "supported": True,
+                "installed": False,
+                "enabled": False,
+                "status": f"error: {content}",
+                "name": block_name,
+                "provider": self.name,
+                "detail": content,
+                "entries": [],
+            }
+        entries: List[str] = []
+        inside = False
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped == self.web_begin_marker:
+                inside = True
+                continue
+            if stripped == self.web_end_marker:
+                inside = False
+                continue
+            if inside and stripped and not stripped.startswith("#"):
+                entries.append(stripped)
+
+        installed = bool(entries)
+        return {
+            "supported": True,
+            "installed": installed,
+            "enabled": installed,
+            "status": "installed" if installed else "missing",
+            "name": block_name,
+            "provider": self.name,
+            "detail": "",
+            "entries": entries,
+        }
+
+    def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        ok, existing = self._read_crontab()
+        if not ok:
+            return False, f"Failed to read crontab: {existing}"
+        block = self.render_web_cron_block(cfg)
+        merged = self.merge_web_crontab_text(existing, block)
+        wrote, detail = self._write_crontab(merged)
+        if not wrote:
+            return False, detail
+        return True, f"Installed Web Console crontab entry under {self.web_begin_marker}"
+
+    def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        del cfg
+        ok, existing = self._read_crontab()
+        if not ok:
+            return False, f"Failed to read crontab: {existing}"
+        stripped = self.strip_web_crontab_text(existing)
+        if stripped == existing:
+            return True, "No Web Console crontab entries found"
+        wrote, detail = self._write_crontab(stripped)
+        if not wrote:
+            return False, detail
+        return True, f"Removed Web Console crontab entries under {self.web_begin_marker}"
+
 
 class MacOSLaunchdSchedulerProvider(SchedulerProvider):
     """macOS LaunchAgents provider generating XML plists via stdlib plistlib."""
@@ -856,6 +1312,14 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
     @property
     def name(self) -> str:
         return "macos_launchd"
+
+    @property
+    def web_label(self) -> str:
+        return f"{self.label_prefix}.web"
+
+    @property
+    def web_plist_name(self) -> str:
+        return f"{self.web_label}.plist"
 
     def build_plists(self, cfg: Any) -> Dict[str, bytes]:
         """Generate valid XML LaunchAgent plists for tick and backup jobs."""
@@ -895,6 +1359,30 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
             f"{tick_label}.plist": plistlib.dumps(tick_dict, fmt=plistlib.FMT_XML),
             f"{backup_label}.plist": plistlib.dumps(backup_dict, fmt=plistlib.FMT_XML),
         }
+
+    def build_web_plist(self, cfg: Any) -> Tuple[str, bytes]:
+        """Generate the independent LaunchAgent XML plist for Web Console autostart."""
+        prefix = str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix)
+        web_label = f"{prefix}.web"
+        python_exe, config_path, workdir, host, port = _extract_web_options(
+            cfg,
+            default_python=self.python_exe,
+        )
+        web_dict: Dict[str, Any] = {
+            "Label": web_label,
+            "ProgramArguments": _build_web_console_command(
+                config_path,
+                host,
+                port,
+                python_exe=python_exe,
+                platform_name="darwin",
+            ),
+            "RunAtLoad": True,
+            "KeepAlive": {"SuccessfulExit": False},
+        }
+        if workdir:
+            web_dict["WorkingDirectory"] = workdir
+        return f"{web_label}.plist", plistlib.dumps(web_dict, fmt=plistlib.FMT_XML)
 
     def inspect(self) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
@@ -973,6 +1461,95 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
                 plist_path.unlink()
                 removed.append(filename)
         return True, f"Removed macOS LaunchAgents: {', '.join(removed) or 'none present'}"
+
+    def inspect_web_autostart(self) -> Dict[str, Any]:
+        path = self.agents_dir / self.web_plist_name
+        if not path.is_file():
+            return {
+                "supported": True,
+                "installed": False,
+                "enabled": False,
+                "status": "missing",
+                "name": self.web_label,
+                "provider": self.name,
+                "detail": "",
+                "path": str(path),
+            }
+        try:
+            data = plistlib.loads(path.read_bytes())
+            disabled = bool(data.get("Disabled", False))
+            return {
+                "supported": True,
+                "installed": True,
+                "enabled": not disabled,
+                "status": "disabled" if disabled else "installed",
+                "name": self.web_label,
+                "provider": self.name,
+                "detail": "",
+                "path": str(path),
+                "program_arguments": data.get("ProgramArguments", []),
+            }
+        except Exception as exc:
+            return {
+                "supported": True,
+                "installed": True,
+                "enabled": False,
+                "status": f"error: invalid_plist: {exc}",
+                "name": self.web_label,
+                "provider": self.name,
+                "detail": f"invalid_plist: {exc}",
+                "path": str(path),
+            }
+
+    def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        filename, raw_xml = self.build_web_plist(cfg)
+        self.agents_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.agents_dir / filename
+        dest.write_bytes(raw_xml)
+
+        launchctl = self._which("launchctl") or "launchctl"
+        try:
+            self._run(
+                [launchctl, "unload", str(dest)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            proc = self._run(
+                [launchctl, "load", "-w", str(dest)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                return False, f"{filename}: {err or proc.returncode}"
+        except Exception as exc:
+            return False, f"{filename}: {exc}"
+        return True, f"Installed macOS Web Console LaunchAgent {filename} in {self.agents_dir}"
+
+    def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        prefix = str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix)
+        filename = f"{prefix}.web.plist"
+        plist_path = self.agents_dir / filename
+        launchctl = self._which("launchctl") or "launchctl"
+        removed: List[str] = []
+        if plist_path.exists():
+            try:
+                self._run(
+                    [launchctl, "unload", "-w", str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+            plist_path.unlink()
+            removed.append(filename)
+        return (
+            True,
+            f"Removed macOS Web Console LaunchAgent: {', '.join(removed) or 'none present'}",
+        )
 
 
 class DaemonSchedulerProvider(SchedulerProvider):
@@ -1082,6 +1659,37 @@ class DaemonSchedulerProvider(SchedulerProvider):
             True,
             "Daemon mode has no external OS scheduler jobs; "
             "stop the `astrbot-deadman daemon` process or container.",
+        )
+
+    def inspect_web_autostart(self) -> Dict[str, Any]:
+        return {
+            "supported": False,
+            "installed": False,
+            "enabled": False,
+            "status": "unsupported",
+            "name": "astrbot-deadman-daemon",
+            "provider": self.name,
+            "detail": (
+                "Container/daemon mode manages autostart externally "
+                "(e.g. Docker `restart: unless-stopped` with "
+                "`astrbot-deadman daemon --with-console`)."
+            ),
+        }
+
+    def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        del cfg
+        return (
+            False,
+            "Web console autostart is managed by the container runtime "
+            "(use Docker `restart: unless-stopped` with `astrbot-deadman daemon --with-console`).",
+        )
+
+    def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        del cfg
+        return (
+            False,
+            "Daemon mode has no external Web Console autostart task; "
+            "manage container lifecycle via Docker `restart: unless-stopped`.",
         )
 
 

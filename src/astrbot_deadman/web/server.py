@@ -914,6 +914,42 @@ def _normalize_task_entries(raw_tasks: Sequence[Mapping[str, Any]]) -> List[Dict
     return normalized
 
 
+def _normalize_web_autostart(
+    raw: Optional[Mapping[str, Any]],
+    *,
+    provider_name: str = "unknown",
+) -> Dict[str, Any]:
+    """Normalize scheduler.inspect_web_autostart() into the locked API contract."""
+    if not isinstance(raw, Mapping):
+        return {
+            "supported": False,
+            "installed": False,
+            "enabled": False,
+            "status": "unsupported",
+            "name": "AstrBotDeadmanWebConsole",
+            "provider": provider_name,
+            "detail": "",
+        }
+    supported = bool(raw.get("supported", True))
+    installed = bool(raw.get("installed", False)) if supported else False
+    enabled = bool(raw.get("enabled", installed)) if supported else False
+    default_status = ("Ready" if enabled else "missing") if supported else "unsupported"
+    result: Dict[str, Any] = {
+        "supported": supported,
+        "installed": installed,
+        "enabled": enabled,
+        "status": str(raw.get("status") or default_status),
+        "name": str(raw.get("name") or "AstrBotDeadmanWebConsole"),
+        "provider": str(raw.get("provider") or provider_name),
+        "detail": str(raw.get("detail") or ""),
+    }
+    if "last_run" in raw:
+        result["last_run"] = str(raw.get("last_run") or "")
+    if "next_run" in raw:
+        result["next_run"] = str(raw.get("next_run") or "")
+    return result
+
+
 def build_bootstrap_files(
     cfg: DeadmanConfig,
     *,
@@ -1183,6 +1219,15 @@ class DemoBackend:
                 "provider": "demo",
             },
         ]
+        self.web_autostart: Dict[str, Any] = {
+            "supported": True,
+            "installed": False,
+            "enabled": False,
+            "status": "missing",
+            "name": "AstrBotDeadmanWebConsole",
+            "provider": "demo_scheduler",
+            "detail": "",
+        }
 
     def is_english(self) -> bool:
         return str(self.cfg.profile.language or "zh").strip().lower().startswith("en")
@@ -1494,6 +1539,7 @@ class DemoBackend:
                 "message": {"text": self.get_message_text(), "source": self.message_source},
                 "audit": self._mock_audit(),
                 "tasks": list(self.tasks),
+                "web_autostart": dict(self.web_autostart),
                 "active_job": active_job,
             }
 
@@ -2957,6 +3003,8 @@ class DeadmanWebServer:
                 {"name": "scheduler", "state": f"error: {exc}", "last_run": "", "next_run": ""}
             ]
 
+        web_autostart = self._inspect_web_autostart()
+
         return {
             "ok": True,
             "csrf_token": csrf_token,
@@ -2976,6 +3024,7 @@ class DeadmanWebServer:
             "message": self._read_message_state(refresh=refresh),
             "audit": self._read_audit_state(),
             "tasks": tasks,
+            "web_autostart": web_autostart,
             "active_job": self.jobs.active_job_summary(),
         }
 
@@ -3159,10 +3208,18 @@ class DeadmanWebServer:
             return self._handle_post_disarm(body)
         if path == "/api/unlock-trigger":
             return self._handle_post_unlock_trigger(body)
+        if path == "/api/tasks":
+            return self._handle_post_tasks_unified(body)
         if path == "/api/tasks/install":
-            return self._handle_post_tasks(install=True)
+            return self._handle_post_tasks(
+                install=True,
+                scope=str(body.get("scope") or "guardian").strip().lower(),
+            )
         if path == "/api/tasks/uninstall":
-            return self._handle_post_tasks(install=False)
+            return self._handle_post_tasks(
+                install=False,
+                scope=str(body.get("scope") or "guardian").strip().lower(),
+            )
         return 404, {"ok": False, "error": "not_found"}
 
     # --- Individual POST Handlers ---
@@ -4092,34 +4149,172 @@ class DeadmanWebServer:
         self._invalidate_remote_cache()
         return (200 if res.ok else 400), {"ok": res.ok, **res.to_dict()}
 
-    def _handle_post_tasks(self, *, install: bool) -> Tuple[int, Dict[str, Any]]:
-        if self.demo is not None:
-            state_str = "Ready" if install else "Not Installed"
-            for t in self.demo.tasks:
-                t["state"] = state_str
-                t["status"] = state_str
-                t["exists"] = install
-            return 200, {
-                "ok": True,
-                "demo_mode": True,
-                "detail": self.demo.tr(
-                    "演示模式：计划任务已安装。" if install else "演示模式：计划任务已卸载。",
-                    f"Demo mode: scheduled tasks {'installed' if install else 'uninstalled'}.",
-                ),
-                "tasks": list(self.demo.tasks),
-            }
-
-        sched_cfg: Dict[str, Any] = {
+    def _build_sched_cfg(self) -> Dict[str, Any]:
+        web_host = (self.bind_host or self.cfg.web.bind_host or "127.0.0.1").strip() or "127.0.0.1"
+        web_port = self._requested_port if self._requested_port > 0 else int(self.cfg.web.port)
+        return {
             "python_exe": sys.executable,
             "config_path": str(self.config_path) if self.config_path else None,
             "workdir": str(self.cfg.base_dir) if self.cfg.base_dir else str(runtime_base_dir()),
+            "web_host": web_host,
+            "web_port": web_port,
+            "no_browser": True,
         }
-        if install:
-            ok, detail = self.scheduler_provider.install(sched_cfg)
+
+    def _inspect_web_autostart(self) -> Dict[str, Any]:
+        provider_name = str(getattr(self.scheduler_provider, "name", "unknown"))
+        inspect_fn = getattr(self.scheduler_provider, "inspect_web_autostart", None)
+        if not callable(inspect_fn):
+            return _normalize_web_autostart(None, provider_name=provider_name)
+        try:
+            raw = inspect_fn()
+        except Exception as exc:
+            return {
+                "supported": False,
+                "installed": False,
+                "enabled": False,
+                "status": f"error: {exc}",
+                "name": "AstrBotDeadmanWebConsole",
+                "provider": provider_name,
+                "detail": str(exc),
+            }
+        return _normalize_web_autostart(raw, provider_name=provider_name)
+
+    def _handle_post_tasks_unified(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        raw_action = str(body.get("action") or "").strip().lower()
+        if raw_action not in ("install", "uninstall"):
+            return 400, {
+                "ok": False,
+                "error": "invalid_action",
+                "message": "Field 'action' must be 'install' or 'uninstall'.",
+                "detail": "Field 'action' must be 'install' or 'uninstall'.",
+            }
+        raw_scope = str(body.get("scope") or "guardian").strip().lower()
+        return self._handle_post_tasks(install=(raw_action == "install"), scope=raw_scope)
+
+    def _handle_post_tasks(
+        self,
+        *,
+        install: bool,
+        scope: str = "guardian",
+    ) -> Tuple[int, Dict[str, Any]]:
+        action = "install" if install else "uninstall"
+        norm_scope = (scope or "guardian").strip().lower()
+        if norm_scope not in ("guardian", "web"):
+            return 400, {
+                "ok": False,
+                "error": "invalid_scope",
+                "message": f"Invalid task scope {scope!r}; expected 'guardian' or 'web'.",
+                "detail": f"Invalid task scope {scope!r}; expected 'guardian' or 'web'.",
+            }
+
+        if self.demo is not None:
+            with self.demo._lock:
+                if norm_scope == "web":
+                    if install:
+                        self.demo.web_autostart = {
+                            "supported": True,
+                            "installed": True,
+                            "enabled": True,
+                            "status": "Ready",
+                            "name": "AstrBotDeadmanWebConsole",
+                            "provider": "demo_scheduler",
+                            "detail": self.demo.tr(
+                                "演示模式：已启用登录静默启动 Web 控制台（不弹窗）。",
+                                "Demo mode: silent login autostart enabled for Web Console.",
+                            ),
+                        }
+                        msg = self.demo.tr(
+                            "演示模式：开机静默启动 Web 控制台已开启。",
+                            "Demo mode: silent boot Web Console enabled.",
+                        )
+                    else:
+                        self.demo.web_autostart = {
+                            "supported": True,
+                            "installed": False,
+                            "enabled": False,
+                            "status": "missing",
+                            "name": "AstrBotDeadmanWebConsole",
+                            "provider": "demo_scheduler",
+                            "detail": "",
+                        }
+                        msg = self.demo.tr(
+                            "演示模式：开机静默启动 Web 控制台已关闭。",
+                            "Demo mode: silent boot Web Console disabled.",
+                        )
+                else:
+                    state_str = "Ready" if install else "Not Installed"
+                    for t in self.demo.tasks:
+                        t["state"] = state_str
+                        t["status"] = state_str
+                        t["exists"] = install
+                    msg = self.demo.tr(
+                        "演示模式：开机静默守护任务已开启。"
+                        if install
+                        else "演示模式：开机静默守护任务已卸载。",
+                        f"Demo mode: guardian scheduled tasks "
+                        f"{'installed' if install else 'uninstalled'}.",
+                    )
+                tasks_copy = [dict(t) for t in self.demo.tasks]
+                web_copy = dict(self.demo.web_autostart)
+            return 200, {
+                "ok": True,
+                "demo_mode": True,
+                "scope": norm_scope,
+                "action": action,
+                "message": msg,
+                "detail": msg,
+                "tasks": tasks_copy,
+                "scheduled_tasks": tasks_copy,
+                "web_autostart": web_copy,
+            }
+
+        sched_cfg = self._build_sched_cfg()
+        if norm_scope == "web":
+            fn_name = "install_web_autostart" if install else "uninstall_web_autostart"
+            web_fn = getattr(self.scheduler_provider, fn_name, None)
+            if not callable(web_fn):
+                tasks = _normalize_task_entries(self.scheduler_provider.inspect())
+                web_autostart = self._inspect_web_autostart()
+                msg = "Web console autostart is not supported by the active scheduler provider."
+                return 400, {
+                    "ok": False,
+                    "error": "web_autostart_unsupported",
+                    "scope": norm_scope,
+                    "action": action,
+                    "message": msg,
+                    "detail": msg,
+                    "tasks": tasks,
+                    "scheduled_tasks": tasks,
+                    "web_autostart": web_autostart,
+                }
+            ok, detail = web_fn(sched_cfg)
         else:
-            ok, detail = self.scheduler_provider.uninstall(sched_cfg)
+            if install:
+                ok, detail = self.scheduler_provider.install(sched_cfg)
+            else:
+                ok, detail = self.scheduler_provider.uninstall(sched_cfg)
+
         tasks = _normalize_task_entries(self.scheduler_provider.inspect())
-        return (200 if ok else 500), {"ok": ok, "detail": detail, "tasks": tasks}
+        web_autostart = self._inspect_web_autostart()
+        payload: Dict[str, Any] = {
+            "ok": ok,
+            "scope": norm_scope,
+            "action": action,
+            "message": detail,
+            "detail": detail,
+            "tasks": tasks,
+            "scheduled_tasks": tasks,
+            "web_autostart": web_autostart,
+        }
+        if ok:
+            status_code = 200
+        elif norm_scope == "web" and not web_autostart.get("supported", True):
+            status_code = 400
+            payload["error"] = "web_autostart_unsupported"
+        else:
+            status_code = 500
+        return status_code, payload
 
     # --- Lifecycle Management ---
 

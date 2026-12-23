@@ -40,7 +40,7 @@
 
 ## 核心特性一览
 
-- **零服务器双保险架构**：本机守护进程（Task Scheduler / `systemd` / `launchd` / Docker Daemon）与 GitHub 私有库 Actions 看门狗互相兜底；平时仓库锁定 `PRIVATE`，本机关机后云端无缝接管，触发后自动写入 `trigger_locked` 只读锁防止误覆盖。
+- **零服务器双保险 + 双独立开机自启开关**：本机守护（Task Scheduler / `systemd` / `launchd` / Docker Daemon）与 GitHub 私有库 Actions 看门狗互相兜底；控制台「开机自启与后台守护」提供两个独立开关——**「开机静默守护」**（登录即刻唤醒 + 每 15 分钟静默巡检心跳 + 每日补跑快照，**平时 0 MB 常驻内存**）与可选的**「开机静默启动 Web 控制台」**（登录后台静默监听端口、绝不自动弹出浏览器，方便随时秒开或接收外部 Webhook 续命）；平时仓库锁定 `PRIVATE`，本机关机后云端无缝接管，触发后自动写入 `trigger_locked` 只读锁防止误覆盖。
 - **AstrBot 18 平台通用脱敏 + 3 档私聊策略 + 4 档插件管理**：严格按 `split(":", 2)` 解析全部 18 个内置平台（含 AstrBot 4.30+ 规范 UMO 群聊去重、停用平台折叠，以及 Telegram `#`、WebChat `!`、飞书/Misskey `%`、微信 `@`、钉钉 `+/=`、Matrix `:` 与 `unique_session=True` 复合会话）；私聊默认 **`strip_all`（清除全部私聊）**，亦可按需切换 **`whitelist_only`（仅保留白名单私聊，未选陌生人私聊仍由审计门禁 3/5/7 硬拦截）** 或 **`keep_all`（保留全部私聊）**——无论哪种模式，API 密钥、Token、中转站、`admins_id`、Cookie、OS 本机路径与自定义敏感词始终 **100% 强制脱敏**。
 - **智能插件识别与 4 档处置策略**：零依赖自动解析插件中文名与简介（`metadata.yaml` + `.astrbot-plugin/i18n/`）、自动识别 **`已卸载残留`** 孤儿数据目录，并提供一键预设、批量管理、可展开 `plugin_data/` 文件抽屉与悬浮说明提示；未知第三方插件默认 **`仅留插件·不含数据`（`holdback`）**。
 - **独立 7/7 零泄漏审计门禁 & ~3.6× 高速 SQLite 清洗引擎**：归档构建后在独立黑盒校验器中依次跑完 7 道硬拦截门禁（清单 SHA-256、禁用路径与运行时 DB、主人与私聊策略核验、密钥与中转站、SQLite `secure_delete` / `VACUUM` 残影与 FTS5 完整性、OS 用户路径与自定义敏感词、主库关系链与安全表不变量），配合优化后的 SQLite 批量清洗管线（大型数据库处理提速约 **3.6×**）；**只要任意一门命中 ≥ 1 条，立即销毁本地产物并中止上传**。
@@ -109,7 +109,7 @@ astrbot-deadman console
 1. **自动扫描数据目录与隐私范围**：一键探测 AstrBot `data/`（或切换为通用目录），通过与「规则与周期」完全统一的交互式范围选择器勾选白名单群聊、确认 3 档私聊策略（默认彻底清除所有私聊），并借助自动识别的中文插件名、一键预设与 `plugin_data/` 文件抽屉确认第三方插件 4 档策略。
 2. **绑定 GitHub 私有库**：新建一个**私有仓库** `<your-username>/<your-private-vault>`，填入仅授权该单仓的 Fine-Grained PAT，选择云端巡检间隔（默认 `3h ≈ 240 分钟/月`），点击「一键初始化私有库」。
 3. **首次试打包与 7/7 审计**：观察实时日志跑通脱敏打包、7/7 零泄漏审计与沙箱校验。
-4. **演练与收尾**：预览 5 分钟确认弹窗、测试 Webhook/邮件提醒，注册 Windows 计划任务（`astrbot-deadman tasks install`）。系统默认保持在 **演练模式（DRILL）**，确认一切满意后再手动掀开红色安全盖正式上膛。
+4. **演练与收尾**：预览 5 分钟确认弹窗、测试 Webhook/邮件提醒，并在「规则与周期 → 开机自启与后台守护」中按需开启 **开机静默守护（0 MB）** 以及可选的 **开机静默启动 Web 控制台（后台静默不弹窗）**（或命令行运行 `astrbot-deadman tasks install`）。系统默认保持在 **演练模式（DRILL）**，确认一切满意后再手动掀开红色安全盖正式上膛。
 
 ### 2. Linux / macOS（桌面或无头服务器）
 
@@ -208,7 +208,7 @@ AstrBot 生态拥有大量社区插件，其数据结构各不相同。控制台
 <details>
 <summary><strong>1. 关掉浏览器窗口或重启电脑后，监控还会继续运行吗？</strong></summary>
 
-会。Web 控制台只是交互界面，不是核心计时器。后台调度由系统原生计划任务（Windows Task Scheduler、Linux `systemd --user` / `crontab`、macOS `launchd`）或 Docker `daemon` 独立运行。关闭窗口、注销甚至重启后都会自动恢复巡检与同步。
+会。Web 控制台只是交互界面，不是核心计时器。开启控制台「开机自启与后台守护」中的 **开机静默守护（平时 0 MB）** 后，由系统原生计划任务（Windows Task Scheduler、Linux `systemd --user` / `crontab`、macOS `launchd`）或 Docker `daemon` 独立运行，关闭窗口、注销甚至重启后都会自动恢复巡检与同步；若希望开机后也能直接秒开控制台或接收外部 Webhook 续命，可按需同时打开可选的 **开机静默启动 Web 控制台**（后台静默运行，绝不自动弹出浏览器窗口）。
 </details>
 
 <details>

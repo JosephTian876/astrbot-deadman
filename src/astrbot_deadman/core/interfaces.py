@@ -80,6 +80,28 @@ class SchedulerProvider(ABC):
     def uninstall(self, cfg: Any) -> Tuple[bool, str]:
         """Unregister periodic deadman jobs."""
 
+    def inspect_web_autostart(self) -> Dict[str, Any]:
+        """Inspect optional Web Console login-autostart service status."""
+        return {
+            "supported": False,
+            "installed": False,
+            "enabled": False,
+            "status": "unsupported",
+            "name": "",
+            "provider": self.name,
+            "detail": "Not supported on this scheduler",
+        }
+
+    def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        """Install optional Web Console login-autostart service."""
+        del cfg
+        return False, "Web console autostart is not supported by this scheduler"
+
+    def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
+        """Unregister optional Web Console login-autostart service."""
+        del cfg
+        return False, "Web console autostart is not supported by this scheduler"
+
 
 class PopupProvider(ABC):
     """Presents an interactive pre-trigger veto confirmation prompt to the owner."""

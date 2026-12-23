@@ -14,7 +14,8 @@ import * as store from '../store.js';
 import { t, getLang, localizeTaskState, getWebhookMeta, listWebhookProviders } from '../i18n.js';
 import { createIcon } from '../icons.js';
 import { createSegmented } from '../ui/segmented.js';
-import { setDrawerOpen } from '../ui/drawer.js';
+import { setDrawerOpen, bindDrawerToggle } from '../ui/drawer.js';
+import { setTooltip } from '../ui/tooltip.js';
 import { openModal, closeModal } from '../ui/modal.js';
 import { showToast } from '../ui/toast.js';
 import { mountScopePicker } from '../components/scope-picker.js';
@@ -44,6 +45,8 @@ const _ctx = {
   whModalMode: 'webhook', // 'webhook' | 'contact'
   whEditIndex: -1,
   whSelectedProvider: 'telegram',
+  autostartBusy: { guardian: false, web: false },
+  webHighlightTimer: null,
 };
 
 function syncInputIfNotFocused(el, nextValue) {
@@ -559,21 +562,119 @@ async function handleTestGithub() {
   }
 }
 
-async function handleTasksAction(install) {
-  if (!install && _ctx.confirmDialog) {
+function isTaskReadyEntry(tk) {
+  if (!tk) return false;
+  if (tk.exists === false) return false;
+  const s = String(tk.state || tk.status || '').trim().toLowerCase();
+  return s === 'ready' || s === 'running' || s === 'active' || s === 'installed' || s === 'registered';
+}
+
+function getWebAutostartState() {
+  const raw = store.getState().bootstrap?.web_autostart;
+  if (raw && typeof raw === 'object') {
+    const supported = raw.supported !== false;
+    const installed = supported && Boolean(raw.installed);
+    const enabled = supported && Boolean(raw.enabled);
+    return {
+      supported,
+      installed,
+      enabled,
+      status: String(raw.status || (supported ? (enabled ? 'Ready' : 'missing') : 'unsupported')),
+      name: String(raw.name || 'AstrBotDeadmanWebConsole'),
+      provider: String(raw.provider || ''),
+      detail: String(raw.detail || ''),
+      last_run: String(raw.last_run || ''),
+      next_run: String(raw.next_run || ''),
+    };
+  }
+  return {
+    supported: false,
+    installed: false,
+    enabled: false,
+    status: 'missing',
+    name: 'AstrBotDeadmanWebConsole',
+    provider: '',
+    detail: '',
+    last_run: '',
+    next_run: '',
+  };
+}
+
+function setAutostartBadge(badgeEl, ledEl, textEl, { label, tagClass, ledClass }) {
+  if (badgeEl) badgeEl.className = `tag mono autostart-status-badge ${tagClass}`;
+  if (ledEl) ledEl.className = `led ${ledClass}`;
+  if (textEl) textEl.textContent = label;
+}
+
+function renderWebhookPairingHint() {
+  const drawer = $('webhook-keepalive-hint-drawer');
+  if (!drawer) return;
+  const st = store.getState();
+  const webhookOn = Boolean(st.draft.activity.webhook_keepalive_enabled);
+  const webAuto = getWebAutostartState();
+  const shouldShow = Boolean(st.bootstrap) && webhookOn && webAuto.supported && !webAuto.enabled;
+  setDrawerOpen(drawer, shouldShow);
+}
+
+function jumpToWebAutostart() {
+  const card = $('autostart-card-web') || $('sec-tasks');
+  if (card) {
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  if (card && card.id === 'autostart-card-web') {
+    card.classList.remove('is-highlight-pulse');
+    void card.offsetWidth;
+    card.classList.add('is-highlight-pulse');
+    if (_ctx.webHighlightTimer !== null) {
+      window.clearTimeout(_ctx.webHighlightTimer);
+    }
+    _ctx.webHighlightTimer = window.setTimeout(() => {
+      card.classList.remove('is-highlight-pulse');
+      _ctx.webHighlightTimer = null;
+    }, 2000);
+  }
+  window.setTimeout(() => {
+    const inp = $('cfg-autostart-web');
+    if (inp && !inp.disabled) inp.focus({ preventScroll: true });
+  }, 360);
+}
+
+async function handleAutostartToggle(scope, install) {
+  const normScope = scope === 'web' ? 'web' : 'guardian';
+  if (_ctx.autostartBusy[normScope]) return;
+
+  if (normScope === 'guardian' && !install && _ctx.confirmDialog) {
     const ok = await _ctx.confirmDialog({
       title: t('confirm.uninstall_tasks_title'),
       desc: t('confirm.uninstall_tasks_desc'),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok) {
+      renderTasks();
+      return;
+    }
   }
-  const res = await api.manageTasks(install);
-  if (res.ok) {
-    showToast(install ? t('toast.tasks_installed') : t('toast.tasks_uninstalled'), 'ok');
-    if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
-  } else {
-    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+
+  _ctx.autostartBusy[normScope] = true;
+  renderTasks();
+
+  try {
+    const res = await api.manageTasks(Boolean(install), normScope);
+    if (res.ok) {
+      const toastKey = normScope === 'web'
+        ? (install ? 'toast.web_autostart_enabled' : 'toast.web_autostart_disabled')
+        : (install ? 'toast.guardian_enabled' : 'toast.guardian_disabled');
+      showToast(t(toastKey), 'ok');
+      if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
+    } else {
+      const detail = (res.data && (res.data.message || res.data.detail)) || t('log.failed');
+      showToast(detail, 'danger');
+    }
+  } catch (err) {
+    showToast(String(err || t('log.failed')), 'danger');
+  } finally {
+    _ctx.autostartBusy[normScope] = false;
+    renderTasks();
   }
 }
 
@@ -583,6 +684,151 @@ async function handleTasksAction(install) {
 
 export function renderTasks() {
   const st = store.getState();
+  const tasks = Array.isArray(st.tasks) ? st.tasks : [];
+  const webAuto = getWebAutostartState();
+
+  const isGuardianDaemon = tasks.length > 0 && tasks.every((tk) => String(tk.provider || '').toLowerCase() === 'daemon');
+  const totalGuardian = tasks.length;
+  const readyGuardian = tasks.filter(isTaskReadyEntry).length;
+  const guardianPartial = !isGuardianDaemon && totalGuardian > 0 && readyGuardian > 0 && readyGuardian < totalGuardian;
+  const guardianEnabled = !isGuardianDaemon && totalGuardian > 0 && readyGuardian > 0;
+
+  // --- Switch 1: Silent Boot Guardian ---
+  const gCard = $('autostart-card-guardian');
+  const gInput = $('cfg-autostart-guardian');
+  const gBadge = $('autostart-guardian-badge');
+  const gLed = $('autostart-guardian-led');
+  const gStatus = $('autostart-guardian-status');
+  const gBusy = Boolean(_ctx.autostartBusy.guardian);
+
+  if (gCard) {
+    gCard.classList.toggle('is-enabled', (guardianEnabled && !guardianPartial) || (isGuardianDaemon && readyGuardian > 0));
+    gCard.classList.toggle('is-partial', guardianPartial);
+    gCard.classList.toggle('is-unsupported', isGuardianDaemon);
+    setTooltip(gCard, {
+      title: t('rules.autostart.guardian_tip_title'),
+      body: t('rules.autostart.guardian_tip_body'),
+      meta: t('rules.autostart.guardian_tip_meta'),
+      tone: guardianPartial ? 'warn' : 'ok',
+    });
+  }
+  if (gInput) {
+    gInput.disabled = gBusy || isGuardianDaemon;
+    gInput.checked = isGuardianDaemon ? readyGuardian > 0 : guardianEnabled;
+  }
+  if (gBusy) {
+    setAutostartBadge(gBadge, gLed, gStatus, {
+      label: t('rules.autostart.status_busy'),
+      tagClass: 'tag-info',
+      ledClass: 'led-info led-pulse',
+    });
+  } else if (isGuardianDaemon) {
+    setAutostartBadge(gBadge, gLed, gStatus, {
+      label: t('rules.autostart.status_container'),
+      tagClass: 'tag-neutral',
+      ledClass: readyGuardian > 0 ? 'led-ok' : 'led-idle',
+    });
+  } else if (guardianPartial) {
+    setAutostartBadge(gBadge, gLed, gStatus, {
+      label: t('rules.autostart.status_partial', { ok: readyGuardian, total: totalGuardian }),
+      tagClass: 'tag-warn',
+      ledClass: 'led-warn led-pulse',
+    });
+  } else if (guardianEnabled) {
+    setAutostartBadge(gBadge, gLed, gStatus, {
+      label: t('rules.autostart.status_ready'),
+      tagClass: 'tag-ok',
+      ledClass: 'led-ok',
+    });
+  } else {
+    setAutostartBadge(gBadge, gLed, gStatus, {
+      label: t('rules.autostart.status_off'),
+      tagClass: 'tag-neutral',
+      ledClass: 'led-idle',
+    });
+  }
+
+  // Show prominent repair button whenever Guardian tasks are partially registered (e.g. 1/2)
+  const repairBtn = $('btn-tasks-repair');
+  if (repairBtn) {
+    repairBtn.classList.toggle('is-hidden', !guardianPartial);
+    repairBtn.disabled = gBusy;
+  }
+  const reinstallBtn = $('btn-tasks-reinstall');
+  if (reinstallBtn) {
+    reinstallBtn.classList.toggle('is-hidden', isGuardianDaemon);
+    reinstallBtn.disabled = gBusy;
+  }
+
+  // --- Switch 2: Silent Boot Web Console (Optional) ---
+  const wCard = $('autostart-card-web');
+  const wInput = $('cfg-autostart-web');
+  const wBadge = $('autostart-web-badge');
+  const wLed = $('autostart-web-led');
+  const wStatus = $('autostart-web-status');
+  const wDesc = $('autostart-web-desc');
+  const wBusy = Boolean(_ctx.autostartBusy.web);
+  const wSupported = webAuto.supported;
+  const wEnabled = wSupported && webAuto.enabled;
+
+  if (wCard) {
+    wCard.classList.toggle('is-enabled', wEnabled);
+    wCard.classList.toggle('is-unsupported', !wSupported);
+    if (wSupported) {
+      setTooltip(wCard, {
+        title: t('rules.autostart.web_tip_title'),
+        body: t('rules.autostart.web_tip_body'),
+        meta: t('rules.autostart.web_tip_meta'),
+        tone: 'info',
+      });
+    } else {
+      setTooltip(wCard, {
+        title: t('rules.autostart.web_tip_unsupported_title'),
+        body: t('rules.autostart.web_tip_unsupported_body'),
+        meta: webAuto.detail || '',
+        tone: 'warn',
+      });
+    }
+  }
+  if (wDesc) {
+    wDesc.textContent = wSupported
+      ? t('rules.autostart.web_desc')
+      : t('rules.autostart.web_desc_unsupported');
+  }
+  if (wInput) {
+    wInput.disabled = wBusy || !wSupported;
+    wInput.checked = wEnabled;
+  }
+  if (wBusy) {
+    setAutostartBadge(wBadge, wLed, wStatus, {
+      label: t('rules.autostart.status_busy'),
+      tagClass: 'tag-info',
+      ledClass: 'led-info led-pulse',
+    });
+  } else if (!wSupported) {
+    setAutostartBadge(wBadge, wLed, wStatus, {
+      label: t('rules.autostart.status_container'),
+      tagClass: 'tag-neutral',
+      ledClass: 'led-idle',
+    });
+  } else if (wEnabled) {
+    setAutostartBadge(wBadge, wLed, wStatus, {
+      label: t('rules.autostart.status_ready'),
+      tagClass: 'tag-ok',
+      ledClass: 'led-ok',
+    });
+  } else {
+    setAutostartBadge(wBadge, wLed, wStatus, {
+      label: t('rules.autostart.status_off'),
+      tagClass: 'tag-neutral',
+      ledClass: 'led-idle',
+    });
+  }
+
+  // Keep Webhook Keepalive pairing hint synchronized with web_autostart state
+  renderWebhookPairingHint();
+
+  // --- Underlying OS Task Details Drawer ---
   const osDesc = $('tasks-os-desc');
   if (osDesc) {
     const p = String(st.platform || '').toLowerCase();
@@ -596,11 +842,41 @@ export function renderTasks() {
     osDesc.textContent = t(descKey);
   }
 
+  const combinedTasks = tasks.map((tk) => ({ ...tk, _scope: 'guardian' }));
+  if (webAuto.installed) {
+    const alreadyPresent = combinedTasks.some((tk) => tk.name === webAuto.name);
+    if (!alreadyPresent) {
+      combinedTasks.push({
+        name: webAuto.name,
+        state: webAuto.status || (webAuto.enabled ? 'Ready' : 'Disabled'),
+        status: webAuto.status || (webAuto.enabled ? 'Ready' : 'Disabled'),
+        exists: true,
+        last_run: webAuto.last_run || '',
+        next_run: webAuto.next_run || '',
+        provider: webAuto.provider || '',
+        _scope: 'web',
+      });
+    }
+  }
+
+  const countBadge = $('tasks-details-count');
+  if (countBadge) {
+    const totalShown = combinedTasks.length;
+    const readyShown = combinedTasks.filter(isTaskReadyEntry).length;
+    countBadge.textContent = totalShown > 0 ? `${readyShown}/${totalShown}` : '0';
+    countBadge.className = `tag mono ${
+      totalShown > 0 && readyShown === totalShown
+        ? 'tag-ok'
+        : readyShown > 0
+          ? 'tag-warn'
+          : 'tag-neutral'
+    }`;
+  }
+
   const list = $('task-list');
   if (!list) return;
   clearEl(list);
-  const tasks = Array.isArray(st.tasks) ? st.tasks : [];
-  if (!tasks.length) {
+  if (!combinedTasks.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-line mono';
     empty.textContent = t('rules.tasks_empty');
@@ -608,16 +884,26 @@ export function renderTasks() {
     return;
   }
 
-  tasks.forEach((tk) => {
+  combinedTasks.forEach((tk) => {
     const row = document.createElement('div');
     row.className = 'task-item';
 
     const main = document.createElement('div');
     main.className = 'task-main';
+    const titleRow = document.createElement('div');
+    titleRow.className = 'task-name-row';
     const lbl = document.createElement('span');
     lbl.className = 'task-label mono';
     lbl.textContent = tk.name || 'deadman-task';
-    main.appendChild(lbl);
+    titleRow.appendChild(lbl);
+
+    const scopeTag = document.createElement('span');
+    scopeTag.className = `tag mono ${tk._scope === 'web' ? 'tag-info' : 'tag-neutral'}`;
+    scopeTag.textContent = t(
+      tk._scope === 'web' ? 'rules.autostart.scope_web' : 'rules.autostart.scope_guardian'
+    );
+    titleRow.appendChild(scopeTag);
+    main.appendChild(titleRow);
 
     const meta = document.createElement('div');
     meta.className = 'task-meta mono';
@@ -625,13 +911,12 @@ export function renderTasks() {
     const stLow = rawSt.toLowerCase();
     const badge = document.createElement('span');
     badge.className = `tag mono ${
-      stLow === 'ready' || stLow === 'running' || stLow === 'active'
+      isTaskReadyEntry(tk)
         ? 'tag-ok'
         : stLow.includes('error')
           ? 'tag-danger'
           : 'tag-neutral'
     }`;
-    // Fully localized task state (no raw 'Ready' / 'Last:' / 'Next:' in zh!)
     badge.textContent = localizeTaskState(rawSt);
     meta.appendChild(badge);
 
@@ -817,6 +1102,14 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   onInput('cfg-astrbot-owner-ids', (el) => store.setDraftPath('activity.astrbot_owner_ids', parseCsvList(el.value)));
   onChange('cfg-webhook-keepalive', (el) => store.setDraftPath('activity.webhook_keepalive_enabled', el.checked));
 
+  const btnJumpWebAuto = $('btn-jump-web-autostart');
+  if (btnJumpWebAuto) {
+    btnJumpWebAuto.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      jumpToWebAutostart();
+    });
+  }
+
   const copyKaBtn = $('btn-copy-keepalive-endpoint');
   if (copyKaBtn) {
     copyKaBtn.addEventListener('click', async (ev) => {
@@ -864,11 +1157,16 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   const btnTestGh = $('btn-test-github');
   if (btnTestGh) btnTestGh.addEventListener('click', handleTestGithub);
 
-  // Tasks
-  const btnInst = $('btn-tasks-install');
-  const btnUninst = $('btn-tasks-uninstall');
-  if (btnInst) btnInst.addEventListener('click', () => handleTasksAction(true));
-  if (btnUninst) btnUninst.addEventListener('click', () => handleTasksAction(false));
+  // Dual Autostart Switches & Underlying OS Task Details Drawer
+  onChange('cfg-autostart-guardian', (el) => handleAutostartToggle('guardian', el.checked));
+  onChange('cfg-autostart-web', (el) => handleAutostartToggle('web', el.checked));
+
+  const btnRepair = $('btn-tasks-repair');
+  if (btnRepair) btnRepair.addEventListener('click', () => handleAutostartToggle('guardian', true));
+  const btnReinstall = $('btn-tasks-reinstall');
+  if (btnReinstall) btnReinstall.addEventListener('click', () => handleAutostartToggle('guardian', true));
+
+  bindDrawerToggle($('btn-toggle-tasks-details'), $('tasks-details-drawer'));
 
   // Webhooks & Contacts Modal
   const btnAddWh = $('btn-add-webhook');

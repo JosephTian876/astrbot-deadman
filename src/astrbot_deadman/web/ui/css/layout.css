@@ -644,6 +644,7 @@ body.has-dirty-bar .shell {
   font-weight: 600;
   color: var(--text-primary);
   font-size: 12.5px;
+  overflow-wrap: anywhere;
 }
 
 .channel-url {
@@ -669,6 +670,315 @@ body.has-dirty-bar .shell {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+}
+
+.task-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* ==========================================================================
+   Autostart & Background Guardian Dual Switches, Drawer & Pairing Hint
+   Zero color literals — 100% tokens.css var(--*)
+   ========================================================================== */
+.autostart-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.autostart-card {
+  padding: 14px 16px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border-inset);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    background-color var(--dur-fast) var(--ease-mechanical),
+    border-color var(--dur-fast) var(--ease-mechanical),
+    box-shadow var(--dur-base) var(--ease-out-expo);
+}
+
+.autostart-card:not(.is-unsupported):hover {
+  background: var(--surface-panel-hover);
+  border-color: var(--border-hover);
+}
+
+.autostart-card.is-enabled {
+  border-left-color: var(--led-ok);
+}
+
+.autostart-card.is-enabled:hover {
+  border-left-color: var(--led-ok);
+}
+
+.autostart-card.is-partial {
+  border-left-color: var(--led-warn);
+}
+
+.autostart-card.is-partial:hover {
+  border-left-color: var(--led-warn);
+}
+
+.autostart-card.is-unsupported {
+  opacity: 0.72;
+  cursor: not-allowed;
+  border-left-color: var(--led-idle);
+}
+
+.autostart-card.is-highlight-pulse {
+  border-color: var(--info-border);
+  border-left-color: var(--led-info);
+  animation: autostartFocusPulse 1.8s var(--ease-out-expo);
+}
+
+@keyframes autostartFocusPulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--led-info-glow);
+  }
+  30% {
+    box-shadow: 0 0 0 3px var(--info-border), 0 0 18px var(--led-info-glow);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.autostart-card-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.autostart-icon {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-panel);
+  color: var(--text-secondary);
+  box-shadow: var(--specular-top);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.autostart-card.is-enabled .autostart-icon {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.autostart-card.is-partial .autostart-icon {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.autostart-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.autostart-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.autostart-title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.autostart-spec-pill.is-recommended {
+  color: var(--ok-text);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+
+.autostart-spec-pill.is-optional {
+  color: var(--info-text);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+
+.autostart-tip-hint {
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: color var(--dur-fast) ease;
+}
+
+.autostart-card:hover .autostart-tip-hint {
+  color: var(--text-secondary);
+}
+
+.autostart-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.autostart-card-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.autostart-status-badge {
+  gap: 6px;
+}
+
+.autostart-drawer-wrap {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+}
+
+.autostart-drawer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.autostart-details-toggle {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  transition:
+    color var(--dur-fast) ease,
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
+}
+
+.autostart-details-toggle:hover {
+  color: var(--text-primary);
+  background: var(--surface-panel-hover);
+  border-color: var(--border-hairline);
+}
+
+.autostart-details-toggle:focus-visible {
+  outline: 2px solid var(--input-focus);
+  outline-offset: 2px;
+}
+
+.autostart-details-toggle .chevron-svg {
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.autostart-details-toggle[aria-expanded="true"] .chevron-svg {
+  transform: rotate(90deg);
+}
+
+.autostart-details-inner {
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.autostart-details-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.autostart-os-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Gentle Webhook Keepalive Pairing Hint (inside #sec-liveness drawer) */
+.autostart-pairing-hint {
+  padding: 10px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--info-border);
+  border-left: 3px solid var(--led-info);
+  background: var(--info-bg);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  font-size: var(--text-sm);
+  color: var(--text-body);
+}
+
+.autostart-pairing-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+  line-height: 1.5;
+}
+
+.autostart-pairing-icon {
+  color: var(--info-text);
+  margin-top: 2px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.autostart-jump-btn {
+  border-color: var(--info-border);
+  color: var(--info-text);
+  background: var(--surface-panel);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.autostart-jump-btn:hover:not(:disabled) {
+  background: var(--info-bg-strong);
+  border-color: var(--led-info);
 }
 
 .proxy-status-bar {
@@ -1162,5 +1472,17 @@ body.has-dirty-bar .shell {
   .save-bar-actions {
     width: 100%;
     justify-content: flex-end;
+  }
+
+  .autostart-card {
+    flex-wrap: wrap;
+    padding: 12px 13px;
+  }
+
+  .autostart-card-right {
+    width: 100%;
+    justify-content: space-between;
+    padding-top: 9px;
+    border-top: 1px solid var(--border-hairline);
   }
 }
