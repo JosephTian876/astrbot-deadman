@@ -1,0 +1,1193 @@
+name: 'AstrBot 死手控制'
+
+on:
+  schedule:
+    - cron: '23 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      action:
+        description: '操作类型'
+        required: true
+        default: 'keepalive - 重置计时'
+        type: choice
+        options:
+          - 'keepalive - 重置计时'
+          - 'pause - 暂停监控'
+          - 'resume - 恢复监控'
+          - 'check - 仅查状态'
+      note:
+        description: '备注（可选）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deadman-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Cloud Watchdog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+
+      - name: Evaluate deadman state
+        id: watch
+        shell: python3 -u {0}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ACTION: ${{ github.event.inputs.action }}
+          INPUT_NOTE: ${{ github.event.inputs.note }}
+          ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          RELEASE_TOKEN: ${{ secrets.DEADMAN_RELEASE_TOKEN }}
+          DEADMAN_CLOUD_NOTIFY_JSON: ${{ secrets.DEADMAN_CLOUD_NOTIFY_JSON }}
+          DEADMAN_POST_RELEASE_JSON: ${{ secrets.DEADMAN_POST_RELEASE_JSON }}
+          WORKFLOW_LANG: 'zh'
+        run: |
+          from __future__ import annotations
+
+          import base64
+          import hashlib
+          import hmac
+          import json
+          import math
+          import os
+          import re
+          import smtplib
+          import ssl
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+          from email.header import Header
+          from email.mime.text import MIMEText
+          from pathlib import Path
+          from typing import Any, Dict, List, Optional, Tuple
+
+          ALLOWED_COMMIT_MESSAGES: Dict[str, str] = {
+              "keepalive": "chore(deadman): cloud keepalive [skip ci]",
+              "pause": "chore(deadman): pause watch [skip ci]",
+              "resume": "chore(deadman): resume watch [skip ci]",
+              "triggered_public": "chore(deadman): triggered public release [skip ci]",
+              "cloud_state": "chore(deadman): update cloud watchdog state [skip ci]",
+              "watchdog_ping": "chore(deadman): anti-disable watchdog ping [skip ci]",
+          }
+          ALLOWED_ACTIONS = frozenset({"keepalive", "pause", "resume", "check"})
+          REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+          DEFAULT_HEARTBEAT: Dict[str, Any] = {
+              "schema_version": 2,
+              "armed": False,
+              "paused": False,
+              "paused_updated_at_utc": None,
+              "warning_hours": 48.0,
+              "trigger_hours": 72.0,
+              "popup_seconds": 120,
+              "cloud_grace_minutes": 30,
+              "backup_interval_days": 7,
+              "last_alive_utc": None,
+              "last_alive_source": "",
+              "snooze_until_utc": None,
+              "last_backup_utc": None,
+              "last_backup_sha256": None,
+              "last_backup_audit_passed": False,
+              "triggered_public_utc": None,
+              "trigger_locked": False,
+              "updated_by": "",
+              "updated_at_utc": None,
+          }
+          DEFAULT_CLOUD_STATE: Dict[str, Any] = {
+              "schema_version": 1,
+              "cloud_warning_sent_for_cycle": None,
+              "pat_alert_stage": "ok",
+              "pat_expires_at_utc": None,
+              "post_release_sent_utc": None,
+              "watchdog_keepalive_utc": None,
+              "last_check_utc": None,
+          }
+          DISCORD_COLORS: Dict[str, int] = {
+              "info": 0x3B82F6,
+              "warning": 0xF59E0B,
+              "critical": 0xEF4444,
+          }
+          NTFY_PRIORITIES: Dict[str, str] = {
+              "info": "3",
+              "warning": "4",
+              "critical": "5",
+          }
+
+
+          def format_utc(dt: datetime) -> str:
+              return (
+                  dt.astimezone(timezone.utc)
+                  .replace(microsecond=0)
+                  .isoformat()
+                  .replace("+00:00", "Z")
+              )
+
+
+          def parse_utc(raw: Any) -> Optional[datetime]:
+              if raw is None:
+                  return None
+              text = str(raw).strip()
+              if not text:
+                  return None
+              normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+              try:
+                  parsed = datetime.fromisoformat(normalized)
+              except ValueError:
+                  for fmt in (
+                      "%Y-%m-%d %H:%M:%S UTC",
+                      "%Y-%m-%d %H:%M:%S %z",
+                      "%Y-%m-%d %H:%M:%S",
+                  ):
+                      try:
+                          parsed = datetime.strptime(text, fmt)
+                          break
+                      except ValueError:
+                          continue
+                  else:
+                      return None
+              if parsed.tzinfo is None:
+                  return parsed.replace(tzinfo=timezone.utc)
+              return parsed.astimezone(timezone.utc)
+
+
+          def load_json_dict(path: Path, defaults: Dict[str, Any]) -> Dict[str, Any]:
+              result = dict(defaults)
+              if not path.is_file():
+                  return result
+              try:
+                  raw = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError):
+                  return result
+              if isinstance(raw, dict):
+                  result.update(raw)
+              return result
+
+
+          def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+              fd, tmp_name = tempfile.mkstemp(
+                  dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+              )
+              try:
+                  with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                      fh.write(payload)
+                  os.replace(tmp_name, path)
+              except Exception:
+                  try:
+                      os.unlink(tmp_name)
+                  except OSError:
+                      pass
+                  raise
+
+
+          def write_github_outputs(
+              state_changed: bool,
+              heartbeat_changed: bool,
+              cloud_state_changed: bool,
+              commit_key: str,
+          ) -> None:
+              out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+              if not out_path:
+                  return
+              commit_msg = ALLOWED_COMMIT_MESSAGES.get(
+                  commit_key, ALLOWED_COMMIT_MESSAGES["cloud_state"]
+              )
+              if "\n" in commit_msg or "\r" in commit_msg:
+                  raise ValueError("Invalid multiline commit message")
+              lines = [
+                  f"state_changed={'true' if state_changed else 'false'}",
+                  f"heartbeat_changed={'true' if heartbeat_changed else 'false'}",
+                  f"cloud_state_changed={'true' if cloud_state_changed else 'false'}",
+                  f"commit_message={commit_msg}",
+              ]
+              with open(out_path, "a", encoding="utf-8", newline="\n") as fh:
+                  for line in lines:
+                      fh.write(line + "\n")
+
+
+          def append_step_summary(markdown: str) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+              if not summary_path:
+                  return
+              try:
+                  with open(summary_path, "a", encoding="utf-8", newline="\n") as fh:
+                      fh.write(markdown.rstrip() + "\n")
+              except OSError:
+                  pass
+
+
+          def sanitize_note(raw: str) -> str:
+              cleaned = re.sub(r"[\r\n\t]+", " ", raw or "").strip()
+              cleaned = re.sub(r"[\x00-\x1f\x7f]", "", cleaned)
+              return cleaned.replace("`", "'").replace("|", "/")[:120]
+
+
+          def _urlopen_safe(req: urllib.request.Request, timeout: int) -> Any:
+              host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+              if host in ("127.0.0.1", "localhost", "::1"):
+                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  return opener.open(req, timeout=timeout)
+              return urllib.request.urlopen(req, timeout=timeout)
+
+
+          def parse_pat_expiry_header(
+              raw_header: str, now: datetime
+          ) -> Tuple[Optional[str], Optional[float], str]:
+              text = (raw_header or "").strip()
+              if not text:
+                  return None, None, "unknown"
+              expires_dt = parse_utc(text)
+              if expires_dt is None:
+                  return None, None, "unknown"
+              days_rem = (expires_dt - now).total_seconds() / 86400.0
+              if days_rem <= 0:
+                  stage = "expired"
+              elif days_rem <= 1:
+                  stage = "1d"
+              elif days_rem <= 7:
+                  stage = "7d"
+              elif days_rem <= 30:
+                  stage = "30d"
+              else:
+                  stage = "ok"
+              return format_utc(expires_dt), round(days_rem, 2), stage
+
+
+          def github_api_request(
+              method: str,
+              api_base: str,
+              endpoint: str,
+              token: str,
+              payload: Optional[Dict[str, Any]] = None,
+              timeout: int = 20,
+          ) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
+              url = f"{api_base.rstrip('/')}/{endpoint.lstrip('/')}"
+              if not url.startswith(("https://", "http://")):
+                  raise ValueError("Unsupported API URL scheme")
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "astrbot-deadman-cloud-watchdog/1.0",
+              }
+              data: Optional[bytes] = None
+              if payload is not None:
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with _urlopen_safe(req, timeout=timeout) as resp:
+                      status = int(getattr(resp, "status", 200))
+                      resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                      body_raw = resp.read().decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as exc:
+                  status = int(exc.code)
+                  resp_headers = (
+                      {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+                  )
+                  try:
+                      body_raw = exc.read().decode("utf-8", errors="replace")
+                  except Exception:
+                      body_raw = ""
+              except Exception as exc:
+                  return 0, {"error": type(exc).__name__}, {}
+              try:
+                  parsed = json.loads(body_raw) if body_raw.strip() else {}
+              except json.JSONDecodeError:
+                  parsed = {}
+              if not isinstance(parsed, dict):
+                  parsed = {}
+              return status, parsed, resp_headers
+
+
+          def parse_notify_bundle(raw_json: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+              text = (raw_json or "").strip()
+              if not text:
+                  return [], []
+              try:
+                  parsed = json.loads(text)
+              except json.JSONDecodeError:
+                  print("Warning: notify JSON secret could not be parsed.")
+                  return [], []
+              webhooks: List[Dict[str, Any]] = []
+              emails: List[Dict[str, Any]] = []
+              if isinstance(parsed, list):
+                  webhooks = [item for item in parsed if isinstance(item, dict)]
+              elif isinstance(parsed, dict):
+                  if isinstance(parsed.get("webhooks"), list):
+                      webhooks.extend(
+                          item for item in parsed["webhooks"] if isinstance(item, dict)
+                      )
+                  if isinstance(parsed.get("targets"), list):
+                      webhooks.extend(
+                          item for item in parsed["targets"] if isinstance(item, dict)
+                      )
+                  if isinstance(parsed.get("email"), dict):
+                      emails.append(parsed["email"])
+                  if isinstance(parsed.get("emails"), list):
+                      emails.extend(item for item in parsed["emails"] if isinstance(item, dict))
+                  if not webhooks and not emails and ("url" in parsed or "provider" in parsed):
+                      webhooks.append(parsed)
+              return webhooks, emails
+
+
+          def _safe_http_url(url: str) -> bool:
+              parsed = urllib.parse.urlparse(url)
+              return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+          def _send_webhook(
+              target: Dict[str, Any], event: Dict[str, Any], now_iso: str
+          ) -> Tuple[str, bool, str]:
+              provider = str(target.get("provider") or "generic").strip().lower()
+              name = str(target.get("name") or provider).strip() or provider
+              label = f"webhook:{provider}:{name}"
+              if target.get("enabled") is False:
+                  return label, False, "disabled"
+              events_filter = target.get("events")
+              if isinstance(events_filter, list) and events_filter:
+                  allowed = {str(e).strip() for e in events_filter if str(e).strip()}
+                  if allowed and event["kind"] not in allowed:
+                      return label, False, "filtered"
+
+              url = str(target.get("url") or "").strip()
+              token = str(target.get("token") or "").strip()
+              secret = str(target.get("secret") or "").strip()
+              chat_id = str(target.get("chat_id") or "").strip()
+              timeout = max(5, min(60, int(target.get("timeout_seconds") or 20)))
+
+              title = str(event.get("title") or "")
+              body = str(event.get("body") or "")
+              severity = str(event.get("severity") or "info")
+              repo_url = str(event.get("repo_url") or "")
+
+              headers: Dict[str, str] = {
+                  "User-Agent": "astrbot-deadman-cloud-watchdog/1.0",
+              }
+              raw_body: bytes
+
+              if provider == "telegram":
+                  if not url and token:
+                      url = f"https://api.telegram.org/bot{token}/sendMessage"
+                  payload: Dict[str, Any] = {
+                      "chat_id": chat_id,
+                      "text": f"{title}\n\n{body}",
+                  }
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "discord":
+                  color = DISCORD_COLORS.get(severity, DISCORD_COLORS["info"])
+                  payload = {
+                      "content": title[:2000],
+                      "embeds": [
+                          {
+                              "title": title[:256],
+                              "description": body[:4000],
+                              "color": color,
+                          }
+                      ],
+                  }
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "bark":
+                  level = (
+                      "critical"
+                      if severity == "critical"
+                      else ("timeSensitive" if severity == "warning" else "active")
+                  )
+                  payload = {
+                      "title": title,
+                      "body": body,
+                      "group": str(target.get("group") or "astrbot-deadman"),
+                      "level": level,
+                  }
+                  if repo_url:
+                      payload["url"] = repo_url
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "serverchan":
+                  payload = {"title": title[:256], "desp": body}
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "pushplus":
+                  if not url:
+                      url = "https://www.pushplus.plus/send"
+                  payload = {
+                      "token": token or secret,
+                      "title": title,
+                      "content": body,
+                      "template": "markdown",
+                  }
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "feishu":
+                  payload = {
+                      "msg_type": "text",
+                      "content": {"text": f"{title}\n\n{body}"},
+                  }
+                  if secret:
+                      ts = str(int(time.time()))
+                      sign_key = f"{ts}\n{secret}".encode("utf-8")
+                      digest = hmac.new(sign_key, digestmod=hashlib.sha256).digest()
+                      payload["timestamp"] = ts
+                      payload["sign"] = base64.b64encode(digest).decode("utf-8")
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "dingtalk":
+                  if secret and url:
+                      ts_ms = str(int(time.time() * 1000))
+                      sign_str = f"{ts_ms}\n{secret}".encode("utf-8")
+                      digest = hmac.new(
+                          secret.encode("utf-8"), sign_str, digestmod=hashlib.sha256
+                      ).digest()
+                      sign = urllib.parse.quote_plus(base64.b64encode(digest).decode("utf-8"))
+                      sep = "&" if "?" in url else "?"
+                      url = f"{url}{sep}timestamp={ts_ms}&sign={sign}"
+                  payload = {
+                      "msgtype": "markdown",
+                      "markdown": {"title": title, "text": f"### {title}\n\n{body}"},
+                  }
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "wecom":
+                  payload = {
+                      "msgtype": "markdown",
+                      "markdown": {"content": f"### {title}\n{body}"},
+                  }
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              elif provider == "ntfy":
+                  headers["Content-Type"] = "text/plain; charset=utf-8"
+                  try:
+                      title.encode("latin-1")
+                      headers["Title"] = title
+                  except UnicodeEncodeError:
+                      headers["Title"] = Header(title, "utf-8").encode()
+                  headers["Priority"] = NTFY_PRIORITIES.get(severity, "3")
+                  raw_body = body.encode("utf-8")
+              else:
+                  payload = {
+                      "event": event["kind"],
+                      "title": title,
+                      "body": body,
+                      "severity": severity,
+                      "repo": event.get("repo", ""),
+                      "repo_url": repo_url,
+                      "remaining_hours": event.get("remaining_hours"),
+                      "timestamp_utc": now_iso,
+                      "extra": event.get("extra", {}),
+                  }
+                  headers["Content-Type"] = "application/json; charset=utf-8"
+                  raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+              if not _safe_http_url(url):
+                  return label, False, "invalid_url"
+
+              req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
+              try:
+                  with _urlopen_safe(req, timeout=timeout) as resp:
+                      code = int(getattr(resp, "status", 200))
+                      return label, (200 <= code < 300), f"HTTP {code}"
+              except urllib.error.HTTPError as exc:
+                  return label, False, f"HTTP {exc.code}"
+              except Exception as exc:
+                  return label, False, type(exc).__name__
+
+
+          def _send_email(cfg: Dict[str, Any], event: Dict[str, Any]) -> Tuple[str, bool, str]:
+              label = "email:smtp"
+              if cfg.get("enabled") is False:
+                  return label, False, "disabled"
+              host = str(cfg.get("smtp_host") or "").strip()
+              port = int(cfg.get("smtp_port") or 465)
+              username = str(cfg.get("username") or "").strip()
+              password = str(cfg.get("password") or "")
+              from_addr = str(cfg.get("from_addr") or username).strip()
+              raw_to = cfg.get("to_addrs") or []
+              if isinstance(raw_to, str):
+                  to_addrs = [x.strip() for x in raw_to.split(",") if x.strip()]
+              elif isinstance(raw_to, list):
+                  to_addrs = [str(x).strip() for x in raw_to if str(x).strip()]
+              else:
+                  to_addrs = []
+              if not host or not from_addr or not to_addrs:
+                  return label, False, "incomplete_smtp_config"
+              use_ssl = bool(cfg.get("use_ssl", port == 465))
+              use_starttls = bool(cfg.get("use_starttls", (not use_ssl and port == 587)))
+              timeout = max(5, min(60, int(cfg.get("timeout_seconds") or 20)))
+
+              msg = MIMEText(str(event.get("body") or ""), "plain", "utf-8")
+              msg["Subject"] = Header(str(event.get("title") or ""), "utf-8")
+              msg["From"] = from_addr
+              msg["To"] = ", ".join(to_addrs)
+              ctx = ssl.create_default_context()
+              try:
+                  if use_ssl:
+                      with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as client:
+                          if username and password:
+                              client.login(username, password)
+                          client.sendmail(from_addr, to_addrs, msg.as_string())
+                  else:
+                      with smtplib.SMTP(host, port, timeout=timeout) as client:
+                          client.ehlo()
+                          if use_starttls:
+                              client.starttls(context=ctx)
+                              client.ehlo()
+                          if username and password:
+                              client.login(username, password)
+                          client.sendmail(from_addr, to_addrs, msg.as_string())
+                  return label, True, "sent"
+              except Exception as exc:
+                  return label, False, type(exc).__name__
+
+
+          def dispatch_notifications(
+              raw_json: str, event: Dict[str, Any], now_iso: str
+          ) -> List[Tuple[str, bool, str]]:
+              webhooks, emails = parse_notify_bundle(raw_json)
+              results: List[Tuple[str, bool, str]] = []
+              for wh in webhooks:
+                  results.append(_send_webhook(wh, event, now_iso))
+              for em in emails:
+                  results.append(_send_email(em, event))
+              return results
+
+
+          def read_message_excerpt(path: Path, max_chars: int = 1200) -> str:
+              if not path.is_file():
+                  return ""
+              try:
+                  text = path.read_text(encoding="utf-8", errors="replace").strip()
+              except OSError:
+                  return ""
+              if len(text) > max_chars:
+                  return text[:max_chars].rstrip() + "..."
+              return text
+
+
+          def get_last_commit_epoch() -> Optional[float]:
+              env_val = os.environ.get("LAST_COMMIT_EPOCH", "").strip()
+              if env_val:
+                  try:
+                      parsed = float(env_val)
+                      if parsed > 0 and math.isfinite(parsed):
+                          return parsed
+                  except ValueError:
+                      pass
+              try:
+                  proc = subprocess.run(
+                      ["git", "log", "-1", "--format=%ct"],
+                      capture_output=True,
+                      text=True,
+                      timeout=10,
+                      check=False,
+                  )
+                  if proc.returncode == 0:
+                      raw = proc.stdout.strip()
+                      if raw:
+                          parsed = float(raw)
+                          if parsed > 0 and math.isfinite(parsed):
+                              return parsed
+              except (OSError, subprocess.SubprocessError, ValueError):
+                  pass
+              return None
+
+
+          def build_warning_event(
+              lang: str,
+              repo: str,
+              repo_url: str,
+              elapsed_h: float,
+              threshold_h: float,
+              remaining_h: float,
+              last_alive_utc: str,
+          ) -> Dict[str, Any]:
+              if lang == "en":
+                  title = f"[Deadman Warning] {remaining_h:.1f}h remaining before public release"
+                  body = (
+                      f"Repository: {repo}\n"
+                      f"Idle duration: {elapsed_h:.1f}h / {threshold_h:.1f}h\n"
+                      f"Estimated time remaining: {remaining_h:.1f}h\n"
+                      f"Last heartbeat (UTC): {last_alive_utc}\n\n"
+                      f"Run the workflow with action 'keepalive' or 'pause' from GitHub Mobile "
+                      f"to reset or pause the countdown."
+                  )
+              else:
+                  title = f"[死手预警] 距离公开释放还剩约 {remaining_h:.1f} 小时"
+                  body = (
+                      f"仓库: {repo}\n"
+                      f"已失联时长: {elapsed_h:.1f}h / {threshold_h:.1f}h\n"
+                      f"预计剩余时间: {remaining_h:.1f}h\n"
+                      f"上次心跳 (UTC): {last_alive_utc}\n\n"
+                      f"请通过 GitHub 手机端执行 keepalive（重置计时）或 pause（暂停监控）取消倒计时。"
+                  )
+              return {
+                  "kind": "warning",
+                  "title": title,
+                  "body": body,
+                  "severity": "warning",
+                  "repo": repo,
+                  "repo_url": repo_url,
+                  "remaining_hours": round(remaining_h, 2),
+                  "extra": {
+                      "elapsed_hours": round(elapsed_h, 2),
+                      "threshold_hours": round(threshold_h, 2),
+                      "cycle": last_alive_utc,
+                  },
+              }
+
+
+          def build_pat_event(
+              lang: str,
+              repo: str,
+              repo_url: str,
+              stage: str,
+              expires_at_utc: Optional[str],
+              days_remaining: Optional[float],
+          ) -> Dict[str, Any]:
+              severity = "critical" if stage in ("1d", "expired") else "warning"
+              exp_display = expires_at_utc or "unknown"
+              days_display = f"{days_remaining:.1f}d" if days_remaining is not None else "0d"
+              if lang == "en":
+                  title = f"[Deadman PAT Alert] Cloud token stage: {stage}"
+                  body = (
+                      f"Repository: {repo}\n"
+                      f"Token expiration stage: {stage}\n"
+                      f"Expires at (UTC): {exp_display}\n"
+                      f"Days remaining: {days_display}\n\n"
+                      f"Rotate the DEADMAN_RELEASE_TOKEN repository secret to keep cloud "
+                      f"watchdog active."
+                  )
+              else:
+                  title = f"[死手 PAT 预警] 云端令牌即将过期 ({stage})"
+                  body = (
+                      f"仓库: {repo}\n"
+                      f"令牌告警阶段: {stage}\n"
+                      f"过期时间 (UTC): {exp_display}\n"
+                      f"剩余天数: {days_display}\n\n"
+                      f"请尽快更新仓库 Secret 中的 DEADMAN_RELEASE_TOKEN 以保持云端守卫有效。"
+                  )
+              return {
+                  "kind": "pat_expiry",
+                  "title": title,
+                  "body": body,
+                  "severity": severity,
+                  "repo": repo,
+                  "repo_url": repo_url,
+                  "remaining_hours": (
+                      round(days_remaining * 24.0, 2) if days_remaining is not None else None
+                  ),
+                  "extra": {
+                      "stage": stage,
+                      "pat_expires_at_utc": expires_at_utc,
+                      "days_remaining": days_remaining,
+                  },
+              }
+
+
+          def build_post_release_event(
+              lang: str,
+              repo: str,
+              repo_url: str,
+              triggered_utc: str,
+              excerpt: str,
+          ) -> Dict[str, Any]:
+              if lang == "en":
+                  title = f"[Deadman Released] Continuity repository is now public: {repo}"
+                  body = (
+                      f"The continuity repository has been switched to public.\n"
+                      f"Public URL: {repo_url}\n"
+                      f"Released at (UTC): {triggered_utc}\n"
+                  )
+                  if excerpt:
+                      body += f"\n--- MESSAGE.md ---\n{excerpt}"
+              else:
+                  title = f"[死手已释放] 延续仓库已公开: {repo}"
+                  body = (
+                      f"延续仓库已自动转为公开状态。\n"
+                      f"公开访问地址: {repo_url}\n"
+                      f"释放时间 (UTC): {triggered_utc}\n"
+                  )
+                  if excerpt:
+                      body += f"\n--- MESSAGE.md 节选 ---\n{excerpt}"
+              return {
+                  "kind": "triggered_public",
+                  "title": title,
+                  "body": body,
+                  "severity": "critical",
+                  "repo": repo,
+                  "repo_url": repo_url,
+                  "remaining_hours": 0.0,
+                  "extra": {
+                      "triggered_public_utc": triggered_utc,
+                      "message_excerpt": excerpt,
+                  },
+              }
+
+
+          def main() -> int:
+              now = datetime.now(timezone.utc)
+              now_iso = format_utc(now)
+
+              event_name = os.environ.get("EVENT_NAME", "schedule").strip().lower() or "schedule"
+              raw_action = os.environ.get("INPUT_ACTION", "").strip()
+              parsed_action = raw_action.split()[0].lower() if raw_action else "check"
+              note = sanitize_note(os.environ.get("INPUT_NOTE", ""))
+              actor = sanitize_note(os.environ.get("ACTOR", "github-actions")) or "github-actions"
+              lang = os.environ.get("WORKFLOW_LANG", "zh").strip().lower()
+              if lang not in ("zh", "en"):
+                  lang = "zh"
+
+              repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              api_url = (
+                  os.environ.get("GITHUB_API_URL", "https://api.github.com").strip()
+                  or "https://api.github.com"
+              )
+              server_url = (
+                  os.environ.get("GITHUB_SERVER_URL", "https://github.com").strip()
+                  or "https://github.com"
+              )
+              repo_url = f"{server_url.rstrip('/')}/{repo}" if repo else ""
+
+              release_token = (
+                  os.environ.get("RELEASE_TOKEN", "").strip()
+                  or os.environ.get("DEADMAN_RELEASE_TOKEN", "").strip()
+              )
+              cloud_notify_json = os.environ.get("DEADMAN_CLOUD_NOTIFY_JSON", "").strip()
+              post_release_json = os.environ.get("DEADMAN_POST_RELEASE_JSON", "").strip()
+              try:
+                  watchdog_days = max(
+                      1, int(os.environ.get("DEADMAN_WATCHDOG_DAYS", "45") or "45")
+                  )
+              except ValueError:
+                  watchdog_days = 45
+
+              heartbeat_path = Path(os.environ.get("HEARTBEAT_PATH", "state/heartbeat.json"))
+              cloud_state_path = Path(os.environ.get("CLOUD_STATE_PATH", "state/cloud_state.json"))
+              message_md_path = Path(os.environ.get("MESSAGE_MD_PATH", "MESSAGE.md"))
+
+              hb = load_json_dict(heartbeat_path, DEFAULT_HEARTBEAT)
+              cs = load_json_dict(cloud_state_path, DEFAULT_CLOUD_STATE)
+
+              heartbeat_changed = False
+              cloud_state_changed = False
+              commit_key = "cloud_state"
+              notify_logs: List[str] = []
+              notes: List[str] = []
+
+              if event_name == "workflow_dispatch":
+                  if parsed_action not in ALLOWED_ACTIONS:
+                      print(f"Unsupported workflow_dispatch action: {parsed_action!r}")
+                      return 1
+
+                  if parsed_action == "keepalive":
+                      if hb.get("trigger_locked"):
+                          notes.append("trigger_locked_active_keepalive_ignored")
+                      else:
+                          hb["schema_version"] = max(int(hb.get("schema_version") or 2), 2)
+                          hb["last_alive_utc"] = now_iso
+                          hb["last_alive_source"] = "github_mobile"
+                          hb["snooze_until_utc"] = None
+                          hb["updated_by"] = f"github_actions:{actor}"
+                          hb["updated_at_utc"] = now_iso
+                          heartbeat_changed = True
+                          commit_key = "keepalive"
+                          notes.append("keepalive_recorded")
+                  elif parsed_action == "pause":
+                      hb["schema_version"] = max(int(hb.get("schema_version") or 2), 2)
+                      hb["paused"] = True
+                      hb["paused_updated_at_utc"] = now_iso
+                      hb["updated_by"] = f"github_actions:{actor}"
+                      hb["updated_at_utc"] = now_iso
+                      heartbeat_changed = True
+                      commit_key = "pause"
+                      notes.append("paused_enabled")
+                  elif parsed_action == "resume":
+                      hb["schema_version"] = max(int(hb.get("schema_version") or 2), 2)
+                      hb["paused"] = False
+                      hb["paused_updated_at_utc"] = now_iso
+                      if not hb.get("trigger_locked"):
+                          hb["last_alive_utc"] = now_iso
+                          hb["last_alive_source"] = "github_mobile_resume"
+                          hb["snooze_until_utc"] = None
+                      hb["updated_by"] = f"github_actions:{actor}"
+                      hb["updated_at_utc"] = now_iso
+                      heartbeat_changed = True
+                      commit_key = "resume"
+                      notes.append("paused_cleared_and_resumed")
+                  elif parsed_action == "check":
+                      notes.append("status_check_only")
+
+              # Inspect repository visibility & PAT expiration header when token and slug exist.
+              repo_private: Optional[bool] = None
+              repo_http_status: Optional[int] = None
+              pat_expires_utc: Optional[str] = None
+              pat_days_rem: Optional[float] = None
+              pat_stage = "unknown"
+              repo_slug_valid = bool(repo and REPO_SLUG_RE.match(repo))
+
+              if release_token and repo_slug_valid:
+                  status, body, resp_headers = github_api_request(
+                      "GET", api_url, f"repos/{repo}", release_token
+                  )
+                  repo_http_status = status
+                  if status == 200:
+                      if "private" in body:
+                          repo_private = bool(body["private"])
+                  raw_exp = resp_headers.get("github-authentication-token-expiration", "")
+                  pat_expires_utc, pat_days_rem, pat_stage = parse_pat_expiry_header(raw_exp, now)
+                  if status == 401 and pat_stage in ("unknown", "ok"):
+                      pat_stage = "expired"
+                      pat_days_rem = 0.0
+              elif not release_token:
+                  notes.append("release_token_missing")
+
+              # Evaluate timing & safety gates.
+              armed = hb.get("armed") is True
+              paused = bool(hb.get("paused", False))
+              audit_passed = hb.get("last_backup_audit_passed") is True
+              triggered_utc = hb.get("triggered_public_utc")
+              trigger_locked = bool(hb.get("trigger_locked", False)) or bool(triggered_utc)
+
+              snooze_raw = hb.get("snooze_until_utc")
+              snoozed = False
+              if snooze_raw is not None and str(snooze_raw).strip():
+                  snooze_dt = parse_utc(snooze_raw)
+                  if snooze_dt is None:
+                      # Fail closed if snooze timestamp is corrupt.
+                      snoozed = True
+                      notes.append("snooze_parse_error_fail_closed")
+                  elif now < snooze_dt:
+                      snoozed = True
+
+              last_alive_raw = hb.get("last_alive_utc")
+              last_alive_dt = parse_utc(last_alive_raw)
+              elapsed_hours: Optional[float] = None
+              if last_alive_dt is not None:
+                  elapsed_hours = max(0.0, (now - last_alive_dt).total_seconds() / 3600.0)
+
+              try:
+                  warning_hours = float(hb.get("warning_hours", 48.0))
+              except (TypeError, ValueError):
+                  warning_hours = 48.0
+              try:
+                  trigger_hours = float(hb.get("trigger_hours", 72.0))
+              except (TypeError, ValueError):
+                  trigger_hours = 72.0
+              try:
+                  grace_minutes = max(0.0, float(hb.get("cloud_grace_minutes", 30)))
+              except (TypeError, ValueError):
+                  grace_minutes = 30.0
+
+              threshold_hours = trigger_hours + (grace_minutes / 60.0)
+              remaining_hours: Optional[float] = (
+                  max(0.0, threshold_hours - elapsed_hours)
+                  if elapsed_hours is not None
+                  else None
+              )
+
+              gates_ok = (
+                  armed
+                  and not paused
+                  and not snoozed
+                  and audit_passed
+                  and not trigger_locked
+                  and last_alive_dt is not None
+                  and math.isfinite(warning_hours)
+                  and math.isfinite(trigger_hours)
+                  and warning_hours > 0
+                  and trigger_hours > 0
+                  and threshold_hours > 0
+              )
+
+              is_scheduled = event_name != "workflow_dispatch"
+              triggered_now = False
+
+              if is_scheduled:
+                  # Feature 2: Cloud PAT expiration tracking & staged deduplicated alerts.
+                  prev_pat_stage = str(cs.get("pat_alert_stage") or "ok")
+                  prev_pat_exp = cs.get("pat_expires_at_utc")
+                  if pat_stage in ("30d", "7d", "1d", "expired"):
+                      should_alert = (pat_stage != prev_pat_stage) or bool(
+                          pat_expires_utc and prev_pat_exp and pat_expires_utc != prev_pat_exp
+                      )
+                      if pat_expires_utc and pat_expires_utc != prev_pat_exp:
+                          cs["pat_expires_at_utc"] = pat_expires_utc
+                          cs["last_check_utc"] = now_iso
+                          cloud_state_changed = True
+                      if should_alert:
+                          if cloud_notify_json:
+                              pat_event = build_pat_event(
+                                  lang, repo, repo_url, pat_stage, pat_expires_utc, pat_days_rem
+                              )
+                              results = dispatch_notifications(cloud_notify_json, pat_event, now_iso)
+                              for lbl, ok, detail in results:
+                                  notify_logs.append(f"pat_expiry {lbl}: {'OK' if ok else 'FAIL'} ({detail})")
+                              attempted = [
+                                  r for r in results if r[2] not in ("disabled", "filtered")
+                              ]
+                              if (not attempted) or any(ok for _, ok, _ in attempted):
+                                  cs["pat_alert_stage"] = pat_stage
+                                  cs["pat_expires_at_utc"] = pat_expires_utc or prev_pat_exp
+                                  cs["last_check_utc"] = now_iso
+                                  cloud_state_changed = True
+                                  notes.append(f"pat_alert_sent:{pat_stage}")
+                          else:
+                              cs["pat_alert_stage"] = pat_stage
+                              cs["pat_expires_at_utc"] = pat_expires_utc or prev_pat_exp
+                              cs["last_check_utc"] = now_iso
+                              cloud_state_changed = True
+                              notes.append(f"pat_stage_recorded:{pat_stage}")
+                  elif pat_stage == "ok" and pat_expires_utc:
+                      if pat_expires_utc != prev_pat_exp or prev_pat_stage != "ok":
+                          cs["pat_expires_at_utc"] = pat_expires_utc
+                          cs["pat_alert_stage"] = "ok"
+                          cs["last_check_utc"] = now_iso
+                          cloud_state_changed = True
+
+                  # Feature 4: Public Release when elapsed >= threshold and all safety gates pass.
+                  if gates_ok and elapsed_hours is not None and elapsed_hours >= threshold_hours:
+                      if not release_token:
+                          notes.append("trigger_blocked_no_release_token")
+                      elif not repo_slug_valid:
+                          notes.append("trigger_blocked_invalid_repo_slug")
+                      elif repo_private is not True:
+                          notes.append("trigger_skipped_repo_not_confirmed_private")
+                      else:
+                          patch_status, patch_body, _ = github_api_request(
+                              "PATCH",
+                              api_url,
+                              f"repos/{repo}",
+                              release_token,
+                              payload={"private": False},
+                          )
+                          if patch_status == 200 and patch_body.get("private") is False:
+                              hb["schema_version"] = max(int(hb.get("schema_version") or 2), 2)
+                              hb["triggered_public_utc"] = now_iso
+                              hb["trigger_locked"] = True
+                              hb["updated_by"] = "github_actions:deadman_trigger"
+                              hb["updated_at_utc"] = now_iso
+                              heartbeat_changed = True
+                              commit_key = "triggered_public"
+                              triggered_now = True
+                              repo_private = False
+                              triggered_utc = now_iso
+                              trigger_locked = True
+                              notes.append("triggered_public_release")
+                          else:
+                              notes.append(f"trigger_patch_failed:HTTP_{patch_status}")
+
+                  # Feature 3: Cloud 48h Pre-Warning (idempotent once per heartbeat cycle).
+                  elif (
+                      gates_ok
+                      and elapsed_hours is not None
+                      and warning_hours <= elapsed_hours < threshold_hours
+                  ):
+                      cycle_id = format_utc(last_alive_dt) if last_alive_dt else str(last_alive_raw)
+                      prev_warn_cycle = cs.get("cloud_warning_sent_for_cycle")
+                      raw_matches = prev_warn_cycle in (cycle_id, str(last_alive_raw))
+                      if raw_matches:
+                          notes.append("cloud_warning_already_sent_for_cycle")
+                      elif cloud_notify_json:
+                          warn_event = build_warning_event(
+                              lang,
+                              repo,
+                              repo_url,
+                              elapsed_hours,
+                              threshold_hours,
+                              remaining_hours or 0.0,
+                              cycle_id,
+                          )
+                          results = dispatch_notifications(cloud_notify_json, warn_event, now_iso)
+                          for lbl, ok, detail in results:
+                              notify_logs.append(f"warning {lbl}: {'OK' if ok else 'FAIL'} ({detail})")
+                          if any(ok for _, ok, _ in results):
+                              cs["cloud_warning_sent_for_cycle"] = str(last_alive_raw)
+                              cs["last_check_utc"] = now_iso
+                              cloud_state_changed = True
+                              notes.append("cloud_warning_sent")
+                      else:
+                          notes.append("cloud_warning_due_but_notify_secret_empty")
+
+                  # Feature 4b: Idempotent Post-Release Trusted-Contact Notification.
+                  repo_is_public_released = triggered_now or (
+                      bool(triggered_utc) and repo_private is False
+                  )
+                  if (
+                      repo_is_public_released
+                      and not cs.get("post_release_sent_utc")
+                      and post_release_json
+                  ):
+                      excerpt = read_message_excerpt(message_md_path)
+                      pr_event = build_post_release_event(
+                          lang,
+                          repo,
+                          repo_url,
+                          str(triggered_utc or now_iso),
+                          excerpt,
+                      )
+                      results = dispatch_notifications(post_release_json, pr_event, now_iso)
+                      for lbl, ok, detail in results:
+                          notify_logs.append(
+                              f"post_release {lbl}: {'OK' if ok else 'FAIL'} ({detail})"
+                          )
+                      if any(ok for _, ok, _ in results):
+                          cs["post_release_sent_utc"] = now_iso
+                          cs["last_check_utc"] = now_iso
+                          cloud_state_changed = True
+                          notes.append("post_release_notified")
+
+                  # Feature 1: 45-Day Anti-Disable Watchdog Ping (NEVER modifies heartbeat.json!).
+                  if not trigger_locked:
+                      last_commit_epoch = get_last_commit_epoch()
+                      if last_commit_epoch is not None:
+                          commit_age_days = (now.timestamp() - last_commit_epoch) / 86400.0
+                          if commit_age_days >= watchdog_days:
+                              cs["watchdog_keepalive_utc"] = now_iso
+                              cs["last_check_utc"] = now_iso
+                              cloud_state_changed = True
+                              if not heartbeat_changed and commit_key == "cloud_state":
+                                  commit_key = "watchdog_ping"
+                              notes.append(f"watchdog_ping:{commit_age_days:.1f}d")
+
+              if heartbeat_changed:
+                  write_json_atomic(heartbeat_path, hb)
+              if cloud_state_changed:
+                  write_json_atomic(cloud_state_path, cs)
+
+              state_changed = heartbeat_changed or cloud_state_changed
+              write_github_outputs(
+                  state_changed=state_changed,
+                  heartbeat_changed=heartbeat_changed,
+                  cloud_state_changed=cloud_state_changed,
+                  commit_key=commit_key,
+              )
+
+              elapsed_str = f"{elapsed_hours:.2f}h" if elapsed_hours is not None else "n/a"
+              rem_str = f"{remaining_hours:.2f}h" if remaining_hours is not None else "n/a"
+              priv_str = (
+                  "private"
+                  if repo_private is True
+                  else ("public" if repo_private is False else f"unknown (HTTP {repo_http_status})")
+              )
+              pat_str = (
+                  f"{pat_stage} ({pat_days_rem:.1f}d)"
+                  if pat_days_rem is not None
+                  else pat_stage
+              )
+              action_label = parsed_action if event_name == "workflow_dispatch" else "auto"
+              timing_cell = f"`{elapsed_str}` / `{threshold_hours:.2f}h` / `{rem_str}`"
+              changed_cell = (
+                  f"`{state_changed}` "
+                  f"(`heartbeat={heartbeat_changed}`, `cloud_state={cloud_state_changed}`)"
+              )
+              summary_lines = [
+                  "### Deadman Cloud Watchdog Summary",
+                  "",
+                  "| Field | Value |",
+                  "| :--- | :--- |",
+                  f"| Event | `{event_name}` (`{action_label}`) |",
+                  f"| Timestamp (UTC) | `{now_iso}` |",
+                  f"| Repository Visibility | `{priv_str}` |",
+                  f"| Armed / Paused / Audit | `{armed}` / `{paused}` / `{audit_passed}` |",
+                  f"| Trigger Locked | `{trigger_locked}` |",
+                  f"| Elapsed / Threshold / Remaining | {timing_cell} |",
+                  f"| PAT Expiry Status | `{pat_str}` |",
+                  f"| State Changed | {changed_cell} |",
+              ]
+              if note:
+                  summary_lines.append(f"| Operator Note | `{note}` |")
+              if notes:
+                  summary_lines.append(f"| Events | `{', '.join(notes)}` |")
+              if notify_logs:
+                  summary_lines.append("")
+                  summary_lines.append("#### Notifications")
+                  for entry in notify_logs:
+                      summary_lines.append(f"- {entry}")
+              append_step_summary("\n".join(summary_lines))
+
+              print(
+                  f"[deadman-watch] event={event_name} action={parsed_action} "
+                  f"armed={armed} paused={paused} audit={audit_passed} "
+                  f"elapsed={elapsed_str} threshold={threshold_hours:.2f}h "
+                  f"pat={pat_str} changed={state_changed} notes={','.join(notes)}"
+              )
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+
+      - name: Commit updated state
+        if: steps.watch.outputs.state_changed == 'true'
+        shell: bash
+        env:
+          COMMIT_MESSAGE: ${{ steps.watch.outputs.commit_message }}
+          HEARTBEAT_CHANGED: ${{ steps.watch.outputs.heartbeat_changed }}
+          CLOUD_STATE_CHANGED: ${{ steps.watch.outputs.cloud_state_changed }}
+        run: |
+          set -euo pipefail
+
+          case "${COMMIT_MESSAGE}" in
+            "chore(deadman): cloud keepalive [skip ci]"|\
+            "chore(deadman): pause watch [skip ci]"|\
+            "chore(deadman): resume watch [skip ci]"|\
+            "chore(deadman): triggered public release [skip ci]"|\
+            "chore(deadman): update cloud watchdog state [skip ci]"|\
+            "chore(deadman): anti-disable watchdog ping [skip ci]")
+              SAFE_MSG="${COMMIT_MESSAGE}"
+              ;;
+            *)
+              SAFE_MSG="chore(deadman): update cloud watchdog state [skip ci]"
+              ;;
+          esac
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "${HEARTBEAT_CHANGED}" = "true" ] && [ -f state/heartbeat.json ]; then
+            git add state/heartbeat.json
+          fi
+          if [ "${CLOUD_STATE_CHANGED}" = "true" ] && [ -f state/cloud_state.json ]; then
+            git add state/cloud_state.json
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No staged state changes to commit."
+            exit 0
+          fi
+
+          git commit -m "${SAFE_MSG}"
+
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "Push attempt ${attempt} failed; rebasing with autostash and retrying..."
+              git pull --rebase --autostash
+            fi
+          done
+
+          echo "Failed to push state update after 3 attempts." >&2
+          exit 1
