@@ -1,0 +1,36 @@
+# Virtual environments
+.venv/
+
+# Python bytecode & caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Packaging & build artifacts
+dist/
+build/
+*.egg-info/
+*.egg
+
+# Runtime configuration, state & outputs
+config.json
+state/
+output/
+.env*
+.leak-denylist.local
+
+# Secrets & generated archive artifacts
+*.dpapi
+*.enc
+*.zip
+*.part*
+
+# OS metadata
+.DS_Store
+Thumbs.db

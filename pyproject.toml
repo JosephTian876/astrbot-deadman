@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astrbot-deadman"
+version = "1.0.0"
+description = "Cross-platform dead-man's switch engine with pluggable sanitized archive adapters for AstrBot and generic folders."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "JosephTian876" }]
+keywords = [
+  "astrbot",
+  "dead-mans-switch",
+  "continuity",
+  "backup",
+  "sanitization",
+  "privacy",
+  "github-actions",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: End Users/Desktop",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: System :: Archiving :: Backup",
+]
+dependencies = []
+
+[project.optional-dependencies]
+crypto = [
+  "cryptography>=42.0",
+  "PyNaCl>=1.5",
+]
+yaml = [
+  "PyYAML>=6.0",
+]
+all = [
+  "cryptography>=42.0",
+  "PyNaCl>=1.5",
+  "PyYAML>=6.0",
+]
+dev = [
+  "pytest>=8.0",
+  "pytest-xdist>=3.5",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+astrbot-deadman = "astrbot_deadman.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/JosephTian876/astrbot-deadman"
+Repository = "https://github.com/JosephTian876/astrbot-deadman"
+Issues = "https://github.com/JosephTian876/astrbot-deadman/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+astrbot_deadman = [
+  "adapters/astrbot/plugin_rules/*.json",
+  "templates/*",
+  "web/ui/*",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
