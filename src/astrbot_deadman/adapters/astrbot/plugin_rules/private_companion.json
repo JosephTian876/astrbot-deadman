@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "plugin_id": "astrbot_plugin_private_companion",
+  "aliases": [
+    "private_companion",
+    "astrbot-plugin-private-companion"
+  ],
+  "display_name": "Private Companion",
+  "config_rules": {
+    "clear_paths": [
+      "owner_id",
+      "owner_ids",
+      "owner_umo",
+      "target_umo",
+      "private_umos",
+      "push_webhook_url",
+      "api_key"
+    ],
+    "reset_values": {
+      "enable_proactive_dm": false
+    },
+    "filter_whitelist_groups": [
+      "whitelist_groups",
+      "allowed_groups",
+      "group_whitelist"
+    ]
+  },
+  "data_rules": {
+    "default_action": "deny",
+    "include_globs": [
+      "*.db",
+      "*.sqlite",
+      "*.sqlite3",
+      "**/*.db",
+      "**/*.sqlite",
+      "**/*.sqlite3",
+      "*.json",
+      "**/*.json"
+    ],
+    "exclude_globs": [
+      "**/private/**",
+      "**/dm/**",
+      "**/media/**",
+      "**/images/**",
+      "**/voice/**",
+      "**/cache/**",
+      "**/*.wav",
+      "**/*.mp3",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.webp",
+      "**/*.log",
+      "**/*-wal",
+      "**/*-shm",
+      "**/*-journal"
+    ],
+    "reset_json": {},
+    "json_transforms": [
+      {
+        "path_glob": "**/*.json",
+        "clear_keys": [
+          "owner_id",
+          "owner_ids",
+          "owner_umo",
+          "target_umo",
+          "private_session_id"
+        ],
+        "drop_private_keys_in": [
+          "sessions",
+          "private_sessions",
+          "dm_state",
+          "umos"
+        ],
+        "drop_owner_keys_in": [
+          "users",
+          "relationships",
+          "intimacy"
+        ],
+        "anonymize_group_keys_in": [
+          "groups",
+          "group_states",
+          "group_settings"
+        ],
+        "scrub_text_fields": [
+          "content",
+          "summary",
+          "bio",
+          "note"
+        ]
+      }
+    ],
+    "sqlite": [
+      {
+        "path_glob": "**/*.sqlite*",
+        "truncate_tables": [
+          "private_messages",
+          "dm_history",
+          "private_state",
+          "owner_state",
+          "intimacy_logs",
+          "proactive_private_jobs",
+          "session_tokens"
+        ],
+        "delete_where_private": [
+          {
+            "table": "messages",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "events",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "memories",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "history",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "semantic_items",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "messages", "column": "group_id", "is_umo": false },
+          { "table": "messages", "column": "umo", "is_umo": true },
+          { "table": "events", "column": "group_id", "is_umo": false },
+          { "table": "events", "column": "umo", "is_umo": true },
+          { "table": "memories", "column": "group_id", "is_umo": false },
+          { "table": "memories", "column": "umo", "is_umo": true },
+          { "table": "history", "column": "group_id", "is_umo": false },
+          { "table": "history", "column": "umo", "is_umo": true },
+          { "table": "semantic_items", "column": "group_id", "is_umo": false },
+          { "table": "semantic_items", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [
+          "messages_fts",
+          "memories_fts",
+          "history_fts",
+          "semantic_fts"
+        ],
+        "scrub_text_columns": [
+          { "table": "messages", "columns": ["content", "text", "metadata"] },
+          { "table": "events", "columns": ["content", "payload", "summary"] },
+          { "table": "memories", "columns": ["content", "summary", "metadata"] },
+          { "table": "history", "columns": ["content", "summary"] },
+          { "table": "semantic_items", "columns": ["content", "summary", "metadata"] }
+        ]
+      },
+      {
+        "path_glob": "**/*.db",
+        "truncate_tables": [
+          "private_messages",
+          "dm_history",
+          "private_state",
+          "owner_state"
+        ],
+        "delete_where_private": [
+          {
+            "table": "messages",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "messages", "column": "group_id", "is_umo": false },
+          { "table": "messages", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [
+          "messages_fts",
+          "memories_fts"
+        ],
+        "scrub_text_columns": [
+          { "table": "messages", "columns": ["content", "text", "metadata"] }
+        ]
+      }
+    ]
+  },
+  "main_db_preferences_drop_keys": [
+    "*private_companion*owner*",
+    "*private_companion*dm*"
+  ]
+}

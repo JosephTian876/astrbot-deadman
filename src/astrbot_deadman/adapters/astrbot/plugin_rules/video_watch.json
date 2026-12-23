@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "plugin_id": "astrbot_plugin_video_watch",
+  "aliases": [
+    "video_watch",
+    "astrbot-plugin-video-watch"
+  ],
+  "display_name": "Video Watch",
+  "config_rules": {
+    "clear_paths": [
+      "cookie",
+      "cookies",
+      "sessdata",
+      "bili_jct",
+      "dedeuserid",
+      "access_token",
+      "refresh_token",
+      "api_key",
+      "proxy",
+      "http_proxy",
+      "owner_ids",
+      "admin_ids"
+    ],
+    "reset_values": {},
+    "filter_whitelist_groups": [
+      "subscribe_groups",
+      "target_groups",
+      "whitelist_groups",
+      "enabled_groups"
+    ]
+  },
+  "data_rules": {
+    "default_action": "deny",
+    "include_globs": [
+      "*.db",
+      "*.sqlite",
+      "*.sqlite3",
+      "**/*.db",
+      "**/*.sqlite3",
+      "*.json",
+      "**/*.json"
+    ],
+    "exclude_globs": [
+      "**/*cookie*",
+      "**/*session*",
+      "**/*credential*",
+      "**/downloads/**",
+      "**/cache/**",
+      "**/*.mp4",
+      "**/*.flv",
+      "**/*.mkv",
+      "**/*.jpg",
+      "**/*.jpeg",
+      "**/*.png",
+      "**/*.webp",
+      "**/*.log",
+      "**/*-wal",
+      "**/*-shm",
+      "**/*-journal"
+    ],
+    "reset_json": {},
+    "json_transforms": [
+      {
+        "path_glob": "**/*.json",
+        "clear_keys": [
+          "cookie",
+          "cookies",
+          "sessdata",
+          "bili_jct",
+          "dedeuserid",
+          "access_token",
+          "refresh_token",
+          "api_key"
+        ],
+        "drop_private_keys_in": [
+          "sessions",
+          "private_subscriptions",
+          "umos"
+        ],
+        "drop_owner_keys_in": [
+          "users",
+          "accounts"
+        ],
+        "anonymize_group_keys_in": [
+          "groups",
+          "subscriptions",
+          "group_subscriptions",
+          "push_targets"
+        ],
+        "scrub_text_fields": [
+          "title",
+          "note"
+        ]
+      }
+    ],
+    "sqlite": [
+      {
+        "path_glob": "**/*.db",
+        "truncate_tables": [
+          "auth_sessions",
+          "cookies",
+          "private_subscriptions",
+          "watch_history_private"
+        ],
+        "delete_where_private": [
+          {
+            "table": "subscriptions",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "push_targets",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "watch_history",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "subscriptions", "column": "group_id", "is_umo": false },
+          { "table": "subscriptions", "column": "umo", "is_umo": true },
+          { "table": "push_targets", "column": "group_id", "is_umo": false },
+          { "table": "push_targets", "column": "umo", "is_umo": true },
+          { "table": "watch_history", "column": "group_id", "is_umo": false }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": [
+          { "table": "watch_history", "columns": ["title", "note", "metadata"] }
+        ]
+      },
+      {
+        "path_glob": "**/*.sqlite*",
+        "truncate_tables": [
+          "auth_sessions",
+          "cookies",
+          "private_subscriptions"
+        ],
+        "delete_where_private": [
+          {
+            "table": "subscriptions",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "subscriptions", "column": "group_id", "is_umo": false },
+          { "table": "subscriptions", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
+      }
+    ]
+  },
+  "main_db_preferences_drop_keys": [
+    "*cookie*",
+    "*sessdata*",
+    "*auth_token*",
+    "*live_reply_session*"
+  ]
+}

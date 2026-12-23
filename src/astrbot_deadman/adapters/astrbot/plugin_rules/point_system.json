@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "plugin_id": "astrbot_plugin_point_system",
+  "aliases": [
+    "point_system",
+    "astrbot-plugin-point-system"
+  ],
+  "display_name": "Point System",
+  "config_rules": {
+    "clear_paths": [
+      "admin_ids",
+      "admins",
+      "owner_ids",
+      "superusers"
+    ],
+    "reset_values": {},
+    "filter_whitelist_groups": [
+      "whitelist_groups",
+      "enabled_groups",
+      "group_whitelist"
+    ]
+  },
+  "data_rules": {
+    "default_action": "deny",
+    "include_globs": [
+      "*.db",
+      "*.sqlite",
+      "*.sqlite3",
+      "**/*.db",
+      "**/*.sqlite3",
+      "*.json",
+      "**/*.json"
+    ],
+    "exclude_globs": [
+      "**/*.log",
+      "**/cache/**",
+      "**/*-wal",
+      "**/*-shm",
+      "**/*-journal"
+    ],
+    "reset_json": {},
+    "json_transforms": [
+      {
+        "path_glob": "**/*.json",
+        "clear_keys": [
+          "admin_ids",
+          "owner_ids"
+        ],
+        "drop_private_keys_in": [
+          "sessions",
+          "private_points",
+          "umos"
+        ],
+        "drop_owner_keys_in": [
+          "users",
+          "user_points",
+          "balances"
+        ],
+        "anonymize_group_keys_in": [
+          "groups",
+          "group_points",
+          "group_settings"
+        ],
+        "scrub_text_fields": [
+          "reason",
+          "note"
+        ]
+      }
+    ],
+    "sqlite": [
+      {
+        "path_glob": "**/*.db",
+        "truncate_tables": [
+          "admin_logs",
+          "private_transactions"
+        ],
+        "delete_where_private": [
+          {
+            "table": "points",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "transactions",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "sign_ins",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "points", "column": "group_id", "is_umo": false },
+          { "table": "points", "column": "umo", "is_umo": true },
+          { "table": "transactions", "column": "group_id", "is_umo": false },
+          { "table": "sign_ins", "column": "group_id", "is_umo": false }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": [
+          { "table": "transactions", "columns": ["reason", "note"] }
+        ]
+      },
+      {
+        "path_glob": "**/*.sqlite*",
+        "truncate_tables": [
+          "admin_logs",
+          "private_transactions"
+        ],
+        "delete_where_private": [
+          {
+            "table": "points",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "points", "column": "group_id", "is_umo": false }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
+      }
+    ]
+  },
+  "main_db_preferences_drop_keys": []
+}

@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "plugin_id": "astrbot_plugin_memory_companion",
+  "aliases": [
+    "memory_companion",
+    "astrbot-plugin-memory-companion"
+  ],
+  "display_name": "Memory Companion",
+  "config_rules": {
+    "clear_paths": [
+      "api_key",
+      "embedding_api_key",
+      "llm_api_key",
+      "owner_id",
+      "owner_ids",
+      "admin_ids",
+      "private_whitelist",
+      "private_umos"
+    ],
+    "reset_values": {
+      "enable_private_memory": false
+    },
+    "filter_whitelist_groups": [
+      "group_whitelist",
+      "whitelist_groups",
+      "enabled_groups"
+    ]
+  },
+  "data_rules": {
+    "default_action": "deny",
+    "include_globs": [
+      "*.db",
+      "*.sqlite",
+      "*.sqlite3",
+      "**/*.db",
+      "**/*.sqlite",
+      "**/*.sqlite3",
+      "*.json",
+      "**/*.json"
+    ],
+    "exclude_globs": [
+      "**/cache/**",
+      "**/.cache/**",
+      "**/private/**",
+      "**/dm/**",
+      "**/*.log",
+      "**/*.jsonl",
+      "**/*backup*",
+      "**/*-wal",
+      "**/*-shm",
+      "**/*-journal"
+    ],
+    "reset_json": {},
+    "json_transforms": [
+      {
+        "path_glob": "**/*.json",
+        "clear_keys": [
+          "owner_id",
+          "owner_ids",
+          "api_key"
+        ],
+        "drop_private_keys_in": [
+          "sessions",
+          "umos",
+          "private_memories",
+          "users"
+        ],
+        "drop_owner_keys_in": [
+          "users",
+          "user_profiles",
+          "owner_profiles"
+        ],
+        "anonymize_group_keys_in": [
+          "groups",
+          "group_memories",
+          "group_settings"
+        ],
+        "scrub_text_fields": [
+          "content",
+          "summary",
+          "memory",
+          "note"
+        ]
+      }
+    ],
+    "sqlite": [
+      {
+        "path_glob": "**/*.db",
+        "truncate_tables": [
+          "private_memories",
+          "dm_memories",
+          "user_profiles",
+          "owner_notes",
+          "extraction_logs",
+          "pending_tasks"
+        ],
+        "delete_where_private": [
+          {
+            "table": "memories",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "episodes",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "facts",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "scoped_memories",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "memory_items",
+            "umo_column": "umo",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "memories", "column": "group_id", "is_umo": false },
+          { "table": "memories", "column": "umo", "is_umo": true },
+          { "table": "episodes", "column": "group_id", "is_umo": false },
+          { "table": "episodes", "column": "umo", "is_umo": true },
+          { "table": "facts", "column": "group_id", "is_umo": false },
+          { "table": "facts", "column": "umo", "is_umo": true },
+          { "table": "scoped_memories", "column": "group_id", "is_umo": false },
+          { "table": "scoped_memories", "column": "umo", "is_umo": true },
+          { "table": "memory_items", "column": "group_id", "is_umo": false },
+          { "table": "memory_items", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [
+          "memories_fts",
+          "episodes_fts",
+          "facts_fts",
+          "memory_fts",
+          "scoped_memories_fts"
+        ],
+        "scrub_text_columns": [
+          { "table": "memories", "columns": ["content", "summary", "metadata", "tags"] },
+          { "table": "episodes", "columns": ["content", "summary", "metadata"] },
+          { "table": "facts", "columns": ["content", "summary", "metadata"] },
+          { "table": "scoped_memories", "columns": ["content", "summary", "metadata"] },
+          { "table": "memory_items", "columns": ["content", "summary", "metadata"] }
+        ]
+      },
+      {
+        "path_glob": "**/*.sqlite*",
+        "truncate_tables": [
+          "private_memories",
+          "dm_memories",
+          "user_profiles",
+          "owner_notes"
+        ],
+        "delete_where_private": [
+          {
+            "table": "memories",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "memories", "column": "group_id", "is_umo": false },
+          { "table": "memories", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [
+          "memories_fts",
+          "memory_fts"
+        ],
+        "scrub_text_columns": [
+          { "table": "memories", "columns": ["content", "summary", "metadata"] }
+        ]
+      }
+    ]
+  },
+  "main_db_preferences_drop_keys": [
+    "*memory_companion*private*",
+    "*memory_companion*owner*"
+  ]
+}

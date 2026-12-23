@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "plugin_id": "astrbot_plugin_qqadmin",
+  "aliases": [
+    "qqadmin",
+    "astrbot-plugin-qqadmin"
+  ],
+  "display_name": "Group Admin",
+  "config_rules": {
+    "clear_paths": [
+      "superusers",
+      "admins",
+      "admin_ids",
+      "owner_ids",
+      "notify_users",
+      "report_target"
+    ],
+    "reset_values": {},
+    "filter_whitelist_groups": [
+      "enabled_groups",
+      "whitelist_groups",
+      "managed_groups",
+      "group_whitelist"
+    ]
+  },
+  "data_rules": {
+    "default_action": "deny",
+    "include_globs": [
+      "*.db",
+      "*.sqlite",
+      "*.sqlite3",
+      "**/*.db",
+      "**/*.sqlite3",
+      "*.json",
+      "**/*.json"
+    ],
+    "exclude_globs": [
+      "**/cache/**",
+      "**/*.log",
+      "**/*-wal",
+      "**/*-shm",
+      "**/*-journal"
+    ],
+    "reset_json": {},
+    "json_transforms": [
+      {
+        "path_glob": "**/*.json",
+        "clear_keys": [
+          "superusers",
+          "admins",
+          "owner_ids",
+          "notify_users"
+        ],
+        "drop_private_keys_in": [
+          "sessions",
+          "private_rules",
+          "umos"
+        ],
+        "drop_owner_keys_in": [
+          "users",
+          "admins",
+          "exempt_users"
+        ],
+        "anonymize_group_keys_in": [
+          "groups",
+          "group_configs",
+          "group_rules",
+          "blacklists",
+          "whitelists"
+        ],
+        "scrub_text_fields": [
+          "reason",
+          "welcome_message",
+          "note"
+        ]
+      }
+    ],
+    "sqlite": [
+      {
+        "path_glob": "**/*.db",
+        "truncate_tables": [
+          "audit_logs",
+          "ban_logs",
+          "private_reports"
+        ],
+        "delete_where_private": [
+          {
+            "table": "group_rules",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "warnings",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "mutes",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "group_rules", "column": "group_id", "is_umo": false },
+          { "table": "warnings", "column": "group_id", "is_umo": false },
+          { "table": "mutes", "column": "group_id", "is_umo": false }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": [
+          { "table": "warnings", "columns": ["reason", "note"] },
+          { "table": "mutes", "columns": ["reason", "note"] }
+        ]
+      },
+      {
+        "path_glob": "**/*.sqlite*",
+        "truncate_tables": [
+          "audit_logs",
+          "ban_logs",
+          "private_reports"
+        ],
+        "delete_where_private": [
+          {
+            "table": "group_rules",
+            "umo_column": "umo",
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "group_rules", "column": "group_id", "is_umo": false }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
+      }
+    ]
+  },
+  "main_db_preferences_drop_keys": []
+}

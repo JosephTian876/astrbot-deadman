@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "plugin_id": "astrbot_plugin_map_companion",
+  "aliases": [
+    "map_companion",
+    "astrbot-plugin-map-companion"
+  ],
+  "display_name": "Map Companion",
+  "config_rules": {
+    "clear_paths": [
+      "api_key",
+      "map_api_key",
+      "amap_key",
+      "google_maps_key",
+      "weather_api_key",
+      "home_city",
+      "home_address",
+      "home_location",
+      "owner_location",
+      "default_lat",
+      "default_lng",
+      "lat",
+      "lng",
+      "latitude",
+      "longitude"
+    ],
+    "reset_values": {},
+    "filter_whitelist_groups": [
+      "whitelist_groups",
+      "enabled_groups",
+      "group_whitelist"
+    ]
+  },
+  "data_rules": {
+    "default_action": "deny",
+    "include_globs": [
+      "*.db",
+      "*.sqlite",
+      "*.sqlite3",
+      "**/*.db",
+      "**/*.sqlite3",
+      "*.json",
+      "**/*.json"
+    ],
+    "exclude_globs": [
+      "**/cache/**",
+      "**/tiles/**",
+      "**/*.png",
+      "**/*.jpg",
+      "**/*.webp",
+      "**/*.log",
+      "**/*-wal",
+      "**/*-shm",
+      "**/*-journal"
+    ],
+    "reset_json": {},
+    "json_transforms": [
+      {
+        "path_glob": "**/*.json",
+        "clear_keys": [
+          "lat",
+          "lng",
+          "latitude",
+          "longitude",
+          "home_city",
+          "home_address",
+          "home_location",
+          "owner_location",
+          "real_location",
+          "api_key"
+        ],
+        "drop_private_keys_in": [
+          "sessions",
+          "private_locations",
+          "umos"
+        ],
+        "drop_owner_keys_in": [
+          "users",
+          "user_locations"
+        ],
+        "anonymize_group_keys_in": [
+          "groups",
+          "group_locations",
+          "group_settings"
+        ],
+        "scrub_text_fields": [
+          "address",
+          "location_name",
+          "description",
+          "note"
+        ]
+      }
+    ],
+    "sqlite": [
+      {
+        "path_glob": "**/*.db",
+        "truncate_tables": [
+          "user_locations",
+          "real_locations",
+          "gps_history",
+          "private_checkins"
+        ],
+        "delete_where_private": [
+          {
+            "table": "world_events",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "checkins",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "world_events", "column": "group_id", "is_umo": false },
+          { "table": "world_events", "column": "umo", "is_umo": true },
+          { "table": "checkins", "column": "group_id", "is_umo": false },
+          { "table": "checkins", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": [
+          { "table": "world_events", "columns": ["description", "location", "metadata"] },
+          { "table": "checkins", "columns": ["description", "location", "note"] }
+        ]
+      },
+      {
+        "path_glob": "**/*.sqlite*",
+        "truncate_tables": [
+          "user_locations",
+          "real_locations",
+          "gps_history",
+          "private_checkins"
+        ],
+        "delete_where_private": [
+          {
+            "table": "world_events",
+            "umo_column": "umo",
+            "scope_column": "scope_type",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "user_column": "user_id",
+            "group_column": "group_id"
+          }
+        ],
+        "anonymize_group_columns": [
+          { "table": "world_events", "column": "group_id", "is_umo": false },
+          { "table": "world_events", "column": "umo", "is_umo": true }
+        ],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": [
+          { "table": "world_events", "columns": ["description", "location", "metadata"] }
+        ]
+      }
+    ]
+  },
+  "main_db_preferences_drop_keys": [
+    "*map_companion*location*",
+    "*map_companion*home*"
+  ]
+}
