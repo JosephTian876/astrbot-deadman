@@ -1,18 +1,234 @@
+<div align="center">
+
 # astrbot-deadman
 
-A cross-platform, MIT-licensed dead-man's switch engine with pluggable privacy-sanitized archive adapters — built first-class for **AstrBot** deployments and extensible to any generic folder archive.
+**跨平台零服务器死手开关引擎 · 为 AstrBot 与通用目录打造的深度脱敏归档移交方案**
 
-> Status: Active development — see [ACTION-PLAN.md](ACTION-PLAN.md) for the full architecture and milestone roadmap.
+[![License: MIT](https://img.shields.io/badge/License-MIT-0F8A5F.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-2563EB.svg)](pyproject.toml)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-475569.svg)](#3-分钟快速上手)
+[![Zero-Leak Audit](https://img.shields.io/badge/Audit-7%2F7%20Zero--Leak%20Gates-C9353F.svg)](SECURITY.md)
 
-## Highlights
+**简体中文** | [English](README_EN.md)
 
-- **Zero mandatory heavy core dependencies** (Python 3.10+ stdlib core; optional `[crypto]` and `[yaml]` extras).
-- **Decoupled Cloud Failover**: Local heartbeat + GitHub Actions cloud watchdog, with atomic release uploads, PAT expiration monitoring, 45-day Actions keepalive, and post-trigger read-only lock.
-- **Pluggable Archive Adapters**:
-  - **AstrBot Adapter**: 18-platform universal UMO sanitization, schema-driven secret scrubbing (`CONFIG_METADATA_2` + `_conf_schema.json`), 4-tier plugin privacy policies (`rule` / `holdback` / `generic_scrub` / `exclude`), `PRAGMA secure_delete=ON` + `VACUUM`, zero-leak audit gate, and offline `RESTORE-GUIDE.md`.
-  - **Generic Folder Adapter**: `.deadmanignore`, symlink-escape protection, live SQLite safe snapshots, secret/PII audit, ZIP64 + automatic split volumes.
-- **Optional AEAD Encrypted Archive Mode (v1.0 Opt-in)**: Default-OFF streaming authenticated encryption for sensitive vaults.
+</div>
 
-## License
+---
 
-[MIT License](LICENSE)
+`astrbot-deadman` 是一套开源（MIT）、跨平台、无需自建云服务器的**本地 + GitHub 私有库双保险死手开关（Dead-Man's Switch）与深度脱敏归档引擎**。
+
+当你持续失联超过设定阈值（默认 72 小时）且未在本地倒计时窗口或手机端拦截时，它会自动将预先完成**深度脱敏与 7/7 零泄漏审计**的私有仓库切换为公开（或交付给持有密码的亲友），同时向预设联系人发送通知与详尽的恢复指南，让你长期陪伴社区的 **AstrBot 机器人记忆与人设**（或任意指定目录的数字资产）得以安全延续。
+
+<p align="center">
+  <img src="docs/astrbot-deadman-architecture.png" alt="astrbot-deadman 本地与云端双保险工作原理架构图" width="100%" />
+</p>
+
+---
+
+## 何时适合使用 / 何时不适合使用
+
+开源安全工具的第一原则是坦诚边界。在启用前，请确认它是否匹配你的需求：
+
+| ✅ 适合使用的场景 | ❌ 不适合使用的场景 |
+| :--- | :--- |
+| 长期运营 **AstrBot** 群聊机器人，希望意外失联后将「干净的群聊记忆、人设、插件配置与迁移指南」安全移交给群友或社区继任者 | **替代法律遗嘱、公证文件或遗产分配工具**（本工具不具备任何法律效力，详见 [DISCLAIMER.md](DISCLAIMER.md)） |
+| 需要把任意本地目录（笔记、项目归档、创作手稿）做成带「48h 预警 + 72h 触发 + 可选 AEAD 加密」的零服务器托管保险箱 | **直接托管未加密的私聊记录、明文密码库、银行凭证或助记词**（请使用专业密码管理器的紧急访问功能） |
+| 电脑可能长期关机、断电或跑在无桌面 Linux/NAS/Docker 上，需要 **GitHub 私有库 + Actions** 实现无额外 VPS 成本的云端兜底 | **期望自动识别并抹除图片/截图里的文字、照片 EXIF、语音声纹等二进制多媒体隐私**（文本/SQLite 审计无法审查图像与音频内容） |
+| 需要随时用手机（GitHub Mobile App）在出差或假期一键暂停、恢复或重置计时，拒绝误触发 | **要求秒级精确触发**（GitHub Actions `cron` 调度受平台队列影响，存在数分钟至数十分钟弹性延迟） |
+
+---
+
+## 核心特性一览
+
+- **零服务器双保险架构**：本机守护进程（Task Scheduler / `systemd` / `launchd` / Docker Daemon）与 GitHub 私有库 Actions 看门狗互相兜底；平时仓库锁定 `PRIVATE`，本机关机后云端无缝接管，触发后自动写入 `trigger_locked` 只读锁防止误覆盖。
+- **AstrBot 18 平台通用脱敏 + 未知插件 4 档策略**：严格按 `split(":", 2)` 解析全部 18 个内置平台（含 Telegram 话题 `#`、WebChat `!`、飞书/Misskey `%`、微信 `@`、钉钉 `+/=`、Matrix `:` 及 `unique_session=True` 复合会话）；3 层自动配置脱敏（`CONFIG_METADATA_2` + `_conf_schema.json` + 高熵密钥正则）；所有未知第三方插件默认 `holdback` 暂缓数据不入包。
+- **独立 7/7 零泄漏审计门禁**：归档构建后在独立黑盒校验器中依次跑完 7 道硬拦截门禁（清单 SHA-256、禁用路径与运行时 DB、主人与私聊身份、密钥与中转站、SQLite `secure_delete` / `VACUUM` 残影与 FTS5 完整性、OS 用户路径与自定义敏感词、主库关系链不变量）；**只要任意一门命中 ≥ 1 条，立即销毁本地产物并中止上传**。
+- **通用目录适配器（`folder`）**：不局限于 AstrBot，可打包任意目录；支持 `.deadmanignore`、严格反符号链接/NTFS 联接逃逸检查、活态 WAL SQLite 只读安全快照、`scan_only` / `scrub_and_audit` 双模式与 ZIP64 自动分卷。
+- **可选 AEAD 加密归档模式（v1.0 默认关闭）**：默认公开脱敏归档以实现社区零门槛恢复；若移交对象仅限持有口令的亲友，可一键开启 `ADME1` 流式认证加密（`AES-256-GCM` + `scrypt`），发布时自动附带零依赖离线解密脚本 `decrypt_archive.py`。
+- **云端 48h 离线预警 + 公开后亲友通知**：即使本机已关机断网，云端 Actions 满 48h 仍会通过预设通道向你发出离线预警；超时公开后自动向 `Trusted Contacts`（Webhook / SMTP）发送仓库链接与双语 `RESTORE-GUIDE.md` 指引。
+- **AstrBot 主人聊天自动保活**：无头服务器没有键鼠操作也没关系——以只读模式（`mode=ro`）监测主人在 AstrBot 的真实发言（`turn.started` 且 `trigger.kind IN ('agent', 'im_wake')`），**严格过滤机器人定时任务 `cron` 与 `subagent` 防止假活跃**。
+- **10 平台零依赖 Webhook 通知中心**：纯 Python 标准库实现，内置 **Telegram、Discord、Bark、Server酱、PushPlus、飞书、钉钉、企业微信、ntfy、Generic JSON**，并支持 AstrBot OpenAPI、桌面通知与 SMTP 邮件，可在控制台逐条在线测试。
+- **PAT 过期监控 & 60 天 Actions 防停用看门狗**：本地与云端均读取 GitHub 响应头监测 Fine-Grained PAT 有效期并在 `30d / 7d / 1d / expired` 分级预警；云端每 ≥45 天向独立 `state/cloud_state.json` 写入看门狗心跳防止 GitHub 60 天自动停用定时任务，且绝不污染 `heartbeat.json` 里的 `last_alive_utc`。
+- **双语黑匣子 Web 控制台 + 4 步向导 + Demo 演练模式**：工业仪表风格深/浅双主题（`中文 / EN` 即时切换），带物理掀盖安全锁、实时 SSE 构建日志、插件 4 档交互选择器与零风险 `astrbot-deadman demo` 体验模式。
+
+---
+
+## 与现有开源死手项目对比
+
+每个项目都有其擅长的定位。下表基于公开仓库特性进行客观对比，帮助你选出最合适的工具：
+
+| 维度 | `astrbot-deadman` (MIT) | 离线恢复包类<br>*(如 `rememory`)* | 自托管 VPS 死手类<br>*(如 `lastsignal` / `dead-mans-switch` / `aeterna`)* | 运维心跳告警类<br>*(如 `deadcheck`)* |
+| :--- | :---: | :---: | :---: | :---: |
+| **是否需要常驻自建 VPS** | **不需要**（本机 + GitHub 私有库） | 不需要（纯静态） | 需要（单机宕机/欠费即失效） | 需要或外部托管 |
+| **大体积归档 & 自动分卷** | **支持**（ZIP64 + >1.8 GiB 自动分卷 + 双层 SHA-256） | 小中型静态包 | 多为纯文本 / 轻量文件 | 仅告警，无归档 |
+| **隐私深度脱敏 & 7/7 审计** | **内置**（AstrBot 18 平台 + 4 档插件 + 通用目录） | 不适用 | 无 | 无 |
+| **被动活跃检测** | **OS 键鼠 + AstrBot 真人对话 + Webhook** | 无 | 仅手动点击/邮件/Webhook | 仅主动 Ping |
+| **本机关机云端兜底 + 48h 预警** | **支持**（GitHub Actions 看门狗） | 无自动触发 | 依赖单台 VPS 在线 | 仅告警 |
+| **可选 AEAD 流式加密** | **支持**（默认关，附零依赖离线解密器） | 原生加密分片 | 部分支持 | 不适用 |
+| **Web UI 向导 & 安全 Demo 模式** | **内置**（双语黑匣子 + 4 步向导 + `demo`） | 离线 HTML 恢复器 | 部分支持 | CLI / API |
+
+---
+
+## 3 分钟快速上手
+
+### 0. 先体验零风险 Demo 模式（30 秒）
+
+不想先配置 GitHub Token 或动任何本地文件？直接用内建演练数据启动控制台体验全流程：
+
+```bash
+pip install "astrbot-deadman[all]"
+astrbot-deadman demo
+```
+
+浏览器将自动打开 `http://127.0.0.1:18972`，你可以自由体验 4 步向导、安全掀盖、4 档插件选择器、7/7 审计报告与原理图——**Demo 模式绝不读写你的真实 AstrBot 目录，也绝不发起任何 GitHub 写操作**。
+
+### 1. Windows 桌面端（完整原生体验）
+
+```powershell
+# 推荐 Python 3.10 – 3.13
+pip install "astrbot-deadman[all]"
+
+# 启动双语 Web 控制台（独立后台进程，关闭终端窗口不受影响）
+astrbot-deadman console
+```
+
+首次打开会自动弹出 **4 步引导向导**：
+1. **自动扫描数据目录**：一键探测 AstrBot `data/`（或切换为通用目录），勾选允许保留的白名单群聊，并为第三方插件确认 4 档脱敏策略。
+2. **绑定 GitHub 私有库**：新建一个**私有仓库** `<your-username>/<your-private-vault>`，填入仅授权该单仓的 Fine-Grained PAT，选择云端巡检间隔（默认 `3h ≈ 240 分钟/月`），点击「一键初始化私有库」。
+3. **首次试打包与 7/7 审计**：观察实时日志跑通脱敏打包、7/7 零泄漏审计与沙箱校验。
+4. **演练与收尾**：预览 5 分钟确认弹窗、测试 Webhook/邮件提醒，注册 Windows 计划任务（`astrbot-deadman tasks install`）。系统默认保持在 **演练模式（DRILL）**，确认一切满意后再手动掀开红色安全盖正式上膛。
+
+### 2. Linux / macOS（桌面或无头服务器）
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install "astrbot-deadman[all]"
+
+# 桌面环境（自动打开浏览器）或无头 SSH 环境（打印访问地址）
+astrbot-deadman console --no-browser
+
+# 安装系统后台调度（Linux 自动使用 systemd --user / crontab；macOS 使用 launchd）
+astrbot-deadman tasks install
+
+# 或者直接以前台守护模式同时运行定时巡检与 Web 控制台（适合 systemd 服务 / screen / tmux）
+astrbot-deadman daemon --with-console --host 127.0.0.1 --port 18972
+```
+
+> **提示**：无头 Linux 服务器没有键鼠活跃信号，建议在控制台「规则与周期」中开启 **AstrBot 主人聊天自动保活** 或 **Webhook 保活**（`POST /api/webhooks/keepalive`）。
+
+### 3. Docker / NAS 部署（Synology / Unraid / TrueNAS / VPS）
+
+本仓库提供多阶段非 root `Dockerfile` 与开箱即用的 `docker-compose.yml`：
+
+```bash
+git clone https://github.com/JosephTian876/astrbot-deadman.git
+cd astrbot-deadman
+
+# 1. 创建 .env（建议 chmod 600 .env）
+cat <<'EOF' > .env
+TZ=Asia/Shanghai
+ASTRBOT_DATA_PATH=/srv/astrbot/data
+ASTRBOT_DEADMAN_GITHUB_TOKEN=github_pat_REPLACE_ME
+ASTRBOT_DEADMAN_CONSOLE_AUTH_TOKEN=replace-with-a-strong-passphrase
+# 如需从局域网 IP 或反代域名访问，添加到逗号分隔白名单：
+ASTRBOT_DEADMAN_WEB_ALLOWED_HOSTS=localhost,127.0.0.1
+EOF
+
+# 2. 启动守护进程 + 无头 Web 控制台（AstrBot 目录默认以 :ro 只读挂载）
+docker compose up -d --build
+
+# 3. 检查健康状态
+docker compose ps
+```
+
+> **安全建议**：`docker-compose.yml` 默认仅监听 `127.0.0.1:18972`，推荐通过 SSH 端口转发、Tailscale 或带 HTTPS 的反向代理访问，并始终保持 `ASTRBOT_DEADMAN_WEB_HEADLESS_AUTH_ENABLED=true`。
+
+### 常用 CLI 命令速查
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `astrbot-deadman console` | 启动独立后台 Web 控制台（默认 `127.0.0.1:18972`） |
+| `astrbot-deadman demo` | 启动零副作用安全演练控制台 |
+| `astrbot-deadman daemon --with-console --host 0.0.0.0 --port 18972` | 以单进程守护模式同时运行定时巡检与 Web 控制台 |
+| `astrbot-deadman discover` | 只读扫描 AstrBot 或目标目录，预览群聊与插件风险分类 |
+| `astrbot-deadman backup-sync` | 执行完整脱敏打包 → 7/7 审计 → 校验 → 原子上传到私有 Release |
+| `astrbot-deadman status` | 查看当前阶段、剩余倒计时、活跃信号与云端/PAT 状态 |
+| `astrbot-deadman heartbeat` | 手动上报一次保活心跳并重置倒计时 |
+| `astrbot-deadman pause` / `resume` | 暂停或恢复监控（带时间戳同步云端） |
+| `astrbot-deadman arm` / `disarm` | 正式上膛或退回演练模式 |
+| `astrbot-deadman unlock-trigger` | 触发公开后显式解除 `trigger_locked` 只读锁 |
+| `astrbot-deadman decrypt <file.enc>` | 使用口令解密 `ADME1` 加密归档 |
+| `astrbot-deadman tasks install\|uninstall\|status` | 安装、卸载或查看系统定时任务 |
+
+---
+
+## 4 档第三方插件处置策略说明
+
+AstrBot 生态拥有大量社区插件，其数据结构各不相同。为了杜绝「冷门插件把私聊或 Cookie 漏进公开包」，`astrbot-deadman` 实行**按插件独立配置的 4 档处置模型**：
+
+| 档位 | 策略值 | 插件源码 | 插件配置 | `plugin_data/` 数据 | 适用对象与说明 |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| **1 档** | `rule` | 清理运行时 DB/日志后保留 | 3 层自动脱敏 | **按声明式 JSON 规则精准脱敏** | 匹配内置或用户自定义 `plugin_rules/<id>.json` 的插件（内置覆盖记忆伴侣、群管理、积分系统、视频订阅、地图/私聊伴侣等 6 类规则） |
+| **2 档** | `holdback`<br>*(未知插件安全默认)* | 清理运行时 DB/日志/Cookie 后保留 | 3 层自动脱敏 | **暂缓不包含**（不入包，并写入 `RESTORE-GUIDE.md` 提示） | **所有未命中规则的未知第三方插件默认归入此档**。保证插件功能结构可恢复，同时 100% 阻断未知隐私数据泄漏 |
+| **3 档** | `generic_scrub` | 清理后保留 | 3 层自动脱敏 | **用户显式授权的通用深度清洗** | 递归清洗 JSON/文本/SQLite（删除私聊 UMO、移除主人 ID、重映射群号、强制 `PRAGMA secure_delete=ON` + 重建 FTS5 + `VACUUM`），并同样接受 7/7 审计门禁检查 |
+| **4 档** | `exclude` | **彻底排除** | **彻底排除** | **彻底排除** | 纯私聊插件、强敏感个人工具；同时从主库关联配置中彻底抹除 |
+
+想为你常用的社区插件贡献精准的 `rule` 规则？只需写一个约 20 行的 JSON 文件，无需改一行 Python 代码——详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 常见问题（FAQ）
+
+<details>
+<summary><strong>1. 关掉浏览器窗口或重启电脑后，监控还会继续运行吗？</strong></summary>
+
+会。Web 控制台只是交互界面，不是核心计时器。后台调度由系统原生计划任务（Windows Task Scheduler、Linux `systemd --user` / `crontab`、macOS `launchd`）或 Docker `daemon` 独立运行。关闭窗口、注销甚至重启后都会自动恢复巡检与同步。
+</details>
+
+<details>
+<summary><strong>2. 电脑长期关机、断电或彻底损坏，系统还能正常触发吗？</strong></summary>
+
+能。平时本机会把最新活跃时间同步到你私有库 `<your-username>/<your-private-vault>` 的 `state/heartbeat.json`，并定期把通过 7/7 审计的归档原子上传到私有 Release。电脑关机后，GitHub Actions 看门狗按设定频率（默认每 3 小时）在云端巡检：满 48 小时先发送**云端离线预警**；超过 `trigger_hours + cloud_grace_minutes` 仍无手机端 `keepalive` 或 `pause` 干预，云端将自动公开仓库并向预设亲友发送通知。
+</details>
+
+<details>
+<summary><strong>3. 我装了很多未知第三方 AstrBot 插件，会不会把私聊记录或密钥漏出去？</strong></summary>
+
+不会默认入包。所有未匹配内置规则的插件都会自动标记为 **`holdback`（暂缓数据）**——只保留清理过 `.db`/`.env`/`*cookie*`/`.log` 的源码与 3 层脱敏配置，不打包其 `plugin_data/`。即便你手动把某个插件切换为 `generic_scrub`，最终归档也必须 100% 通过独立的 **7/7 零泄漏审计门禁**（包含对所有 SQLite 二进制残影的扫描），有任何 1 条可疑命中都会中止上传。
+</details>
+
+<details>
+<summary><strong>4. 我的备份超过了 GitHub Release 单文件 2 GiB 限制怎么办？</strong></summary>
+
+内置自动分卷机制。默认不打包体积庞大的媒体缓存（`include_media_cache: false`）；若最终归档仍超过 `max_single_file_mib`（默认 `1800 MiB`），系统会自动按 `1.8 GiB` 切分为 `.part001`、`.part002`…，并生成**双层 `SHA256SUMS.txt`**（同时记录每个分卷哈希与合并后完整 ZIP 哈希），在自动生成的 `RESTORE-GUIDE.md` 中附上 Windows（`copy /b`）与 Linux/macOS（`cat`）一键合并校验命令。
+</details>
+
+<details>
+<summary><strong>5. Fine-Grained PAT 快过期了怎么办？如何安全轮换？</strong></summary>
+
+GitHub 推荐为 Fine-Grained PAT 设置有效期。本机与云端看门狗都会持续读取 GitHub 响应头里的 `github-authentication-token-expiration`，在到期前 **30 天、7 天、1 天** 以及过期后分级提醒（并在 Web 控制台顶部显示倒计时徽章）。轮换时只需在 GitHub 生成新 PAT（仅授权你的单个私有仓库：`Contents` + `Administration` + `Workflows` + `Secrets`），粘贴到控制台「封存与上膛 → 更新 Token」并勾选同步 `DEADMAN_RELEASE_TOKEN`，系统会自动覆盖本地加密存储与云端 Secret，并将告警状态清零。
+</details>
+
+<details>
+<summary><strong>6. 如果开启了可选 AEAD 加密归档模式，未来亲友怎么离线解密？</strong></summary>
+
+开启 `encryption_enabled: true` 并设置强口令后，每次上传前会先对明文归档跑完 7/7 零泄漏审计，再用 `ADME1`（`AES-256-GCM + scrypt`）流式加密生成 `.enc` 文件并删除明文中间产物，同时把**零依赖单文件解密脚本 `decrypt_archive.py`** 与详细步骤一并附在 Release 和 `RESTORE-GUIDE.md` 中。多年后收件人只需任意一台装有 Python 3.10+ 的电脑：
+```bash
+pip install cryptography
+python decrypt_archive.py continuity-backup.zip.enc
+```
+按交互提示输入口令即可离线还原并自动校验完整 SHA-256（也可使用 `astrbot-deadman decrypt`）。请务必提前通过安全线下方式把口令交给可信亲友——本工具无法找回丢失的口令。
+</details>
+
+---
+
+## 安全、免责与参与贡献
+
+- **威胁模型与 7/7 审计 / AEAD 规范**：请阅读 [SECURITY.md](SECURITY.md)
+- **免责声明与演练先行原则**：请阅读 [DISCLAIMER.md](DISCLAIMER.md)
+- **20 行 JSON 贡献新插件规则 & 本地开发指南**：请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源，全部代码均为 Clean-Room 原创实现。

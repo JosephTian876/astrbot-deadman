@@ -1,0 +1,1471 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0b0c10">
+  <title>AstrBot Deadman // Console</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/i18n.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body class="chassis">
+  <div class="shell">
+    <!-- ==================== 顶部精密仪表栏 ==================== -->
+    <header class="panel topbar">
+      <div class="topbar-brand">
+        <div id="brand-monogram" class="brand-badge mono" aria-hidden="true">AD</div>
+        <div class="brand-meta">
+          <div class="brand-line">
+            <h1 id="brand-title" class="brand-title mono">ASTRBOT DEADMAN</h1>
+            <span id="top-mode-badge" class="mode-badge badge-neutral mono" data-i18n="common.loading">连接中…</span>
+            <span id="top-demo-badge" class="mode-badge badge-warn mono is-hidden" data-i18n="top.mode_demo">演示模式 · DEMO</span>
+            <button type="button" id="btn-pat-expiry-pill" class="pat-pill mono is-hidden" data-i18n-title="top.pat_title">
+              <span id="pat-pill-led" class="led led-ok" aria-hidden="true"></span>
+              <span id="pat-pill-text">PAT</span>
+            </button>
+          </div>
+          <div class="brand-sub mono">
+            <span id="topbar-repo-meta">--</span>
+            <span class="sub-sep" aria-hidden="true">/</span>
+            <span id="topbar-platform">--</span>
+            <span class="sub-sep" aria-hidden="true">/</span>
+            <span><span data-i18n="common.sync_label">同步</span> <span id="last-sync-clock">--:--:--</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="topbar-telemetry">
+          <div class="telem-chip">
+            <span id="conn-led" class="led led-idle" aria-hidden="true"></span>
+            <span id="conn-label" data-i18n="common.loading">连接中…</span>
+          </div>
+          <div class="telem-chip">
+            <span id="tasks-led" class="led led-idle" aria-hidden="true"></span>
+            <span id="tasks-label" class="mono" data-i18n="top.tasks_na">任务 --/--</span>
+          </div>
+        </div>
+
+        <nav class="topnav" role="tablist" aria-label="Primary Views">
+          <button type="button" class="tab-btn is-active" id="nav-overview" data-view="overview" role="tab" aria-selected="true" aria-controls="view-overview" data-i18n="nav.overview">主控台</button>
+          <button type="button" class="tab-btn" id="nav-rules" data-view="rules" role="tab" aria-selected="false" aria-controls="view-rules">
+            <span data-i18n="nav.rules">规则与周期</span>
+            <span id="nav-rules-dirty" class="tab-dirty-dot is-hidden" data-i18n-title="top.dirty_title" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="tab-btn" id="nav-seal" data-view="seal" role="tab" aria-selected="false" aria-controls="view-seal">
+            <span data-i18n="nav.seal">封存与上膛</span>
+            <span id="nav-seal-dirty" class="tab-dirty-dot is-hidden" data-i18n-title="top.dirty_title" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="tab-btn" id="nav-audit" data-view="audit" role="tab" aria-selected="false" aria-controls="view-audit" data-i18n="nav.audit">隐私核验</button>
+        </nav>
+
+        <div class="topbar-tools">
+          <button type="button" class="hw-btn hw-btn-xs" id="btn-open-wizard">
+            <svg class="btn-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/>
+            </svg>
+            <span data-i18n="nav.wizard">向导</span>
+          </button>
+          <button type="button" class="hw-btn hw-btn-xs" id="btn-open-arch">
+            <svg class="btn-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="7" height="7" rx="1"/>
+              <rect x="15" y="3" width="7" height="7" rx="1"/>
+              <rect x="15" y="14" width="7" height="7" rx="1"/>
+              <path d="M9 6.5h6M18.5 10v4"/>
+            </svg>
+            <span data-i18n="nav.arch">原理图</span>
+          </button>
+          <button type="button" class="hw-btn hw-btn-xs mono" id="btn-lang-toggle" data-i18n-title="top.lang_title">
+            <span id="lang-toggle-text" data-i18n="common.lang_toggle">EN</span>
+          </button>
+          <button type="button" class="hw-btn hw-btn-xs" id="btn-theme-toggle" data-i18n-title="top.theme_title" aria-label="Toggle Theme">
+            <svg class="btn-svg icon-light" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+            </svg>
+            <svg class="btn-svg icon-dark" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/>
+            </svg>
+            <span id="theme-toggle-text" data-i18n="common.theme_light">浅色</span>
+          </button>
+          <button type="button" class="hw-btn hw-btn-xs" id="btn-refresh" data-i18n-title="top.refresh_title" aria-label="Refresh">
+            <svg class="btn-svg refresh-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 11-2.64-6.36"/>
+              <path d="M21 3v6h-6"/>
+            </svg>
+            <span data-i18n="common.refresh">刷新</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- ==================== 关键状态告警横幅区 ==================== -->
+    <div id="banner-workflow-disabled" class="alert-strip is-warn is-hidden" role="alert">
+      <div class="alert-copy">
+        <span class="led led-warn" aria-hidden="true"></span>
+        <strong data-i18n="banner.workflow_title">云端巡检工作流已停用</strong>
+        <span id="banner-workflow-desc" data-i18n="banner.workflow_inactivity">GitHub Actions 因长期无提交被自动禁用，电脑关机期间云端无法兜底触发。</span>
+      </div>
+      <button type="button" id="btn-enable-workflow" class="hw-btn hw-btn-xs hw-btn-primary" data-i18n="banner.workflow_btn">立即恢复云端工作流</button>
+    </div>
+
+    <div id="banner-trigger-locked" class="alert-strip is-danger is-hidden" role="alert">
+      <div class="alert-copy">
+        <span class="led led-danger" aria-hidden="true"></span>
+        <strong data-i18n="banner.locked_title">触发后只读锁定已激活</strong>
+        <span data-i18n="banner.locked_desc">系统已完成公开触发流程并进入防误覆盖只读锁。若需恢复计时或重新上膛，请显式解除锁定。</span>
+      </div>
+      <button type="button" id="btn-open-unlock-modal" class="hw-btn hw-btn-xs hw-btn-danger" data-i18n="banner.locked_btn">解除触发锁定</button>
+    </div>
+
+    <div id="global-alert" class="alert-strip is-hidden" role="status" aria-live="polite">
+      <div class="alert-copy">
+        <strong id="global-alert-title"></strong>
+        <span id="global-alert-desc"></span>
+      </div>
+      <button type="button" id="global-alert-btn" class="hw-btn hw-btn-xs is-hidden"></button>
+    </div>
+
+    <!-- ==================== 视图 1：主控台 ==================== -->
+    <main id="view-overview" class="view-section is-active" role="tabpanel" aria-labelledby="nav-overview">
+      <div class="cockpit-grid">
+        <!-- 左 8 列：主倒计时屏 + 活跃信号条 + 生命线标尺 + 操作键 -->
+        <section id="clock-bay" class="panel corner-ticks clock-bay">
+          <div class="bay-head">
+            <div class="bay-status">
+              <span id="state-led" class="led led-idle" aria-hidden="true"></span>
+              <span id="state-heading" class="bay-heading" data-i18n="overview.wait_connect">等待连接本机服务…</span>
+            </div>
+            <span id="next-stage-chip" class="mono bay-chip">--</span>
+          </div>
+
+          <div class="panel-inset clock-well">
+            <div class="clock-well-top mono">
+              <span class="clock-eyebrow" data-i18n="overview.eyebrow">REMAINING BEFORE RELEASE SEQUENCE</span>
+              <span id="clock-mode-tag" class="clock-mode-tag">SYNC</span>
+            </div>
+            <div id="big-clock" class="big-clock mono">-- : -- : --</div>
+            <div id="clock-sub" class="clock-sub mono" data-i18n="overview.reading_state">正在读取本机心跳与倒计时状态…</div>
+          </div>
+
+          <!-- 活跃保活信号源硬件徽章条 -->
+          <div class="liveness-strip" aria-label="Liveness Signals">
+            <span class="mono liveness-label" data-i18n="overview.liveness_title">活跃信号源</span>
+            <div id="liveness-signals-bar" class="signal-pills"></div>
+          </div>
+
+          <!-- 实体生命线标尺 -->
+          <div class="lifeline-block">
+            <div class="ruler-labels mono">
+              <span class="ruler-lbl ruler-lbl-start" data-i18n="overview.ruler_zero">0h 归零</span>
+              <span id="ruler-warn-label" class="ruler-lbl ruler-lbl-warn txt-warn">48h 提醒</span>
+              <span id="ruler-trigger-label" class="ruler-lbl ruler-lbl-trigger txt-coral">72h 弹5m窗</span>
+              <span class="ruler-lbl ruler-lbl-end txt-danger" data-i18n="overview.ruler_end">公开</span>
+            </div>
+            <div class="ruler-track panel-inset" aria-hidden="true">
+              <div id="ruler-warn-zone" class="ruler-warn-zone"></div>
+              <div id="ruler-final-zone" class="ruler-final-zone"></div>
+              <div class="ruler-ticks"></div>
+              <div id="scale-fill" class="scale-fill"></div>
+              <div id="scale-needle" class="scale-needle"></div>
+            </div>
+            <div class="ruler-foot">
+              <span class="ruler-note" data-i18n="overview.ruler_note">本机定时自动同步心跳 · 手机 GitHub App 可随时远程重置</span>
+              <span id="phase-caption" class="mono phase-caption">--</span>
+            </div>
+          </div>
+
+          <!-- 底部 3 个主操作硬件键 -->
+          <div class="primary-controls">
+            <button type="button" id="btn-keepalive" class="hw-btn hw-btn-primary ctrl-reset">
+              <div class="ctrl-copy">
+                <div class="ctrl-title" data-i18n="overview.btn_keepalive">我还在 · 重置计时</div>
+                <div id="keepalive-sub" class="ctrl-sub" data-i18n="overview.btn_keepalive_sub">立即刷新本机与云端心跳，归零倒计时</div>
+              </div>
+              <span id="keepalive-tag" class="key-tag mono">RESET</span>
+            </button>
+
+            <button type="button" id="btn-pause-resume" class="hw-btn ctrl-aux">
+              <div id="pause-title" class="ctrl-title" data-i18n="overview.btn_pause">暂停计时</div>
+              <div id="pause-sub" class="ctrl-sub" data-i18n="overview.btn_pause_sub">出差或关机维护前暂停</div>
+            </button>
+
+            <button type="button" id="btn-preview-popup" class="hw-btn ctrl-aux">
+              <div id="popup-title" class="ctrl-title" data-i18n="overview.btn_popup">预览确认窗</div>
+              <div id="popup-sub" class="ctrl-sub">5m</div>
+            </button>
+          </div>
+        </section>
+
+        <!-- 右 4 列：3D 防误触安全盖联锁 + 封存快照状态舱 -->
+        <aside class="side-stack">
+          <section class="panel corner-ticks interlock-bay" aria-label="Arming Interlock Switch">
+            <div class="interlock-head">
+              <span class="mono interlock-code" data-i18n="interlock.code">ARMING INTERLOCK</span>
+              <div class="interlock-led-group">
+                <span id="arm-led" class="led led-idle" aria-hidden="true"></span>
+                <span id="arm-led-text" class="mono interlock-led-label">--</span>
+              </div>
+            </div>
+
+            <div class="interlock-body">
+              <div id="guard-housing" class="guard-housing">
+                <button
+                  type="button"
+                  id="safety-cover"
+                  class="guard-cover"
+                  data-i18n-aria-label="interlock.cover_aria"
+                  data-i18n-title="interlock.cover_aria"
+                  aria-expanded="false"
+                >
+                  <span class="guard-hinge" aria-hidden="true"></span>
+                  <span class="guard-sheen" aria-hidden="true"></span>
+                  <span class="guard-grip" aria-hidden="true"></span>
+                </button>
+
+                <button
+                  type="button"
+                  id="metal-toggle"
+                  class="toggle-track"
+                  data-i18n-aria-label="interlock.toggle_aria"
+                  data-i18n-title="interlock.toggle_aria"
+                >
+                  <span class="toggle-bat" aria-hidden="true"></span>
+                </button>
+
+                <div id="switch-footer-zone" class="switch-stamps mono">
+                  <span>SAFE</span>
+                  <span class="stamp-arm">ARM</span>
+                </div>
+              </div>
+
+              <div class="interlock-info">
+                <div id="arm-title" class="interlock-title" data-i18n="overview.wait_connect">等待连接本机服务…</div>
+                <p id="arm-desc" class="interlock-desc" data-i18n="overview.reading_state">正在读取本机心跳与倒计时状态…</p>
+                <button type="button" id="btn-close-cover" class="hw-btn hw-btn-xs is-hidden" data-i18n="interlock.close_cover">合上保护盖</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel archive-bay" aria-label="Archive Snapshot Status">
+            <div class="archive-head">
+              <span class="archive-title" data-i18n="archive.title">封存快照 · latest-backup</span>
+              <div class="badge-cluster">
+                <span id="backup-encrypted-badge" class="tag tag-ok mono is-hidden" data-i18n="archive.encrypted_badge">AEAD 已加密</span>
+                <span id="backup-audit-badge" class="tag tag-neutral mono">--</span>
+              </div>
+            </div>
+
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt data-i18n="archive.size">归档体积</dt>
+                <dd id="val-backup-size" class="mono">--</dd>
+              </div>
+              <div class="kv-row">
+                <dt data-i18n="archive.cycle">更新周期</dt>
+                <dd id="val-backup-cycle" class="mono">--</dd>
+              </div>
+              <div class="kv-row">
+                <dt data-i18n="archive.last_backup">上次更新</dt>
+                <dd id="val-last-backup" class="mono">--</dd>
+              </div>
+              <div class="kv-row">
+                <dt data-i18n="archive.scope">数据适配器</dt>
+                <dd id="val-archive-scope" class="mono">--</dd>
+              </div>
+              <div class="kv-row">
+                <dt data-i18n="archive.leaks">隐私核验</dt>
+                <dd id="val-leak-summary" class="mono">--</dd>
+              </div>
+              <div class="kv-row">
+                <dt data-i18n="archive.sha256">SHA-256</dt>
+                <dd class="sha-inline">
+                  <span id="val-backup-sha" class="mono sha-short">--</span>
+                  <button type="button" id="btn-copy-sha-mini" class="hw-btn hw-btn-micro mono" disabled data-i18n="common.copy">复制</button>
+                </dd>
+              </div>
+            </dl>
+
+            <div class="archive-actions">
+              <button type="button" id="btn-backup-sync" class="hw-btn hw-btn-sm" data-i18n="archive.btn_sync">立即更新快照</button>
+              <button type="button" id="btn-test-notify" class="hw-btn hw-btn-sm" data-i18n="archive.btn_test_notify">发测试提醒</button>
+            </div>
+
+            <div class="quick-links-bar mono">
+              <a id="link-repo" class="ext-link" target="_blank" rel="noopener noreferrer" data-i18n="archive.link_repo">私有仓库 ↗</a>
+              <a id="link-releases" class="ext-link" target="_blank" rel="noopener noreferrer" data-i18n="archive.link_releases">Releases ↗</a>
+              <a id="link-actions" class="ext-link" target="_blank" rel="noopener noreferrer" data-i18n="archive.link_actions">远程重置 Actions ↗</a>
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      <!-- 折叠式实时 SSE 日志终端 -->
+      <section id="log-drawer" class="panel log-drawer" aria-label="Snapshot Sync Live Terminal">
+        <div class="log-head">
+          <button type="button" id="btn-toggle-log" class="log-toggle" aria-expanded="false" aria-controls="log-body">
+            <svg class="chevron-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="9 18 15 12 9 6"/>
+            </svg>
+            <span class="log-title" data-i18n="log.title">快照同步实时终端</span>
+            <span id="log-status-badge" class="tag tag-neutral mono" data-i18n="log.idle">空闲</span>
+          </button>
+          <div class="log-tools">
+            <span id="log-job-id" class="mono log-job-id"></span>
+            <button type="button" id="btn-clear-log" class="hw-btn hw-btn-micro" data-i18n="common.clear">清空</button>
+          </div>
+        </div>
+        <div id="log-body" class="log-body is-collapsed">
+          <div id="log-output" class="log-terminal mono" role="log" aria-live="polite">
+            <div id="log-empty" class="log-empty" data-i18n="log.empty">点击「立即更新快照」后，脱敏打包、7 项隐私核验与上传进度将在此实时输出。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 底部封存铭牌 -->
+      <footer class="panel-inset sealed-plate">
+        <div class="sealed-left">
+          <span class="mono sealed-tag" data-i18n="footer.sealed_tag">SEALED NOTE</span>
+          <span id="sealed-note-quote" class="sealed-quote">--</span>
+        </div>
+        <span id="status-line" class="mono status-line" data-i18n="common.loading">连接中…</span>
+      </footer>
+    </main>
+
+    <!-- ==================== 视图 2：规则与周期 ==================== -->
+    <section id="view-rules" class="view-section" role="tabpanel" aria-labelledby="nav-rules" hidden>
+      <form id="config-form" class="view-stack" novalidate>
+        <!-- 卡片 1：控制台标识 -->
+        <article class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.profile_title">控制台标识与外观名称</h2>
+              <p class="sec-desc" data-i18n="rules.profile_desc">自定义顶部栏、提醒通知与封存铭牌中显示的项目与机器人名称。</p>
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="cfg-brand-name" data-i18n="rules.brand_name">系统显示名称</label>
+              <input type="text" id="cfg-brand-name" class="hw-input" maxlength="64" placeholder="AstrBot Deadman">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cfg-bot-name" data-i18n="rules.bot_name">机器人 / 归档名称</label>
+              <input type="text" id="cfg-bot-name" class="hw-input" maxlength="64" placeholder="My Companion">
+            </div>
+          </div>
+        </article>
+
+        <!-- 卡片 2：活跃保活信号源 -->
+        <article class="panel corner-ticks sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.liveness_title">活跃保活信号源</h2>
+              <p class="sec-desc" data-i18n="rules.liveness_desc">任一已启用信号检测到你最近活跃，系统即自动顺延倒计时，避免误触发。</p>
+            </div>
+          </div>
+
+          <div class="switch-list">
+            <label class="switch-row" for="cfg-os-idle">
+              <div class="switch-copy">
+                <span class="switch-title" data-i18n="rules.os_idle_title">本机键鼠活动监测（OS Idle）</span>
+                <span class="switch-desc" data-i18n="rules.os_idle_desc">监测当前电脑的键鼠输入间隔，适合桌面常驻主机。</span>
+              </div>
+              <span class="hw-switch">
+                <input type="checkbox" id="cfg-os-idle" role="switch">
+                <span class="hw-switch-track"></span>
+              </span>
+            </label>
+
+            <div class="switch-group-nested">
+              <label class="switch-row is-flat" for="cfg-astrbot-chat">
+                <div class="switch-copy">
+                  <span class="switch-title" data-i18n="rules.chat_title">AstrBot 主人对话自动保活</span>
+                  <span class="switch-desc" data-i18n="rules.chat_desc">只要你在任意平台向机器人发消息，系统就自动识别你在线并重置计时，无需打开电脑或网页。</span>
+                </div>
+                <span class="hw-switch">
+                  <input type="checkbox" id="cfg-astrbot-chat" role="switch">
+                  <span class="hw-switch-track"></span>
+                </span>
+              </label>
+              <div id="astrbot-chat-drawer" class="nested-drawer is-collapsed">
+                <div class="field-group">
+                  <label class="field-label" for="cfg-astrbot-owner-ids" data-i18n="rules.chat_owners_label">额外主人账号 ID（可选，逗号分隔）</label>
+                  <input type="text" id="cfg-astrbot-owner-ids" class="hw-input mono" data-i18n-placeholder="rules.chat_owners_placeholder">
+                </div>
+              </div>
+            </div>
+
+            <label class="switch-row is-flat" for="cfg-webhook-keepalive">
+              <div class="switch-copy">
+                <span class="switch-title">
+                  <span data-i18n="rules.wh_keepalive_title">外部 Webhook 保活接口</span>
+                  <span id="badge-webhook-keepalive-token" class="tag tag-neutral mono">--</span>
+                </span>
+                <span class="switch-desc" data-i18n="rules.wh_keepalive_desc">允许其他设备通过 POST /api/webhooks/keepalive 携带 Bearer 令牌远程打卡。</span>
+              </div>
+              <span class="hw-switch">
+                <input type="checkbox" id="cfg-webhook-keepalive" role="switch">
+                <span class="hw-switch-track"></span>
+              </span>
+            </label>
+          </div>
+        </article>
+
+        <!-- 卡片 3：触发周期与云端巡检 -->
+        <article class="panel corner-ticks sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.timing_title">触发节奏与云端巡检频率</h2>
+              <p class="sec-desc" data-i18n="rules.timing_desc">所有阈值保存后即刻生效，并同步更新云端心跳与 GitHub Actions 巡检周期。</p>
+            </div>
+          </div>
+
+          <div class="panel-inset cycle-highlight">
+            <div class="cycle-top">
+              <div>
+                <label class="field-label-lg" for="cfg-backup-interval-days" data-i18n="rules.backup_cycle">云端快照更新周期</label>
+                <p class="field-help" data-i18n="rules.backup_cycle_help">按设定天数自动脱敏打包并刷新私有 Release，保持归档处于最新状态。</p>
+              </div>
+              <div class="unit-input">
+                <input type="number" id="cfg-backup-interval-days" class="hw-input mono num-sm" min="1" max="365" step="1" value="7" required>
+                <span class="unit-tag mono" data-i18n="common.days_unit">天</span>
+              </div>
+            </div>
+
+            <div id="backup-interval-presets" class="preset-group" role="group" aria-label="Backup Interval Presets">
+              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="1">1d</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="3">3d</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="7">7d</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="14">14d</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="30">30d</button>
+            </div>
+
+            <div class="note-line" data-i18n="rules.backup_note">调整天数保存即生效，无需重装定时任务；如关机错过下次开机自动补跑。</div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="cfg-warning-hours" data-i18n="rules.warning_hours">提前提醒时间</label>
+              <div class="unit-input">
+                <input type="number" id="cfg-warning-hours" class="hw-input mono" min="1" max="720" step="1" value="48" required>
+                <span class="unit-tag mono" data-i18n="common.hours_unit">小时</span>
+              </div>
+              <p class="field-help" data-i18n="rules.warning_hours_help">连续未操作达到该时长发送预警通知（须小于触发时间）。</p>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-trigger-hours" data-i18n="rules.trigger_hours">死手触发时间</label>
+              <div class="unit-input">
+                <input type="number" id="cfg-trigger-hours" class="hw-input mono" min="2" max="1440" step="1" value="72" required>
+                <span class="unit-tag mono" data-i18n="common.hours_unit">小时</span>
+              </div>
+              <p class="field-help" data-i18n="rules.trigger_hours_help">达到该时长后弹出置顶确认窗并进入公开序列。</p>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-popup-minutes" data-i18n="rules.popup_minutes">确认窗缓冲时长</label>
+              <div class="unit-input">
+                <input type="number" id="cfg-popup-minutes" class="hw-input mono" min="0.5" max="60" step="0.5" value="5" required>
+                <span class="unit-tag mono" data-i18n="common.minutes_unit">分钟</span>
+              </div>
+              <p class="field-help" data-i18n="rules.popup_minutes_help">本地置顶确认窗倒计时（最低 0.5 分钟 / 30 秒），期间随时可取消。</p>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-cloud-grace-minutes" data-i18n="rules.cloud_grace">云端兜底宽限</label>
+              <div class="unit-input">
+                <input type="number" id="cfg-cloud-grace-minutes" class="hw-input mono" min="0" max="1440" step="1" value="15" required>
+                <span class="unit-tag mono" data-i18n="common.minutes_unit">分钟</span>
+              </div>
+              <p class="field-help" data-i18n="rules.cloud_grace_help">本机关机时，云端越过触发线后额外等待的宽限时长。</p>
+            </div>
+          </div>
+
+          <!-- 云端 Actions 巡检间隔与 45 天防休眠信息 -->
+          <div class="panel-inset cycle-highlight">
+            <div class="cycle-top">
+              <div>
+                <div class="field-label-lg" data-i18n="rules.cloud_interval">云端 Actions 巡检间隔</div>
+                <p class="field-help" data-i18n="rules.cloud_interval_help">间隔越短关机响应越快，同时消耗更多 GitHub Actions 月度免费额度。</p>
+              </div>
+              <span id="cloud-minutes-readout" class="tag tag-ok mono">240 min/mo</span>
+            </div>
+            <div id="cloud-interval-pills" class="preset-group" role="radiogroup" aria-label="Cloud Actions Check Interval">
+              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono" data-hours="1" role="radio" aria-checked="false">1h · 720m/mo</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono is-selected" data-hours="3" role="radio" aria-checked="true">3h · 240m/mo</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono" data-hours="6" role="radio" aria-checked="false">6h · 120m/mo</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono" data-hours="12" role="radio" aria-checked="false">12h · 60m/mo</button>
+            </div>
+            <div id="cloud-watchdog-info" class="note-line"></div>
+          </div>
+
+          <div id="config-validation-msg" class="validation-strip is-hidden" role="alert"></div>
+        </article>
+
+        <!-- 卡片 4：适配器与隐私范围 -->
+        <article class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.adapter_title">数据适配器与隐私范围</h2>
+              <p class="sec-desc" data-i18n="rules.adapter_desc">选择要封存的数据来源、白名单保留范围与第三方插件四档脱敏策略。</p>
+            </div>
+            <div id="adapter-switch-group" class="preset-group" role="radiogroup" aria-label="Archive Adapter">
+              <button type="button" class="hw-btn hw-btn-xs preset-btn adapter-btn is-selected" data-adapter="astrbot" role="radio" aria-checked="true" data-i18n="rules.adapter_astrbot">AstrBot 机器人数据</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn adapter-btn" data-adapter="folder" role="radio" aria-checked="false" data-i18n="rules.adapter_folder">通用文件夹归档</button>
+            </div>
+          </div>
+
+          <!-- AstrBot 适配器配置区 -->
+          <div id="pane-adapter-astrbot" class="adapter-pane">
+            <div class="field-group">
+              <label class="field-label" for="cfg-astrbot-data-dir" data-i18n="rules.astrbot_data_dir">AstrBot 数据目录（data_dir）</label>
+              <div class="inline-add-row">
+                <input type="text" id="cfg-astrbot-data-dir" class="hw-input mono" data-i18n-placeholder="rules.astrbot_data_placeholder" spellcheck="false">
+                <button type="button" id="btn-rules-discover" class="hw-btn hw-btn-sm" data-i18n="rules.btn_discover">自动发现与扫描</button>
+              </div>
+              <div id="rules-discover-candidates" class="candidate-bar is-hidden"></div>
+              <div id="rules-discover-meta" class="discover-meta mono is-hidden"></div>
+            </div>
+
+            <!-- 白名单群聊 -->
+            <div class="sub-block">
+              <div class="sub-block-title" data-i18n="rules.whitelist_title">白名单群聊（保留原群号，其余群匿名化；私聊永不保留）</div>
+              <div id="rules-discovered-groups" class="discovered-group-grid is-hidden"></div>
+              <div id="whitelist-chips" class="chip-rack" aria-label="Whitelisted Groups"></div>
+              <div class="inline-add-row mt-8">
+                <input type="text" id="input-new-group" class="hw-input mono" data-i18n-placeholder="rules.whitelist_placeholder" maxlength="100">
+                <button type="button" id="btn-add-group" class="hw-btn hw-btn-sm" data-i18n="rules.btn_add_group">添加群聊</button>
+              </div>
+            </div>
+
+            <!-- 4 档插件处置策略表 -->
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <div class="sub-block-title" data-i18n="rules.plugins_title">第三方插件 4 档数据处置策略</div>
+                <div class="inline-select-row">
+                  <label class="inline-label" for="cfg-default-unknown-policy" data-i18n="rules.plugins_default_label">未识别插件默认策略：</label>
+                  <select id="cfg-default-unknown-policy" class="hw-select mono">
+                    <option value="holdback" data-i18n="policy.holdback">暂缓数据·默认 (holdback)</option>
+                    <option value="generic_scrub" data-i18n="policy.generic_scrub">通用清洗 (generic_scrub)</option>
+                    <option value="exclude" data-i18n="policy.exclude">彻底排除 (exclude)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="rules-plugin-table-wrap" class="table-wrap panel-inset">
+                <div class="empty-line mono" data-i18n="rules.plugins_empty">点击上方「自动发现与扫描」以识别已安装插件与数据体积。</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 通用文件夹适配器配置区 -->
+          <div id="pane-adapter-folder" class="adapter-pane is-hidden">
+            <div class="field-group">
+              <label class="field-label" for="cfg-folder-source-dir" data-i18n="rules.folder_source_dir">待归档源目录</label>
+              <div class="inline-add-row">
+                <input type="text" id="cfg-folder-source-dir" class="hw-input mono" data-i18n-placeholder="rules.folder_source_placeholder" spellcheck="false">
+                <button type="button" id="btn-folder-discover" class="hw-btn hw-btn-sm" data-i18n="rules.btn_discover">自动发现与扫描</button>
+              </div>
+              <div id="folder-discover-meta" class="discover-meta mono is-hidden"></div>
+            </div>
+
+            <div class="switch-list">
+              <label class="switch-row is-flat" for="cfg-folder-deadmanignore">
+                <div class="switch-copy">
+                  <span class="switch-title" data-i18n="rules.folder_deadmanignore">遵循目录内 .deadmanignore 排除规则</span>
+                  <span class="switch-desc" data-i18n="rules.folder_deadmanignore_desc">语法与 .gitignore 相同，自动排除敏感子目录与临时文件。</span>
+                </div>
+                <span class="hw-switch">
+                  <input type="checkbox" id="cfg-folder-deadmanignore" role="switch" checked>
+                  <span class="hw-switch-track"></span>
+                </span>
+              </label>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field-group">
+                <div class="field-label" data-i18n="rules.folder_pii_mode">隐私与密钥处理模式</div>
+                <div id="folder-pii-mode-group" class="preset-group" role="radiogroup" aria-label="Folder PII Mode">
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn folder-pii-btn is-selected" data-pii="scan_only" role="radio" aria-checked="true" data-i18n="rules.folder_pii_scan">仅扫描审计（scan_only）</button>
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn folder-pii-btn" data-pii="scrub_and_audit" role="radio" aria-checked="false" data-i18n="rules.folder_pii_scrub">自动脱敏并审计（scrub_and_audit）</button>
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="cfg-folder-excludes" data-i18n="rules.folder_excludes">额外排除 Glob 规则（逗号分隔）</label>
+                <input type="text" id="cfg-folder-excludes" class="hw-input mono" data-i18n-placeholder="rules.folder_excludes_placeholder">
+              </div>
+            </div>
+          </div>
+
+          <!-- 通用自定义敏感词黑名单 -->
+          <div class="sub-block">
+            <div class="sub-block-title" data-i18n="rules.denylist_title">自定义敏感词黑名单（归档中若命中任意词条则直接中止上传）</div>
+            <div id="denylist-chips" class="chip-rack" aria-label="Custom Denylist"></div>
+            <div class="inline-add-row mt-8">
+              <input type="text" id="input-new-denylist" class="hw-input" data-i18n-placeholder="rules.denylist_placeholder" maxlength="80">
+              <button type="button" id="btn-add-denylist" class="hw-btn hw-btn-sm" data-i18n="rules.btn_add_denylist">添加敏感词</button>
+            </div>
+          </div>
+        </article>
+
+        <!-- 卡片 5：可选端到端加密归档（AEAD） -->
+        <article class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.crypto_title">可选端到端加密归档（AEAD）</h2>
+              <p class="sec-desc" data-i18n="rules.crypto_desc">默认关闭（公开后任何人可直接下载恢复）。开启后归档将使用高强度 AEAD 流式加密，公开后仅持有口令的亲友可解密。</p>
+            </div>
+            <span id="crypto-passphrase-badge" class="tag tag-neutral mono" data-i18n="common.not_configured">未配置</span>
+          </div>
+
+          <div class="switch-list">
+            <div class="switch-group-nested">
+              <label class="switch-row is-flat" for="cfg-encryption-enabled">
+                <div class="switch-copy">
+                  <span class="switch-title" data-i18n="rules.crypto_toggle_title">启用加密归档模式</span>
+                  <span class="switch-desc" data-i18n="rules.crypto_toggle_desc">开启后每次快照将自动加密并随附离线解密脚本 standalone_decrypt.py。</span>
+                </div>
+                <span class="hw-switch">
+                  <input type="checkbox" id="cfg-encryption-enabled" role="switch">
+                  <span class="hw-switch-track"></span>
+                </span>
+              </label>
+
+              <div id="crypto-passphrase-drawer" class="nested-drawer">
+                <div class="field-group">
+                  <label class="field-label" for="input-archive-passphrase" data-i18n="rules.crypto_pass_label">归档解密口令</label>
+                  <div class="inline-add-row">
+                    <input type="password" id="input-archive-passphrase" class="hw-input mono" autocomplete="new-password" data-i18n-placeholder="rules.crypto_pass_placeholder">
+                    <button type="button" id="btn-save-passphrase" class="hw-btn hw-btn-sm" data-i18n="rules.crypto_save_btn">安全保存口令</button>
+                    <button type="button" id="btn-clear-passphrase" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.crypto_clear_btn">清除已存口令</button>
+                  </div>
+                </div>
+                <div class="strength-row">
+                  <div class="strength-track" aria-hidden="true">
+                    <div id="passphrase-strength-bar" class="strength-fill"></div>
+                  </div>
+                  <span id="passphrase-strength-label" class="mono strength-label" data-i18n="rules.crypto_strength_empty">未输入</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- 卡片 6：通知渠道、10 平台 Webhook 与公开后亲友联络 -->
+        <article class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.notify_title">通知渠道与公开后亲友联络</h2>
+              <p class="sec-desc" data-i18n="rules.notify_desc">支持多渠道本地预警、云端 48h 断电预警、10 平台 Webhook 及公开后亲友通知。</p>
+            </div>
+          </div>
+
+          <div class="switch-list">
+            <!-- AstrBot IM -->
+            <div class="switch-group-nested">
+              <label class="switch-row" for="cfg-astrbot-im-enabled">
+                <div class="switch-copy">
+                  <span class="switch-title" data-i18n="rules.im_title">AstrBot IM 消息通知</span>
+                  <span class="switch-desc" data-i18n="rules.im_desc">通过本机 AstrBot OpenAPI 向指定会话 UMO 发送提醒。</span>
+                </div>
+                <span class="hw-switch">
+                  <input type="checkbox" id="cfg-astrbot-im-enabled" role="switch">
+                  <span class="hw-switch-track"></span>
+                </span>
+              </label>
+              <div id="im-config-drawer" class="nested-drawer is-collapsed">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-im-api-url" data-i18n="rules.im_url">AstrBot API 地址</label>
+                    <input type="text" id="cfg-im-api-url" class="hw-input mono" placeholder="http://127.0.0.1:6185">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-im-target-umo" data-i18n="rules.im_umo">目标会话 UMO</label>
+                    <input type="text" id="cfg-im-target-umo" class="hw-input mono" placeholder="platform:FriendMessage:owner_id">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Desktop -->
+            <label class="switch-row" for="cfg-desktop-notify">
+              <div class="switch-copy">
+                <span class="switch-title" data-i18n="rules.desktop_title">桌面弹窗通知</span>
+                <span class="switch-desc" data-i18n="rules.desktop_desc">在操作系统通知栏弹出本地提醒（Windows / macOS / Linux）。</span>
+              </div>
+              <span class="hw-switch">
+                <input type="checkbox" id="cfg-desktop-notify" role="switch">
+                <span class="hw-switch-track"></span>
+              </span>
+            </label>
+
+            <!-- SMTP Email -->
+            <div class="switch-group-nested">
+              <label class="switch-row" for="cfg-email-enabled">
+                <div class="switch-copy">
+                  <span class="switch-title">
+                    <span data-i18n="rules.email_title">SMTP 邮件通知</span>
+                    <span id="email-configured-badge" class="tag tag-neutral mono" data-i18n="common.not_configured">未配置</span>
+                  </span>
+                  <span class="switch-desc" data-i18n="rules.email_desc">通用备用通道；SMTP 密码经系统安全凭据库加密存储。</span>
+                </div>
+                <span class="hw-switch">
+                  <input type="checkbox" id="cfg-email-enabled" role="switch">
+                  <span class="hw-switch-track"></span>
+                </span>
+              </label>
+              <div id="email-config-drawer" class="nested-drawer is-collapsed">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-smtp-host" data-i18n="rules.smtp_host">SMTP 服务器</label>
+                    <input type="text" id="cfg-smtp-host" class="hw-input mono" placeholder="smtp.example.com">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-smtp-port" data-i18n="rules.smtp_port">端口</label>
+                    <input type="number" id="cfg-smtp-port" class="hw-input mono" min="1" max="65535" value="465">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-smtp-user" data-i18n="rules.smtp_user">登录账号</label>
+                    <input type="text" id="cfg-smtp-user" class="hw-input mono" placeholder="user@example.com">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-smtp-from" data-i18n="rules.smtp_from">发件人地址</label>
+                    <input type="text" id="cfg-smtp-from" class="hw-input mono" placeholder="user@example.com">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-email-to" data-i18n="rules.smtp_to">收件人邮箱（逗号分隔）</label>
+                    <input type="text" id="cfg-email-to" class="hw-input mono" placeholder="alert@example.com">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-smtp-security" data-i18n="rules.smtp_security">传输加密</label>
+                    <select id="cfg-smtp-security" class="hw-select mono">
+                      <option value="ssl">SSL / TLS (465)</option>
+                      <option value="starttls">STARTTLS (587)</option>
+                      <option value="none">Plain</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field-group mt-10">
+                  <label class="field-label" for="cfg-smtp-password" data-i18n="rules.smtp_password">SMTP 密码 / 授权码</label>
+                  <input type="password" id="cfg-smtp-password" class="hw-input mono" autocomplete="new-password" data-i18n-placeholder="rules.smtp_password_placeholder">
+                </div>
+              </div>
+            </div>
+
+            <!-- Cloud 48h Pre-Warning -->
+            <label class="switch-row is-flat" for="cfg-cloud-prewarning">
+              <div class="switch-copy">
+                <span class="switch-title" data-i18n="rules.cloud_prewarn_title">云端 48h 离线预警</span>
+                <span class="switch-desc" data-i18n="rules.cloud_prewarn_desc">电脑关机期间，GitHub Actions 达到提前提醒线时自动调用云端 Secret 通道预警。</span>
+              </div>
+              <span class="hw-switch">
+                <input type="checkbox" id="cfg-cloud-prewarning" role="switch" checked>
+                <span class="hw-switch-track"></span>
+              </span>
+            </label>
+          </div>
+
+          <!-- 10 平台 Webhook 管理器 -->
+          <div class="sub-block">
+            <div class="sub-block-head">
+              <div class="sub-block-title" data-i18n="rules.webhooks_title">10 平台通用 Webhook 通道</div>
+              <button type="button" id="btn-add-webhook" class="hw-btn hw-btn-xs" data-i18n="rules.webhooks_add">+ 新增 Webhook</button>
+            </div>
+            <div id="webhook-list" class="channel-list"></div>
+          </div>
+
+          <!-- 公开后亲友联络名单 -->
+          <div class="sub-block">
+            <div class="sub-block-head">
+              <div>
+                <div class="sub-block-title" data-i18n="rules.contacts_title">公开后亲友通知名单（Post-Release Trusted Contacts）</div>
+                <p class="field-help" data-i18n="rules.contacts_desc">仅在私有仓库正式转为公开后触发发送，告知亲友如何访问归档与寄语。</p>
+              </div>
+              <button type="button" id="btn-add-contact" class="hw-btn hw-btn-xs" data-i18n="rules.contacts_add">+ 新增联络 Webhook</button>
+            </div>
+            <div id="contacts-list" class="channel-list"></div>
+            <div class="field-group mt-10">
+              <label class="field-label" for="cfg-post-release-emails" data-i18n="rules.contacts_emails">公开后通知邮箱（逗号分隔，复用上方 SMTP）</label>
+              <input type="text" id="cfg-post-release-emails" class="hw-input mono" data-i18n-placeholder="rules.contacts_emails_placeholder">
+            </div>
+          </div>
+        </article>
+
+        <!-- 卡片 7：GitHub 网络代理 + 保存栏 -->
+        <article id="github-proxy-card" class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="rules.proxy_title">GitHub 网络代理</h2>
+              <p class="sec-desc" data-i18n="rules.proxy_desc">仅作用于 GitHub API、寄语同步与归档上传；本机回环地址始终直连。</p>
+            </div>
+            <span id="proxy-mode-badge" class="tag tag-neutral mono">--</span>
+          </div>
+
+          <div id="proxy-mode-group" class="preset-group" role="radiogroup" aria-label="GitHub Proxy Mode">
+            <button type="button" class="hw-btn hw-btn-xs preset-btn proxy-mode-btn is-selected" data-proxy-mode="system" role="radio" aria-checked="true" data-i18n="rules.proxy_system">跟随系统代理</button>
+            <button type="button" class="hw-btn hw-btn-xs preset-btn proxy-mode-btn" data-proxy-mode="custom" role="radio" aria-checked="false" data-i18n="rules.proxy_custom">自定义代理</button>
+            <button type="button" class="hw-btn hw-btn-xs preset-btn proxy-mode-btn" data-proxy-mode="direct" role="radio" aria-checked="false" data-i18n="rules.proxy_direct">直连</button>
+          </div>
+
+          <div class="panel-inset proxy-status-bar">
+            <div class="proxy-status-info">
+              <span id="sys-proxy-led" class="led led-idle" aria-hidden="true"></span>
+              <span id="sys-proxy-readout" class="mono">--</span>
+            </div>
+            <button type="button" id="btn-test-github" class="hw-btn hw-btn-xs proxy-test-btn" data-i18n="rules.proxy_test_btn">测试连通性</button>
+          </div>
+
+          <div id="custom-proxy-field" class="field-group custom-proxy-field is-hidden">
+            <label class="field-label" for="cfg-github-proxy-url" data-i18n="rules.proxy_url_label">自定义代理地址</label>
+            <input type="text" id="cfg-github-proxy-url" class="hw-input mono" placeholder="http://127.0.0.1:7897" autocomplete="off" spellcheck="false" disabled>
+            <p class="field-help" data-i18n="rules.proxy_url_help">支持 http://、https://、socks5:// 或 socks5h:// 代理协议。</p>
+          </div>
+
+          <div id="proxy-test-result" class="proxy-test-result mono is-hidden" role="status" aria-live="polite"></div>
+
+          <div class="form-bar">
+            <div id="config-dirty-indicator" class="dirty-chip is-hidden">
+              <span class="led led-warn" aria-hidden="true"></span>
+              <span data-i18n="rules.dirty_notice">有未保存的配置更改</span>
+            </div>
+            <div class="form-bar-actions">
+              <button type="button" id="btn-reset-config" class="hw-btn hw-btn-sm" data-i18n="rules.btn_reset">还原当前值</button>
+              <button type="submit" id="btn-save-config" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="rules.btn_save">保存并同步云端</button>
+            </div>
+          </div>
+        </article>
+      </form>
+
+      <!-- 卡片 8：跨平台后台定时任务 -->
+      <article class="panel sec-card">
+        <div class="sec-head">
+          <div>
+            <h2 class="sec-title" data-i18n="rules.tasks_title">后台定时任务</h2>
+            <p id="tasks-os-desc" class="sec-desc" data-i18n="rules.tasks_desc_generic">管理跨平台后台定时任务或容器守护进程。</p>
+          </div>
+          <div class="sec-head-actions">
+            <button type="button" id="btn-tasks-install" class="hw-btn hw-btn-sm" data-i18n="rules.tasks_install">安装 / 修复任务</button>
+            <button type="button" id="btn-tasks-uninstall" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.tasks_uninstall">卸载任务</button>
+          </div>
+        </div>
+        <div id="task-list" class="task-list">
+          <div class="empty-line mono" data-i18n="rules.tasks_empty">暂无已注册的后台定时任务。</div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ==================== 视图 3：封存与上膛 ==================== -->
+    <section id="view-seal" class="view-section" role="tabpanel" aria-labelledby="nav-seal" hidden>
+      <div class="view-stack">
+        <!-- MESSAGE.md 编辑与铭牌预览 -->
+        <article class="panel corner-ticks sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="seal.msg_title">封存寄语（MESSAGE.md）</h2>
+              <p class="sec-desc" data-i18n="seal.msg_desc">公开后呈现在仓库 MESSAGE.md 与 README.md 顶部引用区。</p>
+            </div>
+            <span id="message-dirty-badge" class="tag tag-warn mono is-hidden" data-i18n="seal.msg_dirty">未同步</span>
+          </div>
+
+          <div class="seal-split">
+            <div class="seal-editor">
+              <label class="field-label" for="message-textarea" data-i18n="seal.msg_label">寄语正文</label>
+              <textarea id="message-textarea" class="hw-textarea" rows="6" maxlength="4000" data-i18n-placeholder="seal.msg_placeholder"></textarea>
+              <div class="editor-meta mono">
+                <span id="message-source-tag" class="path-clip">MESSAGE.md</span>
+                <span id="message-char-count">0 / 4000</span>
+              </div>
+              <div class="btn-group">
+                <button type="button" id="btn-save-msg-local" class="hw-btn hw-btn-sm" data-i18n="seal.btn_save_local">保存本地</button>
+                <button type="button" id="btn-save-msg-push" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="seal.btn_save_push">保存并推送私有仓</button>
+              </div>
+            </div>
+
+            <div class="seal-preview">
+              <div class="preview-label mono" data-i18n="seal.preview_label">SEALED NOTE · 封存铭牌实时预览</div>
+              <div class="panel-inset plate-preview">
+                <div class="plate-preview-bar mono">
+                  <span id="preview-repo-path">-- · README.md</span>
+                  <span>ENGRAVED</span>
+                </div>
+                <div class="plate-preview-body">
+                  <div id="plate-brand-heading" class="plate-heading mono">ASTRBOT DEADMAN // ARCHIVE</div>
+                  <blockquote id="message-preview-quote" class="plate-quote">--</blockquote>
+                  <div class="plate-foot mono" data-i18n="seal.preview_foot">同步写入 MESSAGE.md 与 README.md 顶部引用区</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Fine-Grained PAT 与 3 项 Cloud Secret 同步 -->
+        <article id="pat-config-card" class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="seal.pat_title">窄权限 GitHub 访问令牌（Fine-Grained PAT）</h2>
+              <p class="sec-desc" data-i18n="seal.pat_desc">仅需单仓最小权限；令牌加密存本机凭据库，提交后立即清空输入框。</p>
+            </div>
+            <div class="badge-cluster">
+              <span id="pat-store-badge" class="tag tag-neutral mono">--</span>
+              <span id="pat-secret-badge" class="tag tag-neutral mono">--</span>
+              <span id="pat-expiry-detail-badge" class="tag tag-neutral mono is-hidden">--</span>
+            </div>
+          </div>
+
+          <details id="pat-guide-details" class="hw-details">
+            <summary data-i18n="seal.pat_guide_summary">展开 3 步创建窄权限 PAT 指引</summary>
+            <ol class="guide-list">
+              <li data-i18n="seal.pat_step1">打开 GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。</li>
+              <li id="pat-guide-step2"></li>
+              <li data-i18n="seal.pat_step3">在 Repository permissions 开启 Administration (Read &amp; write)、Contents (Read &amp; write) 与 Actions (Read &amp; write)，生成后粘贴到下方。</li>
+            </ol>
+          </details>
+
+          <form id="token-form" class="token-form" autocomplete="off">
+            <div class="inline-add-row">
+              <input type="password" id="input-github-pat" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
+              <button type="submit" id="btn-save-token" class="hw-btn hw-btn-sm" data-i18n="seal.pat_save_btn">加密保存令牌</button>
+            </div>
+            <div class="check-stack">
+              <label class="hw-check" for="chk-sync-github-secret">
+                <input type="checkbox" id="chk-sync-github-secret" checked>
+                <span data-i18n="seal.sync_release_secret">同步 DEADMAN_RELEASE_TOKEN（关机云端自动公开必需）</span>
+              </label>
+              <label class="hw-check" for="chk-sync-cloud-notify">
+                <input type="checkbox" id="chk-sync-cloud-notify">
+                <span data-i18n="seal.sync_cloud_notify">同步云端 48h 预警 Secret（DEADMAN_CLOUD_NOTIFY_JSON）</span>
+              </label>
+              <label class="hw-check" for="chk-sync-post-release">
+                <input type="checkbox" id="chk-sync-post-release">
+                <span data-i18n="seal.sync_post_release">同步公开后亲友通知 Secret（DEADMAN_POST_RELEASE_JSON）</span>
+              </label>
+            </div>
+          </form>
+        </article>
+
+        <!-- 4 项就绪核验清单与上膛控制栏 -->
+        <article class="panel corner-ticks sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="seal.checks_title">上膛前 4 项就绪核验</h2>
+              <p class="sec-desc" data-i18n="seal.checks_desc">确认各项核验通过后即可进入实弹上膛，随时可安全退回演练模式。</p>
+            </div>
+            <span id="seal-arm-badge" class="mode-badge badge-neutral mono">--</span>
+          </div>
+
+          <ol class="check-list">
+            <li id="step-1" class="check-item">
+              <div class="check-left">
+                <span id="step-1-led" class="led led-idle" aria-hidden="true"></span>
+                <div class="check-copy">
+                  <div class="check-head">
+                    <span class="check-title" data-i18n="seal.step1_title">1. 最新快照零泄露隐私核验</span>
+                    <span id="step-1-badge" class="tag tag-neutral mono">--</span>
+                  </div>
+                  <p id="step-1-desc" class="check-desc">--</p>
+                </div>
+              </div>
+              <button type="button" class="hw-btn hw-btn-micro" data-goto="audit" data-i18n="seal.step1_btn">查看核验</button>
+            </li>
+
+            <li id="step-2" class="check-item">
+              <div class="check-left">
+                <span id="step-2-led" class="led led-idle" aria-hidden="true"></span>
+                <div class="check-copy">
+                  <div class="check-head">
+                    <span class="check-title" data-i18n="seal.step2_title">2. GitHub 私有仓库在线且保持 PRIVATE 锁定</span>
+                    <span id="step-2-badge" class="tag tag-neutral mono">--</span>
+                  </div>
+                  <p id="step-2-desc" class="check-desc">--</p>
+                </div>
+              </div>
+            </li>
+
+            <li id="step-3" class="check-item">
+              <div class="check-left">
+                <span id="step-3-led" class="led led-idle" aria-hidden="true"></span>
+                <div class="check-copy">
+                  <div class="check-head">
+                    <span class="check-title" data-i18n="seal.step3_title">3. 本机令牌与云端 DEADMAN_RELEASE_TOKEN Secret</span>
+                    <span id="step-3-badge" class="tag tag-neutral mono">--</span>
+                  </div>
+                  <p id="step-3-desc" class="check-desc">--</p>
+                </div>
+              </div>
+            </li>
+
+            <li id="step-4" class="check-item">
+              <div class="check-left">
+                <span id="step-4-led" class="led led-idle" aria-hidden="true"></span>
+                <div class="check-copy">
+                  <div class="check-head">
+                    <span class="check-title" data-i18n="seal.step4_title">4. 手机 GitHub App 远程重置入口</span>
+                    <span id="step-4-badge" class="tag tag-neutral mono">--</span>
+                  </div>
+                  <p class="check-desc" data-i18n="seal.step4_desc">外出无电脑时，在手机 GitHub App 打开仓库 Actions → deadman-watch → Run workflow 即可远程重置计时。</p>
+                  <label class="hw-check mt-8" for="chk-mobile-ready">
+                    <input type="checkbox" id="chk-mobile-ready">
+                    <span data-i18n="seal.step4_check">已确认手机端远程重置入口</span>
+                  </label>
+                </div>
+              </div>
+              <a id="link-step4-actions" class="hw-btn hw-btn-micro" target="_blank" rel="noopener noreferrer" data-i18n="seal.step4_btn">打开 Actions ↗</a>
+            </li>
+          </ol>
+
+          <div id="arm-footer" class="panel-inset arm-bar">
+            <div class="arm-bar-copy">
+              <strong id="arm-footer-title">--</strong>
+              <p id="arm-footer-desc">--</p>
+            </div>
+            <div class="arm-bar-actions">
+              <button type="button" id="btn-open-arm-modal" class="hw-btn hw-btn-danger hw-btn-sm" disabled data-i18n="seal.btn_arm">正式上膛…</button>
+              <button type="button" id="btn-disarm" class="hw-btn hw-btn-sm is-hidden" data-i18n="seal.btn_disarm">解除上膛（退回演练）</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ==================== 视图 4：隐私核验 ==================== -->
+    <section id="view-audit" class="view-section" role="tabpanel" aria-labelledby="nav-audit" hidden>
+      <div class="view-stack">
+        <article id="audit-hero-card" class="panel corner-ticks audit-hero">
+          <div class="audit-hero-left">
+            <div class="audit-hero-head">
+              <span id="audit-hero-led" class="led led-idle" aria-hidden="true"></span>
+              <h2 id="audit-hero-title" class="sec-title" data-i18n="audit.wait_title">等待加载隐私核验报告…</h2>
+            </div>
+            <p id="audit-hero-sub" class="sec-desc" data-i18n="audit.wait_sub">尚未检测到归档核验记录，请在主控台点击「立即更新快照」生成。</p>
+            <div id="audit-generated-at" class="mono audit-time">--</div>
+          </div>
+          <div class="audit-hero-badges">
+            <span id="audit-ratio-badge" class="verdict-stamp mono tag-neutral">-- / 7</span>
+            <span id="audit-encrypted-badge" class="tag tag-neutral mono">--</span>
+            <span id="audit-hits-badge" class="tag tag-neutral mono">--</span>
+          </div>
+        </article>
+
+        <!-- 动态 7-Gate 零泄露矩阵 -->
+        <section id="audit-gates-grid" class="gates-grid" aria-label="Zero-Leak Audit Gates"></section>
+
+        <!-- 扫描覆盖与归档指纹 -->
+        <article class="panel sec-card">
+          <div class="sec-head">
+            <div>
+              <h2 class="sec-title" data-i18n="audit.coverage_title">扫描覆盖与归档完整性指纹</h2>
+              <p class="sec-desc" data-i18n="audit.coverage_desc">任何一项隐私门禁不通过都将立即中止打包与云端上传。</p>
+            </div>
+          </div>
+
+          <div class="stats-grid">
+            <div class="panel-inset stat-box">
+              <span class="stat-label" data-i18n="audit.stat_files">扫描文件总数</span>
+              <strong id="stat-files-scanned" class="stat-val mono">--</strong>
+              <span class="stat-unit" data-i18n="audit.stat_files_unit">文本 / 配置 / 代码</span>
+            </div>
+            <div class="panel-inset stat-box">
+              <span class="stat-label" data-i18n="audit.stat_sqlite">SQLite 数据库</span>
+              <strong id="stat-tables-scanned" class="stat-val mono">--</strong>
+              <span class="stat-unit" data-i18n="audit.stat_sqlite_unit">含 FTS5 与空闲页扫描</span>
+            </div>
+            <div class="panel-inset stat-box">
+              <span class="stat-label" data-i18n="audit.stat_hits">隐私风险命中</span>
+              <strong id="stat-total-hits" class="stat-val mono">--</strong>
+              <span class="stat-unit" data-i18n="audit.stat_hits_unit">要求严格为 0</span>
+            </div>
+            <div class="panel-inset stat-box">
+              <span class="stat-label" data-i18n="audit.stat_size">归档总体积</span>
+              <strong id="stat-zip-size" class="stat-val mono">--</strong>
+              <span class="stat-unit" data-i18n="audit.stat_size_unit">支持分卷校验</span>
+            </div>
+          </div>
+
+          <div class="panel-inset sha-box">
+            <div class="sha-meta">
+              <span class="mono sha-label">ARCHIVE SHA-256</span>
+              <code id="audit-sha256" class="mono sha-full">--</code>
+            </div>
+            <button type="button" id="btn-copy-sha" class="hw-btn hw-btn-sm" disabled data-i18n="audit.btn_copy_sha">复制 SHA-256</button>
+          </div>
+        </article>
+      </div>
+    </section>
+  </div>
+
+  <!-- ==================== 模态窗 1：4 步交互式配置向导 ==================== -->
+  <div id="modal-wizard" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-wizard-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box modal-box-lg">
+      <div class="modal-head">
+        <div>
+          <div class="mono modal-code modal-code-neutral" data-i18n="wizard.code">SETUP WIZARD // 4-STEP INITIALIZATION</div>
+          <h3 id="modal-wizard-title" class="modal-title" data-i18n="wizard.title">AstrBot Deadman 快速配置向导</h3>
+        </div>
+        <button type="button" id="btn-close-wizard" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+      </div>
+
+      <div class="wizard-stepper mono" role="tablist" aria-label="Wizard Steps">
+        <button type="button" class="wiz-step-tab is-active" data-step="1" data-i18n="wizard.step1">1. 数据源与范围</button>
+        <button type="button" class="wiz-step-tab" data-step="2" data-i18n="wizard.step2">2. 私有仓与令牌</button>
+        <button type="button" class="wiz-step-tab" data-step="3" data-i18n="wizard.step3">3. 首包演练与核验</button>
+        <button type="button" class="wiz-step-tab" data-step="4" data-i18n="wizard.step4">4. 弹窗演练与完成</button>
+      </div>
+
+      <div class="modal-body wizard-body">
+        <!-- Step 1 -->
+        <div id="wiz-pane-1" class="wiz-pane">
+          <p class="modal-lead" data-i18n="wizard.s1_lead">选择需要守护的数据目录，系统将以只读方式扫描群聊与第三方插件（不修改任何原文件）。</p>
+          <div class="preset-group mt-12" id="wiz-adapter-group" role="radiogroup">
+            <button type="button" class="hw-btn hw-btn-sm preset-btn wiz-adapter-btn is-selected" data-adapter="astrbot" data-i18n="rules.adapter_astrbot">AstrBot 机器人数据</button>
+            <button type="button" class="hw-btn hw-btn-sm preset-btn wiz-adapter-btn" data-adapter="folder" data-i18n="rules.adapter_folder">通用文件夹归档</button>
+          </div>
+          <div class="field-group mt-12">
+            <label class="field-label" for="wiz-source-path" id="wiz-source-label" data-i18n="rules.astrbot_data_dir">AstrBot 数据目录（data_dir）</label>
+            <div class="inline-add-row">
+              <input type="text" id="wiz-source-path" class="hw-input mono" data-i18n-placeholder="rules.astrbot_data_placeholder" spellcheck="false">
+              <button type="button" id="wiz-btn-discover" class="hw-btn hw-btn-sm" data-i18n="rules.btn_discover">自动发现与扫描</button>
+            </div>
+            <div id="wiz-candidates" class="candidate-bar is-hidden"></div>
+            <div id="wiz-discover-meta" class="discover-meta mono is-hidden"></div>
+          </div>
+          <div id="wiz-astrbot-scope" class="mt-12">
+            <div class="sub-block-title" data-i18n="rules.whitelist_title">白名单群聊</div>
+            <div id="wiz-groups-list" class="discovered-group-grid mt-8"></div>
+            <div class="sub-block-title mt-12" data-i18n="rules.plugins_title">第三方插件 4 档数据处置策略</div>
+            <div id="wiz-plugins-list" class="table-wrap panel-inset mt-8"></div>
+          </div>
+        </div>
+
+        <!-- Step 2 -->
+        <div id="wiz-pane-2" class="wiz-pane is-hidden">
+          <p class="modal-lead" data-i18n="wizard.s2_lead">绑定你的专属 GitHub 私有仓库与窄权限令牌，一键推送心跳、巡检工作流与寄语模板。</p>
+          <div class="field-group mt-12">
+            <div class="label-with-link">
+              <label class="field-label" for="wiz-repo-slug" data-i18n="wizard.s2_repo_label">GitHub 私有仓库（owner/repo）</label>
+              <a class="ext-link mono" href="https://github.com/new?visibility=private" target="_blank" rel="noopener noreferrer" data-i18n="wizard.s2_new_repo">新建 GitHub 私有仓 ↗</a>
+            </div>
+            <input type="text" id="wiz-repo-slug" class="hw-input mono" placeholder="your-username/your-private-vault" spellcheck="false">
+          </div>
+          <div class="field-group mt-12">
+            <label class="field-label" for="wiz-pat-input" data-i18n="wizard.s2_pat_label">Fine-Grained PAT（单仓权限）</label>
+            <input type="password" id="wiz-pat-input" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
+          </div>
+          <div class="field-group mt-12">
+            <div class="label-with-link">
+              <span class="field-label" data-i18n="rules.cloud_interval">云端 Actions 巡检间隔</span>
+              <span id="wiz-minutes-readout" class="tag tag-ok mono">240 min/mo</span>
+            </div>
+            <div id="wiz-interval-pills" class="preset-group">
+              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono" data-hours="1">1h · 720m/mo</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono is-selected" data-hours="3">3h · 240m/mo</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono" data-hours="6">6h · 120m/mo</button>
+              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono" data-hours="12">12h · 60m/mo</button>
+            </div>
+          </div>
+          <div class="field-group mt-12">
+            <label class="field-label" for="wiz-message-input" data-i18n="wizard.s2_msg_label">初始封存寄语（可随时修改）</label>
+            <textarea id="wiz-message-input" class="hw-textarea hw-textarea-sm" rows="3" maxlength="4000"></textarea>
+          </div>
+          <div class="mt-12 wiz-action-row">
+            <button type="button" id="wiz-btn-bootstrap" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="wizard.s2_bootstrap_btn">一键初始化私有仓库</button>
+            <span id="wiz-bootstrap-status" class="mono discover-meta"></span>
+          </div>
+        </div>
+
+        <!-- Step 3 -->
+        <div id="wiz-pane-3" class="wiz-pane is-hidden">
+          <p class="modal-lead" data-i18n="wizard.s3_lead">立即生成第一份脱敏快照并运行 7 项零泄露核验，验证归档干净且可上传。</p>
+          <div class="mt-12 wiz-action-row">
+            <button type="button" id="wiz-btn-dryrun" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="wizard.s3_run_btn">生成首个快照并运行 7/7 核验</button>
+            <span id="wiz-dryrun-badge" class="tag tag-neutral mono">--</span>
+          </div>
+          <div id="wiz-log-output" class="log-terminal mono mt-12"></div>
+          <div id="wiz-audit-summary" class="panel-inset wiz-audit-summary is-hidden mt-12"></div>
+        </div>
+
+        <!-- Step 4 -->
+        <div id="wiz-pane-4" class="wiz-pane is-hidden">
+          <p class="modal-lead" data-i18n="wizard.s4_lead">演练到期弹窗与提醒通道。向导完成后系统仍默认保持「演练模式（DRILL）」，直到你手动掀盖上膛。</p>
+          <div class="wiz-rehearse-grid mt-14">
+            <button type="button" id="wiz-btn-preview-popup" class="hw-btn hw-btn-sm" data-i18n="overview.btn_popup">预览确认窗</button>
+            <button type="button" id="wiz-btn-test-notify" class="hw-btn hw-btn-sm" data-i18n="archive.btn_test_notify">发测试提醒</button>
+          </div>
+          <div class="panel-inset modal-safe-box mt-14">
+            <span class="led led-ok" aria-hidden="true"></span>
+            <p data-i18n="wizard.s4_safe_note">安全承诺：未在主控台手动掀开红黑安全盖并输入确认口令前，系统绝不会公开你的私有仓库。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot wizard-foot">
+        <button type="button" id="wiz-btn-prev" class="hw-btn hw-btn-sm is-hidden" data-i18n="common.back">上一步</button>
+        <div class="wizard-foot-right">
+          <button type="button" id="wiz-btn-next" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="common.next">下一步</button>
+          <button type="button" id="wiz-btn-finish" class="hw-btn hw-btn-primary hw-btn-sm is-hidden" data-i18n="wizard.s4_finish">完成配置并进入主控台</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 模态窗 2：交互式 4 场景原理图 ==================== -->
+  <div id="modal-arch" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-arch-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box modal-box-lg">
+      <div class="modal-head">
+        <div>
+          <div class="mono modal-code modal-code-neutral" data-i18n="arch.code">SYSTEM BLUEPRINT // INTERACTIVE</div>
+          <h3 id="modal-arch-title" class="modal-title" data-i18n="arch.title">双保险死手开关工作原理图</h3>
+        </div>
+        <button type="button" id="btn-close-arch" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="arch-scenario-tabs" class="preset-group" role="tablist">
+          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn is-selected" data-scenario="daily" data-i18n="arch.sc_daily">1. 日常使用</button>
+          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn" data-scenario="idle" data-i18n="arch.sc_idle">2. 开机未操作</button>
+          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn" data-scenario="offline" data-i18n="arch.sc_offline">3. 电脑关机兜底</button>
+          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn" data-scenario="mobile" data-i18n="arch.sc_mobile">4. 手机远程控场</button>
+        </div>
+
+        <div class="panel-inset arch-stage mt-12">
+          <svg id="arch-svg" class="arch-svg" viewBox="0 0 760 280" role="img" aria-label="System Architecture Diagram">
+            <defs>
+              <marker id="arch-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="currentColor"/>
+              </marker>
+            </defs>
+
+            <!-- Paths -->
+            <path id="arch-path-local-vault" class="arch-edge" d="M 226 86 L 284 86" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-vault-release" class="arch-edge" d="M 476 86 L 534 86" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-local-mobile" class="arch-edge" d="M 128 134 L 128 192 L 284 192" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-mobile-vault" class="arch-edge" d="M 380 164 L 380 134" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-vault-mobile" class="arch-edge" d="M 412 134 L 412 164" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-release-mobile" class="arch-edge" d="M 632 134 L 632 204 L 476 204" marker-end="url(#arch-arrow)"/>
+
+            <!-- Node 1: Local -->
+            <g id="arch-node-local" class="arch-node">
+              <rect x="26" y="38" width="198" height="94" rx="3"/>
+              <text x="42" y="64" class="arch-node-code mono">01 // LOCAL HOST</text>
+              <text id="arch-svg-local" x="42" y="88" class="arch-node-title">本机 / 服务器</text>
+              <text id="arch-svg-local-sub" x="42" y="110" class="arch-node-sub">键鼠 + 对话保活 · 7/7 核验</text>
+            </g>
+
+            <!-- Node 2: Private Vault -->
+            <g id="arch-node-vault" class="arch-node">
+              <rect x="286" y="38" width="188" height="94" rx="3"/>
+              <text x="302" y="64" class="arch-node-code mono">02 // PRIVATE VAULT</text>
+              <text id="arch-svg-vault" x="302" y="88" class="arch-node-title">GitHub 私有保险库</text>
+              <text id="arch-svg-vault-sub" x="302" y="110" class="arch-node-sub">heartbeat · Actions 巡检</text>
+            </g>
+
+            <!-- Node 3: Public Release -->
+            <g id="arch-node-release" class="arch-node">
+              <rect x="536" y="38" width="198" height="94" rx="3"/>
+              <text x="552" y="64" class="arch-node-code mono">03 // PUBLIC RELEASE</text>
+              <text id="arch-svg-release" x="552" y="88" class="arch-node-title">最终公开与通知</text>
+              <text id="arch-svg-release-sub" x="552" y="110" class="arch-node-sub">Public Vault · 亲友通知</text>
+            </g>
+
+            <!-- Node 4: Mobile Remote -->
+            <g id="arch-node-mobile" class="arch-node">
+              <rect x="286" y="166" width="188" height="82" rx="3"/>
+              <text x="302" y="191" class="arch-node-code mono">04 // REMOTE MOBILE</text>
+              <text id="arch-svg-mobile" x="302" y="214" class="arch-node-title">手机远程控场</text>
+              <text id="arch-svg-mobile-sub" x="302" y="234" class="arch-node-sub">GitHub App · Webhook</text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="panel-inset arch-explain mt-12">
+          <strong id="arch-sc-title"></strong>
+          <p id="arch-sc-desc"></p>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" id="btn-arch-done" class="hw-btn hw-btn-sm" data-i18n="common.close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 模态窗 3：正式上膛确认窗 ==================== -->
+  <div id="modal-arm" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-arm-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box">
+      <div class="modal-head">
+        <div>
+          <div class="mono modal-code" data-i18n="modal.arm_code">ARMING SEQUENCE // CONFIRMATION</div>
+          <h3 id="modal-arm-title" class="modal-title" data-i18n="modal.arm_title">正式上膛确认窗</h3>
+        </div>
+        <button type="button" id="btn-close-arm-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <p class="modal-lead" data-i18n="modal.arm_lead">切换为「已上膛 · ARMED」后，若连续未操作超过阈值且确认窗超时无响应，系统将自动把私有仓库转为公开。</p>
+
+        <ul id="modal-arm-checks" class="modal-checks"></ul>
+
+        <!-- 诚实网络诊断框（502 / 不可达时显示，绝不误报缺 Secret） -->
+        <div id="modal-arm-network-error" class="panel-inset modal-danger-box is-hidden">
+          <strong data-i18n="modal.arm_net_err">云端连通性异常（非缺失 Secret）：</strong>
+          <p id="modal-arm-network-detail" class="mono"></p>
+        </div>
+
+        <div id="modal-local-only-box" class="panel-inset modal-warn is-hidden">
+          <div class="modal-warn-head">
+            <p data-i18n="modal.arm_missing_secret">未检测到云端 DEADMAN_RELEASE_TOKEN Secret。若电脑长期关机，云端 Actions 无法自动公开仓库。</p>
+            <button type="button" id="btn-goto-pat-config" class="hw-btn hw-btn-xs modal-warn-cta" data-i18n="modal.arm_goto_pat">去配置云端令牌 →</button>
+          </div>
+          <label class="hw-check mt-8" for="chk-arm-local-only">
+            <input type="checkbox" id="chk-arm-local-only">
+            <span data-i18n="modal.arm_local_only">仅启用本机上膛（已知晓关机时云端不会自动公开）</span>
+          </label>
+        </div>
+
+        <div class="field-group mt-14">
+          <label class="field-label" for="input-arm-confirm">
+            <span data-i18n="modal.arm_confirm_label">为防误触，请准确输入确认口令：</span>
+            <code id="arm-phrase-code">确认启用</code>
+          </label>
+          <input type="text" id="input-arm-confirm" class="hw-input mono" autocomplete="off">
+        </div>
+      </div>
+
+      <div id="arm-lock-reason" class="arm-lock-reason is-hidden" role="status" aria-live="polite">
+        <span class="led led-warn" aria-hidden="true"></span>
+        <span id="arm-lock-reason-text"></span>
+      </div>
+
+      <div class="modal-foot">
+        <button type="button" id="btn-cancel-arm" class="hw-btn hw-btn-sm" data-i18n="modal.arm_cancel">取消（保持 SAFE）</button>
+        <button type="button" id="btn-confirm-arm" class="hw-btn hw-btn-danger hw-btn-sm" disabled data-i18n="modal.arm_submit">确认正式上膛</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 模态窗 4：解除触发锁定 ==================== -->
+  <div id="modal-unlock" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-unlock-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box modal-box-sm">
+      <div class="modal-head">
+        <div>
+          <div class="mono modal-code" data-i18n="modal.unlock_code">POST-TRIGGER LOCK // RECOVERY</div>
+          <h3 id="modal-unlock-title" class="modal-title" data-i18n="modal.unlock_title">解除触发后只读锁定</h3>
+        </div>
+        <button type="button" id="btn-close-unlock-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-lead" data-i18n="modal.unlock_lead">仅在你已核查公开状态并确认需要重新接管监控时执行解锁。解锁后将自动退回演练模式（SAFE）。</p>
+        <div class="field-group mt-14">
+          <label class="field-label" for="input-unlock-confirm">
+            <span data-i18n="modal.unlock_label">请输入解除锁定口令：</span>
+            <code id="unlock-phrase-code">确认解除锁定</code>
+          </label>
+          <input type="text" id="input-unlock-confirm" class="hw-input mono" autocomplete="off">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-cancel-unlock" class="hw-btn hw-btn-sm" data-i18n="common.cancel">取消</button>
+        <button type="button" id="btn-confirm-unlock" class="hw-btn hw-btn-danger hw-btn-sm" disabled data-i18n="modal.unlock_submit">确认解除锁定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 模态窗 5：10 平台 Webhook / 亲友联络编辑 ==================== -->
+  <div id="modal-webhook" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-webhook-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box">
+      <div class="modal-head">
+        <h3 id="modal-webhook-title" class="modal-title" data-i18n="modal.webhook_title_add">新增 Webhook 通道</h3>
+        <button type="button" id="btn-close-webhook-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label class="field-label" for="wh-provider" data-i18n="modal.webhook_provider">推送平台</label>
+            <select id="wh-provider" class="hw-select mono"></select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="wh-name" data-i18n="modal.webhook_name">通道名称</label>
+            <input type="text" id="wh-name" class="hw-input" data-i18n-placeholder="modal.webhook_name_placeholder" maxlength="60">
+          </div>
+        </div>
+
+        <div class="field-group mt-12">
+          <label class="field-label" for="wh-url" data-i18n="modal.webhook_url">Webhook / API 地址</label>
+          <input type="text" id="wh-url" class="hw-input mono" spellcheck="false" autocomplete="off">
+          <p id="wh-provider-hint" class="field-help"></p>
+        </div>
+
+        <div id="wh-chat-id-wrap" class="field-group mt-12 is-hidden">
+          <label class="field-label" for="wh-chat-id" data-i18n="modal.webhook_chat_id">Chat ID（Telegram 必填）</label>
+          <input type="text" id="wh-chat-id" class="hw-input mono" placeholder="-1001234567890" autocomplete="off">
+        </div>
+
+        <div id="wh-secret-wrap" class="field-group mt-12">
+          <label class="field-label" for="wh-secret" data-i18n="modal.webhook_secret">加签密钥 / 令牌（选填）</label>
+          <input type="password" id="wh-secret" class="hw-input mono" autocomplete="new-password">
+        </div>
+
+        <label class="hw-check mt-12" for="wh-enabled">
+          <input type="checkbox" id="wh-enabled" checked>
+          <span data-i18n="modal.webhook_enabled">启用该通道</span>
+        </label>
+
+        <div id="wh-test-result" class="proxy-test-result mono is-hidden mt-12" role="status"></div>
+      </div>
+      <div class="modal-foot modal-foot-split">
+        <button type="button" id="btn-webhook-modal-test" class="hw-btn hw-btn-sm" data-i18n="modal.webhook_test">发送测试消息</button>
+        <div class="btn-group">
+          <button type="button" id="btn-webhook-modal-cancel" class="hw-btn hw-btn-sm" data-i18n="common.cancel">取消</button>
+          <button type="button" id="btn-webhook-modal-save" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="modal.webhook_save">保存通道</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 模态窗 6：通用确认窗 ==================== -->
+  <div id="modal-confirm" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box modal-box-sm">
+      <div class="modal-head">
+        <h3 id="modal-confirm-title" class="modal-title">Confirm</h3>
+        <button type="button" id="btn-close-confirm-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="modal-confirm-desc" class="modal-lead"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-confirm-cancel" class="hw-btn hw-btn-sm" data-i18n="common.cancel">取消</button>
+        <button type="button" id="btn-confirm-ok" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="common.confirm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 模态窗 7：无头模式认证登录层 ==================== -->
+  <div id="modal-login" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-login-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box modal-box-sm">
+      <div class="modal-head">
+        <div>
+          <div class="mono modal-code modal-code-neutral" data-i18n="modal.login_code">HEADLESS ACCESS // AUTHENTICATION</div>
+          <h3 id="modal-login-title" class="modal-title" data-i18n="modal.login_title">控制台访问认证</h3>
+        </div>
+      </div>
+      <form id="login-form" autocomplete="off">
+        <div class="modal-body">
+          <p class="modal-lead" data-i18n="modal.login_lead">当前控制台运行在无头远程模式，请输入配置的访问口令以建立安全会话。</p>
+          <div class="field-group mt-14">
+            <label class="field-label" for="input-login-token" data-i18n="modal.login_label">控制台访问令牌 / 口令</label>
+            <input type="password" id="input-login-token" class="hw-input mono" data-i18n-placeholder="modal.login_placeholder" required>
+          </div>
+          <div id="login-error-msg" class="validation-strip is-hidden mt-12" role="alert"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="submit" id="btn-login-submit" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="modal.login_submit">安全登录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 仪器状态 Toast 容器 -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+</body>
+</html>

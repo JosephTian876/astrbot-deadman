@@ -1,0 +1,234 @@
+<div align="center">
+
+# astrbot-deadman
+
+**Cross-Platform Zero-Server Dead-Man's Switch Engine with Deep Privacy-Sanitized Archive Handover for AstrBot & Generic Folders**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-0F8A5F.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-2563EB.svg)](pyproject.toml)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-475569.svg)](#3-minute-quickstart)
+[![Zero-Leak Audit](https://img.shields.io/badge/Audit-7%2F7%20Zero--Leak%20Gates-C9353F.svg)](SECURITY.md)
+
+[简体中文](README.md) | **English**
+
+</div>
+
+---
+
+`astrbot-deadman` is an MIT-licensed, cross-platform, zero-server **local + GitHub private vault dual-failover dead-man's switch and privacy-sanitized continuity archive engine**.
+
+If you go unreachable past your configured threshold (default: 72 hours) without vetoing via the local countdown dialog or your phone, `astrbot-deadman` automatically publishes your pre-audited, privacy-sanitized continuity archive (or unlocks an optional AEAD-encrypted release for trusted passphrase holders), notifies designated contacts, and ships a self-contained bilingual `RESTORE-GUIDE.md` so your **AstrBot community companion**—or any designated folder—can continue safely without exposing your private life or credentials.
+
+<p align="center">
+  <img src="docs/astrbot-deadman-architecture.png" alt="astrbot-deadman dual-failover architecture blueprint" width="100%" />
+</p>
+
+---
+
+## When to Use / When NOT to Use
+
+Honest boundaries matter more than feature checklists. Review this table before arming:
+
+| ✅ Great Fit | ❌ NOT Designed For |
+| :--- | :--- |
+| Preserving an **AstrBot** community bot's group memories, personas, plugin configurations, and restore documentation for trusted friends or successors | **Serving as a legally binding will, estate plan, or fiduciary service** (zero legal standing; see [DISCLAIMER.md](DISCLAIMER.md)) |
+| Protecting any local folder (notes, creative projects, operational runbooks) with 48h pre-warnings, 72h failover, and optional AEAD encryption without paying for a VPS | **Storing raw unencrypted private DMs, password vaults, banking credentials, or seed phrases** (use a dedicated password manager's emergency access feature) |
+| Desktops that are frequently powered off, or headless Linux / NAS / Docker hosts that need **GitHub Private Vault + Actions** failover | **Redacting PII embedded inside binary media** such as text inside screenshots, photo EXIF metadata, or voiceprints in audio clips (auditors inspect text, JSON, and SQLite—not pixels or audio) |
+| Remote veto / pause / resume from **GitHub Mobile App** during travel or holidays without touching your computer | **Sub-minute trigger precision** (GitHub Actions `cron` triggers are best-effort and may queue for 5–45+ minutes under platform load) |
+
+---
+
+## Key Capabilities
+
+- **Zero-Server Dual-Failover Architecture**: Local daemon/scheduler (`Task Scheduler` / `systemd --user` / `crontab` / `launchd` / Docker `daemon`) paired with a GitHub Private Vault Actions watchdog. Repositories stay `PRIVATE` until trigger conditions are met; if your machine is powered off, the cloud watchdog takes over seamlessly and locks `trigger_locked` post-release to prevent accidental overwrites.
+- **AstrBot 18-Platform Universal Sanitizer & 4-Tier Unknown-Plugin Safety**: Parses Unified Message Origins strictly with `split(":", 2)` across all 18 built-in platforms (preserving Telegram `#` topics, WebChat `!`, Lark/Misskey `%`, WeChat `@`, DingTalk `+/=`, Matrix `:`, and `unique_session=True` compound IDs). Applies 3-layer automatic secret redaction (`CONFIG_METADATA_2` + plugin `_conf_schema.json` + high-entropy token regexes) and defaults every unknown plugin to `holdback`.
+- **Independent 7-Gate Zero-Leak Audit**: Every built archive passes 7 hard-fail black-box gates (manifest SHA-256 integrity, forbidden paths & runtime DBs, owner/private identity scan, credentials & relay hosts, SQLite `PRAGMA secure_delete=ON` / `VACUUM` freelist & FTS5 check, OS home paths & custom denylist, main DB chain invariants). **Any single hit (`total_hits > 0`) deletes build artifacts and blocks upload.**
+- **Generic Folder Adapter (`folder`)**: Package any arbitrary directory with `.deadmanignore`, strict anti-symlink/junction escape enforcement, read-only snapshots of live WAL SQLite databases, `scan_only` vs `scrub_and_audit` modes, and ZIP64 splitting.
+- **Optional AEAD Encrypted Vault Mode (v1.0 Opt-In, Default OFF)**: Keep public community restores frictionless by default, or opt in to `ADME1` streaming authenticated encryption (`AES-256-GCM` + `scrypt`) for sensitive vaults—automatically bundling a zero-dependency offline decryptor (`decrypt_archive.py`).
+- **Cloud 48h Offline Pre-Warning & Trusted Contacts Post-Release Notice**: Even when your PC is powered off, GitHub Actions still dispatches 48h offline alerts to your channels; after public handover, it automatically notifies configured trusted contacts with the release URL and restore instructions.
+- **AstrBot Owner Chat Auto-Keepalive**: Ideal for headless servers without keyboard/mouse input—inspects AstrBot SQLite databases read-only (`mode=ro`) for genuine owner-initiated turns (`turn.started` with `trigger.kind IN ('agent', 'im_wake')`), **strictly excluding bot `cron` and `subagent` jobs** to prevent false liveness.
+- **10-Platform Zero-Dependency Webhook Hub**: Pure Python stdlib notifications for **Telegram, Discord, Bark, ServerChan, PushPlus, Feishu/Lark, DingTalk, WeCom, ntfy, and Generic JSON**, alongside AstrBot OpenAPI, desktop toasts, and SMTP email—each individually testable in the Web UI.
+- **PAT Expiration Monitor & 60-Day Actions Anti-Disable Watchdog**: Reads GitHub's `github-authentication-token-expiration` header locally and in the cloud for staged `30d / 7d / 1d / expired` alerts. Every ≥45 days without repo commits, the cloud watchdog pings an isolated `state/cloud_state.json` to prevent GitHub's 60-day scheduled workflow auto-disable **without ever touching `last_alive_utc`**.
+- **Bilingual Black-Box Web Console + 4-Step Wizard + Demo Mode**: Precision hardware-inspired dark/light UI (`中文 / EN`), physical flip-up safety cover interlock, live SSE build logs, per-plugin 4-tier selector, and zero-side-effect `astrbot-deadman demo` sandbox.
+
+---
+
+## Comparison with Existing Open-Source Projects
+
+Different continuity tools solve different problems. This factual comparison outlines where `astrbot-deadman` fits:
+
+| Capability | `astrbot-deadman` (MIT) | Offline Recovery Kits<br>*(e.g. `rememory`)* | Self-Hosted VPS Switches<br>*(e.g. `lastsignal`, `dead-mans-switch`, `aeterna`)* | Ops Heartbeat Monitors<br>*(e.g. `deadcheck`)* |
+| :--- | :---: | :---: | :---: | :---: |
+| **Zero Dedicated VPS Required** | **Yes** (Local + GitHub Private Vault) | Yes (static bundle) | No (VPS outage / billing lapse = SPOF) | External infra needed |
+| **Multi-GB Sanitized Archives & Split Volumes** | **Yes** (ZIP64 + >1.8 GiB splits + dual SHA-256) | Small/medium static files | Mostly short text messages / small payloads | Alerting only |
+| **Deep Privacy Redaction & 7-Gate Audit** | **Built-in** (AstrBot 18 platforms + 4-tier plugins + Folder) | N/A | No | No |
+| **Passive Liveness Signals** | **OS Idle + AstrBot Owner Chat + Webhook** | None | Manual check-in / email / webhook | Active ping only |
+| **Powered-Off Cloud Failover + 48h Warning** | **Yes** (GitHub Actions Watchdog) | No automatic trigger | Dependent on VPS uptime | Alerting only |
+| **Optional Streaming AEAD Encryption** | **Yes** (opt-in + zero-dependency decryptor) | Built-in encrypted shares | Partial | N/A |
+| **Guided Web Console & Safe Demo Mode** | **Yes** (bilingual UI + 4-step wizard + `demo`) | Offline HTML decryptor | Partial | CLI / API |
+
+---
+
+## 3-Minute Quickstart
+
+### 0. Explore Risk-Free in Demo Mode (30 Seconds)
+
+Want to inspect the entire workflow before configuring a GitHub token or touching any files?
+
+```bash
+pip install "astrbot-deadman[all]"
+astrbot-deadman demo
+```
+
+Your browser opens `http://127.0.0.1:18972` with realistic mock data—try the 4-step onboarding wizard, safety cover interlock, 4-tier plugin picker, 7/7 audit viewer, and architecture modal. **Demo mode performs zero writes to your disk or GitHub.**
+
+### 1. Windows Desktop (Full Native UX)
+
+```powershell
+# Requires Python 3.10+
+pip install "astrbot-deadman[all]"
+
+# Launch the detached Web Console (survives closing your terminal window)
+astrbot-deadman console
+```
+
+Follow the **4-Step Onboarding Wizard** on first launch:
+1. **Data & Privacy Scope**: Auto-discover AstrBot `data/` (or switch to Generic Folder), choose whitelisted groups, and review the 4-tier disposition for every detected plugin.
+2. **Private Vault & Token**: Create a **private** GitHub repository `<your-username>/<your-private-vault>`, paste a single-repo Fine-Grained PAT, choose your cloud polling cadence (default `3h ≈ 240 min/mo`), and click **One-Click Initialize Private Repo**.
+3. **First Dry-Run Build & 7/7 Audit**: Watch live SSE logs verify sanitization, 7/7 zero-leak gates, and restore integrity.
+4. **Rehearse & Schedule**: Preview the 5-minute confirmation dialog, send test notifications, and install Task Scheduler jobs (`astrbot-deadman tasks install`). The switch stays safely in **DRILL** mode until you intentionally flip the crimson safety cover to **ARMED**.
+
+### 2. Linux & macOS (Desktop or Headless)
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install "astrbot-deadman[all]"
+
+# Start Web Console (prints URL cleanly over SSH when --no-browser is set)
+astrbot-deadman console --no-browser
+
+# Install native background scheduling (systemd --user / crontab on Linux; launchd on macOS)
+astrbot-deadman tasks install
+
+# Or run the single-process foreground daemon + embedded Web Console (ideal for systemd units or containers)
+astrbot-deadman daemon --with-console --host 127.0.0.1 --port 18972
+```
+
+> **Headless Server Tip**: Servers without mouse/keyboard activity should enable **AstrBot Owner Chat Auto-Keepalive** or **Webhook Keepalive** (`POST /api/webhooks/keepalive`) in the Rules tab.
+
+### 3. Docker / NAS Deployment (Synology / Unraid / TrueNAS / VPS)
+
+This repository ships a multi-stage non-root `Dockerfile` and a documented `docker-compose.yml`:
+
+```bash
+git clone https://github.com/JosephTian876/astrbot-deadman.git
+cd astrbot-deadman
+
+# 1. Create .env (recommended: chmod 600 .env)
+cat <<'EOF' > .env
+TZ=UTC
+ASTRBOT_DATA_PATH=/srv/astrbot/data
+ASTRBOT_DEADMAN_GITHUB_TOKEN=github_pat_REPLACE_ME
+ASTRBOT_DEADMAN_CONSOLE_AUTH_TOKEN=replace-with-a-strong-passphrase
+# Add your LAN IP or reverse-proxy hostname if accessing remotely:
+ASTRBOT_DEADMAN_WEB_ALLOWED_HOSTS=localhost,127.0.0.1
+EOF
+
+# 2. Launch daemon + headless Web Console (AstrBot data mounted read-only :ro)
+docker compose up -d --build
+
+# 3. Verify healthcheck
+docker compose ps
+```
+
+> **Security Note**: `docker-compose.yml` binds `127.0.0.1:18972` by default. Access remotely via SSH port-forwarding, Tailscale, or an HTTPS reverse proxy, and keep `ASTRBOT_DEADMAN_WEB_HEADLESS_AUTH_ENABLED=true`.
+
+### CLI Quick Reference
+
+| Command | Description |
+| :--- | :--- |
+| `astrbot-deadman console` | Launch the detached Web Console (`127.0.0.1:18972`) |
+| `astrbot-deadman demo` | Launch the zero-side-effect interactive Demo Mode |
+| `astrbot-deadman daemon --with-console --host 0.0.0.0 --port 18972` | Run background tick/backup scheduler + Web Console in one process |
+| `astrbot-deadman discover` | Read-only scan of AstrBot or target folder, previewing groups & plugin policies |
+| `astrbot-deadman backup-sync` | Run build → 7/7 audit → verify → atomic upload to private Release |
+| `astrbot-deadman status` | Display current stage, countdown, liveness signals, and cloud/PAT health |
+| `astrbot-deadman heartbeat` | Record a manual keepalive and push to cloud |
+| `astrbot-deadman pause` / `resume` | Pause or resume monitoring (timestamp-arbitrated with cloud) |
+| `astrbot-deadman arm` / `disarm` | Arm live handover or return to Drill mode |
+| `astrbot-deadman unlock-trigger` | Explicitly unlock post-trigger `trigger_locked` read-only state |
+| `astrbot-deadman decrypt <file.enc>` | Decrypt an `ADME1` encrypted archive interactively |
+| `astrbot-deadman tasks install\|uninstall\|status` | Manage native OS scheduled tasks |
+
+---
+
+## 4-Tier Third-Party Plugin Disposition Policy
+
+Because third-party AstrBot plugins store arbitrary schemas in `plugin_data/`, `astrbot-deadman` enforces a strict per-plugin **4-tier safety model**:
+
+| Tier | Policy Value | Plugin Code | Plugin Config | `plugin_data/` | Intended Use |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| **Tier 1** | `rule` | Cleaned (strips runtime DBs/logs/cookies) | 3-layer redacted | **Precisely sanitized via declarative JSON rule** | Plugins matched by built-in or user-supplied `plugin_rules/<id>.json` (6 generic rules ship out of the box) |
+| **Tier 2** | `holdback`<br>*(Safe Default)* | Cleaned | 3-layer redacted | **Withheld** (omitted from archive; noted in `RESTORE-GUIDE.md`) | **Default for every unknown third-party plugin.** Keeps plugin installable while eliminating unvetted data leaks |
+| **Tier 3** | `generic_scrub` | Cleaned | 3-layer redacted | **Explicit opt-in recursive scrubbing** | Scrubs JSON/text/SQLite (drops private UMOs & owner IDs, anonymizes group IDs, runs `PRAGMA secure_delete=ON` + FTS5 rebuild + `VACUUM`), then verified by all 7 audit gates |
+| **Tier 4** | `exclude` | **Excluded** | **Excluded** | **Excluded** | Strictly private or sensitive plugins; completely omitted from archive and main DB references |
+
+Want to contribute an exact `rule` for a community AstrBot plugin? You only need a ~20-line JSON file—no Python required. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Frequently Asked Questions (FAQ)
+
+<details>
+<summary><strong>1. Does monitoring stop if I close the browser window or reboot?</strong></summary>
+
+No. The Web Console is purely a control surface. Background liveness checks and periodic archive syncs run via native OS schedulers (Windows Task Scheduler, Linux `systemd --user` / `crontab`, macOS `launchd`) or Docker `daemon`, surviving browser closes and system reboots.
+</details>
+
+<details>
+<summary><strong>2. What happens if my computer stays powered off or suffers hardware failure?</strong></summary>
+
+Your private GitHub repository `<your-username>/<your-private-vault>` holds both `state/heartbeat.json` and your latest 7/7-audited private Release. While your machine is offline, GitHub Actions polls on your configured interval (default every 3h): it sends a **cloud 48h offline pre-warning**, and if `trigger_hours + cloud_grace_minutes` elapses with no mobile `keepalive` or `pause`, it automatically publishes the repository and dispatches trusted-contact notices.
+</details>
+
+<details>
+<summary><strong>3. Could an obscure third-party AstrBot plugin leak private DMs or cookies?</strong></summary>
+
+Not by default. Any plugin without a declarative rule defaults to **`holdback`**—its `plugin_data/` is excluded while its code directory is stripped of runtime `.db`/`.sqlite*`/`.env*`/`*cookie*`/`.log` files and its config passes 3-layer redaction. Even if you explicitly opt a plugin into `generic_scrub`, the resulting archive must pass all **7/7 independent zero-leak audit gates** (including raw binary SQLite freelist scanning) before upload is allowed.
+</details>
+
+<details>
+<summary><strong>4. What if my archive exceeds GitHub Release's 2 GiB single-asset limit?</strong></summary>
+
+`astrbot-deadman` excludes bulky media caches by default (`include_media_cache: false`) and automatically splits archives larger than `max_single_file_mib` (default `1800 MiB`) into `.part001`, `.part002`, etc. It generates a **dual-level `SHA256SUMS.txt`** (covering every part plus the full reassembled ZIP) and embeds copy-paste reassembly & checksum commands (`copy /b` for Windows, `cat` for Linux/macOS) directly into `RESTORE-GUIDE.md`.
+</details>
+
+<details>
+<summary><strong>5. How do I handle Fine-Grained PAT expiration and rotation?</strong></summary>
+
+Both local and cloud components inspect GitHub's `github-authentication-token-expiration` header, show a live countdown pill in the Web Console, and fire staged alerts at **30d, 7d, 1d, and expired**. To rotate, mint a new single-repo Fine-Grained PAT (`Contents`, `Administration`, `Workflows`, `Secrets`), paste it in **Seal & Arm → Update Token**, check **Sync `DEADMAN_RELEASE_TOKEN`**, and save—both local secret storage and cloud Actions secrets update in one step.
+</details>
+
+<details>
+<summary><strong>6. How does a recipient recover an AEAD-encrypted archive years later?</strong></summary>
+
+When `encryption_enabled` is `true`, `astrbot-deadman` first runs the full 7/7 audit on the plaintext ZIP, streams it through `ADME1` (`AES-256-GCM` + `scrypt`), removes the temporary plaintext file, and uploads the `.enc` file alongside a **zero-dependency standalone script (`decrypt_archive.py`)** and step-by-step instructions in `RESTORE-GUIDE.md`. Any machine with Python 3.10+ can decrypt offline:
+```bash
+pip install cryptography
+python decrypt_archive.py continuity-backup.zip.enc
+```
+The passphrase is prompted interactively (never passed on the CLI) and full SHA-256 integrity is verified automatically. Share the passphrase with trusted recipients out-of-band—lost passphrases cannot be recovered.
+</details>
+
+---
+
+## Security, Disclaimer & Contributing
+
+- **Threat Model, 7-Gate Audit & `ADME1` Encryption Spec**: [SECURITY.md](SECURITY.md)
+- **Legal Disclaimer & Rehearsal-First Guidance**: [DISCLAIMER.md](DISCLAIMER.md)
+- **Contribute a 20-Line Plugin Rule & Local Dev Guide**: [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## License
+
+Released under the [MIT License](LICENSE). 100% clean-room original code.

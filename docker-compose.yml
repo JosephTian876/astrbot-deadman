@@ -1,0 +1,117 @@
+# ==============================================================================
+# astrbot-deadman — Headless Linux / NAS / Docker Compose Deployment
+# ==============================================================================
+# Quick start:
+#   1. Create a .env file beside this docker-compose.yml (chmod 600 .env):
+#        ASTRBOT_DATA_PATH=/srv/astrbot/data
+#        ASTRBOT_DEADMAN_GITHUB_TOKEN=github_pat_REPLACE_ME
+#        ASTRBOT_DEADMAN_CONSOLE_AUTH_TOKEN=replace-with-a-strong-passphrase
+#   2. Start the daemon + Web Console:
+#        docker compose up -d --build
+#   3. Open http://127.0.0.1:18972 (or via SSH tunnel / HTTPS reverse proxy)
+#      and complete the 4-step Onboarding Wizard.
+#
+# Notes for NAS (Synology / Unraid / TrueNAS / CasaOS) & headless VPS users:
+#   - AstrBot's data directory is mounted READ-ONLY (:ro) so astrbot-deadman can
+#     never modify live AstrBot files or databases.
+#   - If you access the Web Console over your LAN or a reverse proxy, add that
+#     IP/hostname to ASTRBOT_DEADMAN_WEB_ALLOWED_HOSTS and keep
+#     ASTRBOT_DEADMAN_WEB_HEADLESS_AUTH_ENABLED=true.
+#   - Never expose port 18972 directly to the public internet without HTTPS
+#     (Caddy / Nginx / Tailscale / Cloudflare Tunnel) + a strong console token.
+# ==============================================================================
+
+services:
+  astrbot-deadman:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Or pin a pre-built image once published:
+    # image: ghcr.io/josephtian876/astrbot-deadman:1.0.0
+    container_name: astrbot-deadman
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+    # Bind to loopback by default (safe for SSH port-forwarding or local reverse proxy).
+    # For trusted LAN access on a NAS, change to "18972:18972" and keep headless auth enabled.
+    ports:
+      - "127.0.0.1:18972:18972"
+
+    environment:
+      # Container timezone for readable logs & scheduled backup windows
+      TZ: ${TZ:-UTC}
+
+      # Config & storage paths inside the container
+      ASTRBOT_DEADMAN_CONFIG: /app/state/config.json
+      ASTRBOT_DEADMAN_STATE_DIR: /app/state
+      ASTRBOT_DEADMAN_OUTPUT_DIR: /app/output
+
+      # Read-only mount path of AstrBot data/ (change adapter to "folder" for generic dirs)
+      ASTRBOT_DEADMAN_ADAPTER: ${ASTRBOT_DEADMAN_ADAPTER:-astrbot}
+      ASTRBOT_DEADMAN_ASTRBOT_DATA_DIR: /astrbot-data
+
+      # Headless Web Console network & authentication guardrails
+      ASTRBOT_DEADMAN_WEB_BIND_HOST: "0.0.0.0"
+      ASTRBOT_DEADMAN_WEB_PORT: "18972"
+      ASTRBOT_DEADMAN_WEB_HEADLESS_AUTH_ENABLED: "true"
+      # Comma-separated Host headers permitted to reach the Web Console
+      # Example for NAS/reverse proxy: "localhost,127.0.0.1,192.168.1.50,deadman.example.com"
+      ASTRBOT_DEADMAN_WEB_ALLOWED_HOSTS: ${ASTRBOT_DEADMAN_WEB_ALLOWED_HOSTS:-localhost,127.0.0.1}
+
+      # Required secret: Fine-Grained GitHub PAT scoped ONLY to your private continuity vault
+      # (or mount via Docker Secrets at /run/secrets/github_pat — see commented block below)
+      ASTRBOT_DEADMAN_GITHUB_TOKEN: ${ASTRBOT_DEADMAN_GITHUB_TOKEN:-}
+
+      # Console login token required when ASTRBOT_DEADMAN_WEB_HEADLESS_AUTH_ENABLED=true
+      # (read by EnvSecretStore as key "console_auth_token")
+      ASTRBOT_DEADMAN_CONSOLE_AUTH_TOKEN: ${ASTRBOT_DEADMAN_CONSOLE_AUTH_TOKEN:-}
+
+      # Optional: Enable AstrBot owner chat auto-keepalive (great for headless servers with no mouse/keyboard!)
+      # ASTRBOT_DEADMAN_ASTRBOT_CHAT_ENABLED: "true"
+      # ASTRBOT_DEADMAN_ASTRBOT_OWNER_IDS: "your-owner-id"
+
+      # Optional: Passphrase when archive.encryption_enabled=true (AEAD ADME1 mode)
+      # ASTRBOT_DEADMAN_ARCHIVE_PASSPHRASE: ${ASTRBOT_DEADMAN_ARCHIVE_PASSPHRASE:-}
+
+      # Optional: Bearer token for POST /api/webhooks/keepalive from external machines/devices
+      # ASTRBOT_DEADMAN_WEBHOOK_KEEPALIVE_TOKEN: ${ASTRBOT_DEADMAN_WEBHOOK_KEEPALIVE_TOKEN:-}
+
+    volumes:
+      # Mount your AstrBot data/ directory READ-ONLY (:ro)
+      - ${ASTRBOT_DATA_PATH:-./astrbot-data-placeholder}:/astrbot-data:ro
+      # Persistent daemon state, config, encrypted secret store, and logs
+      - ./state:/app/state
+      # Built continuity archives, audit-report.json, SHA256SUMS.txt, RESTORE-GUIDE.md
+      - ./output:/app/output
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18972/api/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+    # --------------------------------------------------------------------------
+    # Optional Production Hardening: Docker Secrets (recommended over plain env)
+    # astrbot-deadman automatically reads /run/secrets/<key> before local files.
+    # Uncomment below and remove ASTRBOT_DEADMAN_GITHUB_TOKEN / CONSOLE_AUTH_TOKEN above.
+    # --------------------------------------------------------------------------
+    # secrets:
+    #   - github_pat
+    #   - console_auth_token
+    #   # - archive_passphrase
+
+# secrets:
+#   github_pat:
+#     file: ./secrets/github_pat.txt
+#   console_auth_token:
+#     file: ./secrets/console_auth_token.txt
+#   # archive_passphrase:
+#   #   file: ./secrets/archive_passphrase.txt
