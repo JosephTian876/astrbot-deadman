@@ -21,7 +21,7 @@ OFF_PEAK_CRON_MINUTES: Tuple[int, ...] = tuple(
 )
 MAX_MOBILE_DESCRIPTION_LEN: int = 8
 PINNED_CHECKOUT_ACTION: str = (
-    "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+    "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803"
 )
 DEFAULT_WORKFLOW_PATH: Path = bundle_asset_path("templates", "deadman-watch.yml")
 

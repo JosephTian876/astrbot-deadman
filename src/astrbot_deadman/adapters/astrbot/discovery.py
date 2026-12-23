@@ -50,6 +50,11 @@ from astrbot_deadman.adapters.astrbot.umo import (
     parse_or_synthesize_group_ref,
     parse_umo,
 )
+from astrbot_deadman.adapters.base import (
+    SecurityPathError,
+    ensure_within_root,
+    scrub_secret_patterns,
+)
 from astrbot_deadman.core.config import AstrBotAdapterConfig, DeadmanConfig
 from astrbot_deadman.core.models import (
     PLUGIN_POLICIES,
@@ -73,6 +78,23 @@ _WEBCHAT_PATH_SEG_RE = re.compile(r"webchat![^/]+", re.IGNORECASE)
 _PRIVATE_UMO_PATH_SEG_RE = re.compile(
     r"(?:FriendMessage|OtherMessage)[:_][^/]+",
     re.IGNORECASE,
+)
+_FILENAME_SECRET_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?<![A-Za-z0-9])"
+        + "sk"
+        + r"-(?:proj-|ant-(?:api\d+-)?|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    ),
+    re.compile(r"(?<![A-Za-z0-9])" + "gh" + r"[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "github_" + r"pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "AI" + r"za[0-9A-Za-z_-]{35}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "xo" + r"x[baprs]-[0-9A-Za-z-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "AK" + r"IA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "hf" + r"_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "cli" + r"_[a-fA-F0-9]{12,32}"),
+    re.compile(
+        r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    ),
 )
 
 _IGNORED_SCAN_DIRS = frozenset(
@@ -134,13 +156,25 @@ _ARCHIVE_EXTENSIONS = frozenset(
 )
 
 
-def _is_within_root(candidate: Path, root: Path) -> bool:
-    """Return True if ``candidate`` resolves inside ``root`` (blocks symlink escape)."""
+def _is_link_or_junction(entry_or_path: Union[os.DirEntry[str], Path]) -> bool:
+    """Return True if ``entry_or_path`` is a symlink or a Windows NTFS junction."""
     try:
-        resolved = candidate.resolve(strict=False)
-        root_resolved = root.resolve(strict=False)
-        return resolved.is_relative_to(root_resolved)
-    except (OSError, ValueError):
+        if entry_or_path.is_symlink():
+            return True
+        is_junction = getattr(entry_or_path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_within_root(candidate: Path, root: Path) -> bool:
+    """Return True if ``candidate`` resolves inside ``root`` (blocks symlink/junction escape)."""
+    try:
+        ensure_within_root(candidate, root)
+        return True
+    except (SecurityPathError, OSError, ValueError):
         return False
 
 
@@ -175,12 +209,19 @@ def _open_sqlite_readonly(db_path: Path, timeout_seconds: float = 3.0) -> sqlite
     """Open SQLite strictly read-only with busy timeout (WAL-safe, never immutable=1)."""
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=timeout_seconds)
-    conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
-    conn.row_factory = sqlite3.Row
-    busy_ms = max(100, int(timeout_seconds * 1000))
-    conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+    try:
+        conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
+        conn.row_factory = sqlite3.Row
+        busy_ms = max(100, int(timeout_seconds * 1000))
+        conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+    except Exception:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        raise
 
 
 def _existing_tables(conn: sqlite3.Connection) -> Set[str]:
@@ -673,7 +714,7 @@ def extract_plugin_metadata(
 
 
 def _classify_data_file_kind(filename: str) -> str:
-    ext = Path(filename).suffix.lower()
+    ext = os.path.splitext(filename)[1].lower()
     if ext in _DB_EXTENSIONS:
         return "db"
     if ext in _JSON_EXTENSIONS:
@@ -685,26 +726,38 @@ def _classify_data_file_kind(filename: str) -> str:
     return "other"
 
 
-def _sanitize_summary_rel_path(rel_posix: str, sorted_sensitive_ids: Sequence[str]) -> str:
-    """Mask any owner ID, private session ID, or WebChat UMO inside a relative path."""
+def _sanitize_summary_rel_path(
+    rel_posix: str,
+    sorted_sensitive_ids: Sequence[str],
+    custom_denylist: Sequence[str] = (),
+) -> str:
+    """Mask owner/private IDs, secret token patterns, and custom denylist terms in a path."""
     cleaned = _WEBCHAT_PATH_SEG_RE.sub("<private_id>", rel_posix)
     cleaned = _PRIVATE_UMO_PATH_SEG_RE.sub("<private_id>", cleaned)
-    if not sorted_sensitive_ids:
-        return cleaned
 
     segments = cleaned.split("/")
     out_segments: List[str] = []
     for seg in segments:
         s = seg
-        stem = Path(s).stem
-        for sid in sorted_sensitive_ids:
-            if not sid:
-                continue
-            if len(sid) >= 4:
-                if sid in s:
+        if sorted_sensitive_ids:
+            stem = os.path.splitext(s)[0]
+            for sid in sorted_sensitive_ids:
+                if not sid:
+                    continue
+                if len(sid) >= 4:
+                    if sid in s:
+                        s = s.replace(sid, "<private_id>")
+                elif s == sid or stem == sid:
                     s = s.replace(sid, "<private_id>")
-            elif s == sid or stem == sid:
-                s = s.replace(sid, "<private_id>")
+        # Redact embedded secret tokens (even when preceded by '_' or '-' in filenames)
+        # and custom_denylist terms so sensitive filenames never leak via data_summary.
+        s, _reasons = scrub_secret_patterns(
+            s,
+            custom_denylist=custom_denylist,
+            scrub_os_paths=False,
+        )
+        for sec_re in _FILENAME_SECRET_PATTERNS:
+            s = sec_re.sub("<redacted_secret>", s)
         out_segments.append(s)
     return "/".join(out_segments)
 
@@ -714,10 +767,13 @@ def _scan_plugin_data_dir_safe(
     root_dir: Path,
     *,
     sensitive_ids: Collection[str],
+    custom_denylist: Sequence[str] = (),
     on_symlink_skip: Any = None,
     top_limit: int = _DATA_SUMMARY_TOP_FILES,
-) -> Tuple[int, Dict[str, Any]]:
-    """Walk ``plugin_data/<plugin>/`` once to compute total bytes and sanitized ``data_summary``."""
+    rule: Optional[PluginRule] = None,
+    private_chat_policy: str = "strip_all",
+) -> Tuple[int, Dict[str, Any], int]:
+    """Walk ``plugin_data/<plugin>/`` ONCE to compute total bytes, summary, and rule bytes."""
     empty_summary: Dict[str, Any] = {
         "file_count": 0,
         "db_count": 0,
@@ -730,26 +786,33 @@ def _scan_plugin_data_dir_safe(
         "truncated_count": 0,
     }
     if not target_dir.is_dir():
-        return 0, empty_summary
+        return 0, empty_summary, 0
     if not _is_within_root(target_dir, root_dir):
         if on_symlink_skip is not None:
             on_symlink_skip(target_dir.name, "dir")
-        return 0, empty_summary
+        return 0, empty_summary, 0
 
     sorted_sensitive = sorted(
         {str(x).strip() for x in sensitive_ids if str(x).strip()},
         key=len,
         reverse=True,
     )
+    data_rule = rule.data_rules if rule is not None else None
+    effective_excludes = (
+        data_rule.effective_exclude_globs(private_chat_policy)
+        if data_rule is not None
+        else ()
+    )
 
     counts = {"db": 0, "json": 0, "media": 0, "archive": 0, "other": 0}
     file_count = 0
     total_bytes = 0
+    rule_selected_bytes = 0
     candidates: List[Tuple[int, str, str]] = []
 
-    stack: List[Tuple[Path, str]] = [(target_dir, "")]
+    stack: List[Tuple[Path, str, bool]] = [(target_dir, "", False)]
     while stack:
-        current, rel_prefix = stack.pop()
+        current, rel_prefix, in_rule_skip_dir = stack.pop()
         try:
             with os.scandir(current) as it:
                 entries = list(it)
@@ -758,7 +821,7 @@ def _scan_plugin_data_dir_safe(
         for entry in entries:
             name = entry.name
             try:
-                is_link = entry.is_symlink()
+                is_link = _is_link_or_junction(entry)
                 is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
@@ -766,12 +829,15 @@ def _scan_plugin_data_dir_safe(
                 if name in _IGNORED_SCAN_DIRS:
                     continue
                 sub = current / name
-                if is_link and not _is_within_root(sub, root_dir):
-                    if on_symlink_skip is not None:
-                        on_symlink_skip(name, "dir")
+                if is_link:
+                    if not _is_within_root(sub, root_dir):
+                        if on_symlink_skip is not None:
+                            on_symlink_skip(name, "dir")
+                    # Never descend into symlink/junction directories (blocks escapes & cycles).
                     continue
                 next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
-                stack.append((sub, next_prefix))
+                child_rule_skip = in_rule_skip_dir or (name.lower() in _RULE_SIZE_SKIP_DIRS)
+                stack.append((sub, next_prefix, child_rule_skip))
                 continue
 
             if name.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
@@ -794,11 +860,19 @@ def _scan_plugin_data_dir_safe(
             total_bytes += fsize
             rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
             candidates.append((fsize, rel_posix, kind))
+            if data_rule is not None and not in_rule_skip_dir:
+                if not match_rule_glob(rel_posix, effective_excludes, match_basename=True):
+                    if data_rule.default_action != "deny" or match_rule_glob(
+                        rel_posix, data_rule.include_globs, match_basename=False
+                    ):
+                        rule_selected_bytes += fsize
 
     candidates.sort(key=lambda item: (-item[0], item[1]))
     top_files = [
         {
-            "name": _sanitize_summary_rel_path(rel_posix, sorted_sensitive),
+            "name": _sanitize_summary_rel_path(
+                rel_posix, sorted_sensitive, custom_denylist=custom_denylist
+            ),
             "size_bytes": fsize,
             "kind": kind,
         }
@@ -816,7 +890,7 @@ def _scan_plugin_data_dir_safe(
         "top_files": top_files,
         "truncated_count": max(0, file_count - len(top_files)),
     }
-    return total_bytes, summary
+    return total_bytes, summary, rule_selected_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -943,7 +1017,7 @@ def _compute_dir_size_safe(
         for entry in entries:
             name = entry.name
             try:
-                is_link = entry.is_symlink()
+                is_link = _is_link_or_junction(entry)
                 is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
@@ -951,9 +1025,10 @@ def _compute_dir_size_safe(
                 if name in _IGNORED_SCAN_DIRS:
                     continue
                 sub = current / name
-                if is_link and not _is_within_root(sub, root_dir):
-                    if warnings is not None:
-                        warnings.append(f"Skipped external symlink directory: {name}")
+                if is_link:
+                    if not _is_within_root(sub, root_dir):
+                        if warnings is not None:
+                            warnings.append(f"Skipped external symlink directory: {name}")
                     continue
                 stack.append(sub)
                 continue
@@ -1022,7 +1097,7 @@ def _compute_rule_plugin_data_size_safe(
         for entry in entries:
             name = entry.name
             try:
-                is_link = entry.is_symlink()
+                is_link = _is_link_or_junction(entry)
                 is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
@@ -1030,7 +1105,7 @@ def _compute_rule_plugin_data_size_safe(
                 if name in _IGNORED_SCAN_DIRS or name.lower() in _RULE_SIZE_SKIP_DIRS:
                     continue
                 sub = current / name
-                if is_link and not _is_within_root(sub, root_dir):
+                if is_link:
                     continue
                 next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
                 stack.append((sub, next_prefix))
@@ -1098,14 +1173,19 @@ class AstrBotDiscoveryContext:
 
 def _extract_adapter_settings(
     cfg: Union[DeadmanConfig, AstrBotAdapterConfig],
-) -> Tuple[AstrBotAdapterConfig, List[str], int]:
+) -> Tuple[AstrBotAdapterConfig, List[str], int, List[str]]:
     """Normalize either ``DeadmanConfig`` or ``AstrBotAdapterConfig``."""
     if isinstance(cfg, DeadmanConfig):
         extra_owners = list(cfg.archive.astrbot.extra_owner_ids) + list(
             cfg.activity.astrbot_owner_ids
         )
-        return cfg.archive.astrbot, extra_owners, cfg.archive.max_single_file_mib
-    return cfg, list(cfg.extra_owner_ids), 1800
+        return (
+            cfg.archive.astrbot,
+            extra_owners,
+            cfg.archive.max_single_file_mib,
+            list(cfg.archive.custom_denylist),
+        )
+    return cfg, list(cfg.extra_owner_ids), 1800, []
 
 
 def _resolve_policy_override(
@@ -1147,7 +1227,7 @@ def discover_astrbot_context(
     include_private_chats: bool = False,
 ) -> AstrBotDiscoveryContext:
     """Perform comprehensive read-only discovery of an AstrBot installation."""
-    ab_cfg, extra_owner_ids, max_single_mib = _extract_adapter_settings(cfg)
+    ab_cfg, extra_owner_ids, max_single_mib, custom_denylist = _extract_adapter_settings(cfg)
     data_dir = Path(ab_cfg.data_dir).expanduser() if ab_cfg.data_dir else Path(".")
     app_dir = Path(ab_cfg.app_dir).expanduser() if ab_cfg.app_dir else None
     rule_registry = registry or PluginRuleRegistry.load_default(user_rule_dirs=user_rule_dirs)
@@ -1992,6 +2072,7 @@ def discover_astrbot_context(
                 "has_config": False,
                 "has_data": False,
                 "data_size_bytes": 0,
+                "rule_selected_bytes": 0,
                 "data_summary": None,
                 "rule": rule,
                 "aliases": aliases,
@@ -2054,13 +2135,17 @@ def discover_astrbot_context(
                 continue
             canon_id, bucket = _ensure_bucket(entry.name)
             bucket["has_data"] = True
-            dir_bytes, dir_summary = _scan_plugin_data_dir_safe(
+            dir_bytes, dir_summary, dir_rule_bytes = _scan_plugin_data_dir_safe(
                 entry,
                 data_dir,
                 sensitive_ids=sensitive_path_ids,
+                custom_denylist=custom_denylist,
                 on_symlink_skip=_on_data_symlink_skip,
+                rule=bucket["rule"],
+                private_chat_policy=ab_cfg.private_chat_policy,
             )
             bucket["data_size_bytes"] += dir_bytes
+            bucket["rule_selected_bytes"] += dir_rule_bytes
             prev_summary = bucket["data_summary"]
             if prev_summary is None:
                 bucket["data_summary"] = dir_summary
@@ -2193,18 +2278,12 @@ def discover_astrbot_context(
         for cfg_file in plugin_config_files.get(pid, []):
             estimated_size += _compute_file_size_safe(cfg_file, data_dir)
         if policy in ("rule", "generic_scrub"):
-            pdata_dir = plugin_data_dirs.get(pid)
-            if pdata_dir is not None:
-                matched_r = matched_rules.get(pid)
-                if policy == "rule" and matched_r is not None:
-                    estimated_size += _compute_rule_plugin_data_size_safe(
-                        pdata_dir,
-                        data_dir,
-                        matched_r,
-                        private_chat_policy=ab_cfg.private_chat_policy,
-                    )
+            bucket = plugin_buckets.get(pid)
+            if bucket is not None and bucket["has_data"]:
+                if policy == "rule" and matched_rules.get(pid) is not None:
+                    estimated_size += int(bucket["rule_selected_bytes"])
                 else:
-                    estimated_size += _compute_dir_size_safe(pdata_dir, data_dir)
+                    estimated_size += int(bucket["data_size_bytes"])
 
     max_single_bytes = max_single_mib * 1024 * 1024
     if estimated_size > max_single_bytes:

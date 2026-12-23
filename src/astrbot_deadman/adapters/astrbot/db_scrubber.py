@@ -79,6 +79,10 @@ from astrbot_deadman.adapters.astrbot.umo import (
     parse_umo,
     rewrite_group_umo,
 )
+from astrbot_deadman.adapters.base import (
+    SecurityPathError,
+    ensure_within_root,
+)
 from astrbot_deadman.core.models import (
     PRIVATE_CHAT_POLICIES,
     PluginPolicy,
@@ -332,19 +336,15 @@ def _configure_sqlite_conn(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
 
 
-class SymlinkEscapeError(ValueError):
-    """Raised when a symlink resolves outside its allowed root directory."""
+SymlinkEscapeError = SecurityPathError
 
 
-def ensure_within_root(candidate: Path, root: Path) -> Path:
-    """Resolve ``candidate`` and raise ``SymlinkEscapeError`` if it escapes ``root``."""
-    resolved = candidate.resolve(strict=False)
-    root_resolved = root.resolve(strict=False)
-    if not resolved.is_relative_to(root_resolved):
-        raise SymlinkEscapeError(
-            f"Refusing path outside allowed root: {candidate} -> {resolved}"
-        )
-    return resolved
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if ``path`` is a symlink or a Windows NTFS directory junction."""
+    try:
+        return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    except OSError:
+        return False
 
 
 def is_sqlite_file(path: Path) -> bool:
@@ -597,20 +597,28 @@ class ScrubContext:
     private_only_session_ids: Set[str] = field(default_factory=set)
     webchat_cids: Set[str] = field(default_factory=set)
     redactions: List[RedactionEntry] = field(default_factory=list)
-    _scrub_cache_key: Optional[Tuple[Any, ...]] = field(default=None, init=False, repr=False)
+    _cache_version: int = field(default=0, init=False, repr=False)
+    _compiled_cache_version: int = field(default=-1, init=False, repr=False)
+    _compiled_policy: str = field(default="", init=False, repr=False)
+    _compiled_total_len: int = field(default=-1, init=False, repr=False)
     _compiled_scrubber: Optional[CompiledTextScrubber] = field(
         default=None, init=False, repr=False
     )
-    _forbidden_cache_key: Optional[Tuple[Any, ...]] = field(default=None, init=False, repr=False)
+    _forbidden_cache_version: int = field(default=-1, init=False, repr=False)
+    _forbidden_policy: str = field(default="", init=False, repr=False)
+    _forbidden_total_len: int = field(default=-1, init=False, repr=False)
     _forbidden_cache_val: FrozenSet[str] = field(
         default=frozenset(), init=False, repr=False
     )
 
     def invalidate_scrub_cache(self) -> None:
         """Invalidate cached compiled scrubber & forbidden identity snapshot."""
-        self._scrub_cache_key = None
+        self._cache_version += 1
+        self._compiled_cache_version = -1
+        self._compiled_total_len = -1
         self._compiled_scrubber = None
-        self._forbidden_cache_key = None
+        self._forbidden_cache_version = -1
+        self._forbidden_total_len = -1
         self._forbidden_cache_val = frozenset()
 
     def __post_init__(self) -> None:
@@ -891,15 +899,18 @@ class ScrubContext:
 
     def _forbidden_identities_frozen(self) -> FrozenSet[str]:
         """Return a cached immutable snapshot of forbidden chat identities."""
-        key = (
-            self.private_chat_policy,
-            len(self.owner_ids),
-            len(self.private_only_session_ids),
-            len(self.webchat_cids),
-            len(self.retained_private_session_ids),
-            len(self.retained_webchat_cids),
+        total_len = (
+            len(self.owner_ids)
+            + len(self.private_only_session_ids)
+            + len(self.webchat_cids)
+            + len(self.retained_private_session_ids)
+            + len(self.retained_webchat_cids)
         )
-        if self._forbidden_cache_key == key:
+        if (
+            self._forbidden_cache_version == self._cache_version
+            and self._forbidden_policy == self.private_chat_policy
+            and self._forbidden_total_len == total_len
+        ):
             return self._forbidden_cache_val
         if self.private_chat_policy == "keep_all":
             val: FrozenSet[str] = frozenset()
@@ -911,30 +922,36 @@ class ScrubContext:
                 - self.retained_private_session_ids
                 - self.retained_webchat_cids
             )
-        self._forbidden_cache_key = key
+        self._forbidden_cache_version = self._cache_version
+        self._forbidden_policy = self.private_chat_policy
+        self._forbidden_total_len = total_len
         self._forbidden_cache_val = val
         return val
 
     def _get_compiled_scrubber(self) -> CompiledTextScrubber:
-        """Return cached ``CompiledTextScrubber``, rebuilding automatically if state grew."""
-        key = (
-            self.private_chat_policy,
-            len(self.owner_ids),
-            len(self.private_only_session_ids),
-            len(self.webchat_cids),
-            len(self.retained_private_umos),
-            len(self.retained_private_session_ids),
-            len(self.retained_webchat_cids),
-            len(self.private_whitelist),
-            len(self.harvested_secrets),
-            len(self.relay_hosts),
-            len(self.harvested_relay_hosts),
-            len(self.os_usernames),
-            len(self.harvested_os_usernames),
-            len(self.custom_denylist),
-            len(self.platform_types),
+        """Return cached ``CompiledTextScrubber`` using version tag + zero-tuple length check."""
+        total_len = (
+            len(self.owner_ids)
+            + len(self.private_only_session_ids)
+            + len(self.webchat_cids)
+            + len(self.retained_private_umos)
+            + len(self.retained_private_session_ids)
+            + len(self.retained_webchat_cids)
+            + len(self.private_whitelist)
+            + len(self.harvested_secrets)
+            + len(self.relay_hosts)
+            + len(self.harvested_relay_hosts)
+            + len(self.os_usernames)
+            + len(self.harvested_os_usernames)
+            + len(self.custom_denylist)
+            + len(self.platform_types)
         )
-        if self._compiled_scrubber is not None and self._scrub_cache_key == key:
+        if (
+            self._compiled_scrubber is not None
+            and self._compiled_cache_version == self._cache_version
+            and self._compiled_policy == self.private_chat_policy
+            and self._compiled_total_len == total_len
+        ):
             return self._compiled_scrubber
         scrubber = CompiledTextScrubber(
             owner_ids=self._forbidden_identities_frozen(),
@@ -947,43 +964,71 @@ class ScrubContext:
             private_whitelist=self.private_whitelist,
             platform_types=self.platform_types,
         )
-        self._scrub_cache_key = key
+        self._compiled_cache_version = self._cache_version
+        self._compiled_policy = self.private_chat_policy
+        self._compiled_total_len = total_len
         self._compiled_scrubber = scrubber
         return scrubber
 
     def scrub_str(self, value: str) -> str:
         if not value:
             return value
-        scrubbed, _reasons = self._get_compiled_scrubber().scrub(
+        scrubber = self._get_compiled_scrubber()
+        prev_sec = len(self.harvested_secrets)
+        prev_os = len(self.harvested_os_usernames)
+        scrubbed, _reasons = scrubber.scrub(
             value,
             harvested_secrets_sink=self.harvested_secrets,
             harvested_os_usernames_sink=self.harvested_os_usernames,
         )
+        if len(self.harvested_secrets) != prev_sec or len(self.harvested_os_usernames) != prev_os:
+            self.invalidate_scrub_cache()
         return scrubbed
 
     def scrub_json_value(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return self.scrub_str(value)
-        if isinstance(value, list):
-            return [self.scrub_json_value(item) for item in value]
-        if isinstance(value, dict):
-            forbidden_ids = self._forbidden_identities_frozen()
-            out: Dict[str, Any] = {}
-            for k, v in value.items():
-                k_str = str(k)
-                if k_str in forbidden_ids:
-                    continue
-                parsed_k = parse_umo(k_str)
-                if parsed_k is not None and is_private_umo(
-                    parsed_k, platform_types=self.platform_types
-                ):
-                    if not self.should_retain_private_umo(parsed_k):
+        scrubber = self._get_compiled_scrubber()
+        forbidden_ids = self._forbidden_identities_frozen()
+        secrets_sink = self.harvested_secrets
+        os_sink = self.harvested_os_usernames
+        ptypes = self.platform_types
+
+        def _walk(node: Any) -> Any:
+            nonlocal scrubber
+            if isinstance(node, str):
+                if not node:
+                    return node
+                prev_sec = len(secrets_sink)
+                prev_os = len(os_sink)
+                scrubbed, _reasons = scrubber.scrub(
+                    node,
+                    harvested_secrets_sink=secrets_sink,
+                    harvested_os_usernames_sink=os_sink,
+                )
+                if len(secrets_sink) != prev_sec or len(os_sink) != prev_os:
+                    self.invalidate_scrub_cache()
+                    scrubber = self._get_compiled_scrubber()
+                return scrubbed
+            if isinstance(node, list):
+                return [_walk(item) for item in node]
+            if isinstance(node, dict):
+                out: Dict[str, Any] = {}
+                for k, v in node.items():
+                    k_str = str(k)
+                    if k_str in forbidden_ids:
                         continue
-                elif k_str.startswith("webchat!") and not self.should_retain_private_umo(k_str):
-                    continue
-                out[self.scrub_str(k_str)] = self.scrub_json_value(v)
-            return out
-        return value
+                    parsed_k = parse_umo(k_str)
+                    if parsed_k is not None and is_private_umo(parsed_k, platform_types=ptypes):
+                        if not self.should_retain_private_umo(parsed_k):
+                            continue
+                    elif k_str.startswith("webchat!") and not self.should_retain_private_umo(
+                        k_str
+                    ):
+                        continue
+                    out[_walk(k_str)] = _walk(v)
+                return out
+            return node
+
+        return _walk(value)
 
     def all_preference_drop_globs(self) -> List[str]:
         patterns = list(_SECURITY_PREF_KEY_GLOBS)
@@ -1172,11 +1217,21 @@ def scrub_main_db(
 
             raw_tables: Dict[str, List[Dict[str, Any]]] = {}
             table_cols_map: Dict[str, List[str]] = {}
+            table_col_info_map: Dict[str, List[Tuple[str, str, int]]] = {}
+            before_counts: Dict[str, int] = {}
+            has_conversation_events = False
             for tbl in target_tables:
                 col_info = _table_columns_info(conn, tbl)
                 table_cols_map[tbl] = [c[0] for c in col_info]
+                table_col_info_map[tbl] = col_info
+                # Defer conversation_events until Pass 2a so dropped private rows NEVER run
+                # json.loads() or occupy RAM alongside raw_tables!
+                if tbl == "conversation_events":
+                    has_conversation_events = True
+                    continue
                 rows = conn.execute(f"SELECT * FROM {_quote_ident(tbl)}").fetchall()
                 raw_tables[tbl] = [_deserialize_row(r, col_info) for r in rows]
+                before_counts[tbl] = len(raw_tables[tbl])
 
             # Pass 1: Harvest private WebChat CIDs, private session IDs, and known group IDs.
             private_webchat_cids: Set[str] = set()
@@ -1253,6 +1308,7 @@ def scrub_main_db(
                 elif is_grp == 0:
                     if ctx.should_retain_private_session(sid, platform_id=pid):
                         ctx.retained_private_session_ids.add(sid)
+                        ctx.invalidate_scrub_cache()
                     else:
                         private_session_ids.add(sid)
 
@@ -1343,6 +1399,7 @@ def scrub_main_db(
             # webchat CIDs and private-only DM session IDs across conversation_events & main_db.
             ctx.webchat_cids.update(private_webchat_cids)
             ctx.private_only_session_ids.update(private_only_session_ids)
+            ctx.invalidate_scrub_cache()
 
             # Pre-compute kept WebChat project IDs before Pass 2 (table order is alphabetical).
             kept_webchat_project_ids: Set[str] = set()
@@ -1368,14 +1425,14 @@ def scrub_main_db(
             kept_conv_uuids: Set[str] = set()
             if "conversations_v3" in raw_tables:
                 kept_convs: List[Dict[str, Any]] = []
-                for row in raw_tables["conversations_v3"]:
+                for row in raw_tables.pop("conversations_v3"):
                     raw_umo = str(row.get("umo") or "").strip()
                     new_umo = ctx.sanitize_umo(raw_umo)
                     if new_umo is None:
                         if raw_umo:
                             dropped_private_umos.add(raw_umo)
                         continue
-                    new_row = copy.deepcopy(row)
+                    new_row = dict(row)
                     new_row["umo"] = new_umo
                     if isinstance(new_row.get("title"), str):
                         if is_private_umo(raw_umo, platform_types=ctx.platform_types):
@@ -1400,21 +1457,34 @@ def scrub_main_db(
                         kept_conv_uuids.add(str(new_row["conversation_id"]))
                 scrubbed_tables["conversations_v3"] = kept_convs
 
-            if "conversation_events" in raw_tables:
+            if has_conversation_events:
+                ce_col_info = table_col_info_map["conversation_events"]
+                ce_col_names = {c[0] for c in ce_col_info}
+                has_conv_ref_col = "conversation_ref" in ce_col_names
+                has_conv_id_col = "conversation_id" in ce_col_names
                 kept_events: List[Dict[str, Any]] = []
-                for row in raw_tables["conversation_events"]:
-                    conv_ref = row.get("conversation_ref")
-                    conv_id = row.get("conversation_id")
-                    keep = (
-                        (conv_ref is not None and conv_ref in kept_conv_refs)
-                        or (conv_id is not None and str(conv_id) in kept_conv_uuids)
-                    )
-                    if not keep:
-                        continue
-                    new_ev = copy.deepcopy(row)
-                    if new_ev.get("payload") is not None:
-                        new_ev["payload"] = ctx.scrub_json_value(new_ev["payload"])
-                    kept_events.append(new_ev)
+                ce_before_count = 0
+
+                ce_cursor = conn.execute(f"SELECT * FROM {_quote_ident('conversation_events')}")
+                while True:
+                    batch = ce_cursor.fetchmany(512)
+                    if not batch:
+                        break
+                    for raw_row in batch:
+                        ce_before_count += 1
+                        conv_ref = raw_row["conversation_ref"] if has_conv_ref_col else None
+                        conv_id = raw_row["conversation_id"] if has_conv_id_col else None
+                        keep = (
+                            (conv_ref is not None and conv_ref in kept_conv_refs)
+                            or (conv_id is not None and str(conv_id) in kept_conv_uuids)
+                        )
+                        if not keep:
+                            continue
+                        new_ev = _deserialize_row(raw_row, ce_col_info)
+                        if new_ev.get("payload") is not None:
+                            new_ev["payload"] = ctx.scrub_json_value(new_ev["payload"])
+                        kept_events.append(new_ev)
+                before_counts["conversation_events"] = ce_before_count
 
                 if "conversations_v3" in scrubbed_tables:
                     scrubbed_tables["conversations_v3"], kept_events = (
@@ -1425,11 +1495,11 @@ def scrub_main_db(
                     )
                 scrubbed_tables["conversation_events"] = kept_events
 
-            # 2b. Iterate through all remaining discovered tables dynamically.
+            # 2b. Iterate through all remaining discovered tables dynamically (popping to cut RSS).
             for tbl in target_tables:
                 if tbl in ("conversations_v3", "conversation_events"):
                     continue
-                rows = raw_tables[tbl]
+                rows = raw_tables.pop(tbl, [])
 
                 if tbl in SECURITY_ALWAYS_CLEARED_MAIN_DB_TABLES:
                     scrubbed_tables[tbl] = []
@@ -1449,7 +1519,7 @@ def scrub_main_db(
                                 or ctx.should_retain_webchat_cid(parent_sid)
                             ):
                                 continue
-                            new_row = copy.deepcopy(row)
+                            new_row = dict(row)
                             if "creator" in new_row:
                                 new_row["creator"] = ""
                             for col, val in list(new_row.items()):
@@ -1468,7 +1538,7 @@ def scrub_main_db(
                                 and not ctx.should_retain_webchat_cid(rel_sid)
                             ):
                                 continue
-                            new_row = copy.deepcopy(row)
+                            new_row = dict(row)
                             for col, val in list(new_row.items()):
                                 if col in ("session_id", "project_id"):
                                     continue
@@ -1485,7 +1555,7 @@ def scrub_main_db(
                                 and proj_id not in kept_webchat_project_ids
                             ):
                                 continue
-                            new_row = copy.deepcopy(row)
+                            new_row = dict(row)
                             if "creator" in new_row:
                                 new_row["creator"] = ""
                             if "workspace_path" in new_row:
@@ -1508,7 +1578,7 @@ def scrub_main_db(
                         pid = str(row.get("platform_id") or "").strip()
                         uid = str(row.get("user_id") or "").strip()
                         ptype = normalize_platform_type(ctx.platform_types.get(pid) or pid)
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         if ":" in uid and parse_umo(uid) is not None:
                             new_umo = ctx.sanitize_umo(uid)
                             if new_umo is None:
@@ -1583,7 +1653,7 @@ def scrub_main_db(
                                 else:
                                     new_uid = mapped_gid
 
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         new_row["user_id"] = new_uid
                         if sid and sid in forbidden_ids:
                             if sid in ctx.owner_ids:
@@ -1614,13 +1684,13 @@ def scrub_main_db(
                         if pid.lower() == "webchat" or is_grp == 0:
                             if not ctx.should_retain_private_session(sid, platform_id=pid):
                                 continue
-                            new_row = copy.deepcopy(row)
+                            new_row = dict(row)
                             new_row["creator"] = ""
                             if isinstance(new_row.get("display_name"), str):
                                 new_row["display_name"] = ctx.scrub_str(new_row["display_name"])
                             out_rows.append(new_row)
                             continue
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         mapped = ctx.resolve_group_id(sid, platform_id=pid)
                         new_row["session_id"] = mapped
                         new_row["creator"] = ""
@@ -1636,7 +1706,7 @@ def scrub_main_db(
                 if tbl == "agent_configs":
                     out_rows = []
                     for row in rows:
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         if isinstance(new_row.get("description"), str):
                             new_row["description"] = ctx.scrub_str(new_row["description"])
                         if isinstance(new_row.get("config"), dict):
@@ -1660,6 +1730,7 @@ def scrub_main_db(
                             ctx.harvested_secrets.update(res.harvested_secrets)
                             ctx.harvested_relay_hosts.update(res.harvested_relay_hosts)
                             ctx.harvested_os_usernames.update(res.harvested_os_usernames)
+                            ctx.invalidate_scrub_cache()
                         out_rows.append(new_row)
                     scrubbed_tables[tbl] = out_rows
                     continue
@@ -1700,7 +1771,7 @@ def scrub_main_db(
                                 if not ctx.should_retain_private_session(scope_id):
                                     continue
 
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         new_row["scope_id"] = new_scope_id
                         if new_row.get("value") is not None:
                             new_row["value"] = ctx.scrub_json_value(new_row["value"])
@@ -1719,8 +1790,9 @@ def scrub_main_db(
                                 new_umo = ctx.sanitize_umo(target_umo)
                                 if new_umo is None:
                                     continue
-                                new_row = copy.deepcopy(row)
+                                new_row = dict(row)
                                 if isinstance(new_row.get("payload"), dict):
+                                    payload_copy = dict(new_row["payload"])
                                     for k in (
                                         "umo",
                                         "target_umo",
@@ -1728,20 +1800,21 @@ def scrub_main_db(
                                         "session",
                                         "session_id",
                                     ):
-                                        if new_row["payload"].get(k) == target_umo:
-                                            new_row["payload"][k] = new_umo
+                                        if payload_copy.get(k) == target_umo:
+                                            payload_copy[k] = new_umo
+                                    new_row["payload"] = payload_copy
                             elif target_umo.startswith("webchat!"):
                                 if not ctx.should_retain_private_umo(target_umo):
                                     continue
-                                new_row = copy.deepcopy(row)
+                                new_row = dict(row)
                             elif target_umo in ctx.owner_ids or target_umo in private_session_ids:
                                 if not ctx.should_retain_private_session(target_umo):
                                     continue
-                                new_row = copy.deepcopy(row)
+                                new_row = dict(row)
                             else:
-                                new_row = copy.deepcopy(row)
+                                new_row = dict(row)
                         else:
-                            new_row = copy.deepcopy(row)
+                            new_row = dict(row)
 
                         for text_col in ("name", "description", "last_error"):
                             if isinstance(new_row.get(text_col), str):
@@ -1759,7 +1832,7 @@ def scrub_main_db(
                         new_umo = ctx.sanitize_umo(raw_umo)
                         if new_umo is None:
                             continue
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         new_row["umo"] = new_umo
                         new_row["creator_sender_id"] = ""
                         if is_private_umo(raw_umo, platform_types=ctx.platform_types):
@@ -1820,7 +1893,7 @@ def scrub_main_db(
                                 and sid in forbidden_ids
                             ):
                                 continue
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         new_row["umo"] = new_umo
                         if isinstance(new_row.get("sender_name"), str):
                             new_row["sender_name"] = ctx.scrub_str(new_row["sender_name"])
@@ -1838,7 +1911,7 @@ def scrub_main_db(
                         ):
                             continue
                         raw_umo = row.get("umo")
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         if isinstance(raw_umo, str) and raw_umo.strip():
                             new_umo = ctx.sanitize_umo(raw_umo)
                             if new_umo is None:
@@ -1854,7 +1927,7 @@ def scrub_main_db(
                         pname = str(row.get("plugin_name") or "").strip()
                         if pname and normalize_plugin_key(pname) in excluded_plugin_norms:
                             continue
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         if isinstance(new_row.get("note"), str):
                             new_row["note"] = ctx.scrub_str(new_row["note"])
                         if new_row.get("extra_data") is not None:
@@ -1866,7 +1939,7 @@ def scrub_main_db(
                 if tbl in ("personas", "persona_folders"):
                     out_rows = []
                     for row in rows:
-                        new_row = copy.deepcopy(row)
+                        new_row = dict(row)
                         for col, val in list(new_row.items()):
                             if isinstance(val, str):
                                 new_row[col] = ctx.scrub_str(val)
@@ -1877,14 +1950,14 @@ def scrub_main_db(
                     continue
 
                 if tbl == "platform_stats":
-                    scrubbed_tables[tbl] = copy.deepcopy(rows)
+                    scrubbed_tables[tbl] = rows
                     continue
 
                 # Forward-compatible generic scrubber for any new AstrBot 4.31+ tables.
                 out_rows = []
                 for row in rows:
                     drop = False
-                    new_row = copy.deepcopy(row)
+                    new_row = dict(row)
                     for col, val in list(new_row.items()):
                         col_lower = col.lower()
                         if isinstance(val, str) and val.strip():
@@ -1913,7 +1986,7 @@ def scrub_main_db(
                 scrubbed_tables[tbl] = out_rows
 
             for tbl in target_tables:
-                before = len(raw_tables.get(tbl, []))
+                before = before_counts.get(tbl, 0)
                 after = len(scrubbed_tables.get(tbl, []))
                 stats[tbl] = {"before": before, "after": after, "removed": before - after}
 
@@ -2042,6 +2115,7 @@ def sanitize_plugin_code_dir(
     harvested_secrets: Collection[str] = (),
     relay_hosts: Collection[str] = (),
     owner_ids: Collection[str] = (),
+    allowed_root: Optional[Path] = None,
 ) -> PluginScrubReport:
     """Copy plugin source code cleanly while stripping runtime DBs, secrets, cookies, and tests.
 
@@ -2058,7 +2132,8 @@ def sanitize_plugin_code_dir(
     if not src_plugin_dir.is_dir():
         return report
 
-    root = src_plugin_dir.resolve()
+    root = allowed_root.resolve() if allowed_root is not None else src_plugin_dir.resolve()
+    ensure_within_root(src_plugin_dir, root)
     dst_plugin_dir.mkdir(parents=True, exist_ok=True)
     has_indicators = bool(harvested_secrets or relay_hosts or owner_ids)
 
@@ -2072,24 +2147,33 @@ def sanitize_plugin_code_dir(
             sub = current / d
             if lowered == "cache" and not (sub / "__init__.py").is_file():
                 continue
-            if sub.is_symlink():
+            if _is_symlink_or_junction(sub):
                 try:
-                    ensure_within_root(sub, root)
+                    resolved_sub = ensure_within_root(sub, root)
                 except SymlinkEscapeError:
                     report.files_skipped += 1
-                    report.notes.append(f"Blocked external symlink dir: {d}")
+                    report.notes.append(f"Blocked external symlink/junction dir: {d}")
                     continue
+                # Prevent traversal cycles if an NTFS junction points to an ancestor inside root.
+                if hasattr(sub, "is_junction") and sub.is_junction():
+                    try:
+                        current.resolve().relative_to(resolved_sub)
+                        report.files_skipped += 1
+                        report.notes.append(f"Blocked cyclic junction dir: {d}")
+                        continue
+                    except ValueError:
+                        pass
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
         for fname in filenames:
             src_file = current / fname
-            if src_file.is_symlink():
+            if _is_symlink_or_junction(src_file):
                 try:
                     ensure_within_root(src_file, root)
                 except SymlinkEscapeError:
                     report.files_skipped += 1
-                    report.notes.append(f"Blocked external symlink file: {fname}")
+                    report.notes.append(f"Blocked external symlink/junction file: {fname}")
                     continue
 
             forbidden, reason = _is_forbidden_plugin_code_file(
@@ -2108,7 +2192,7 @@ def sanitize_plugin_code_dir(
             if src_file.suffix.lower() in _PLUGIN_CODE_TEXT_SUFFIXES:
                 try:
                     if src_file.stat().st_size <= _MAX_PLUGIN_CODE_TEXT_BYTES:
-                        raw_text = src_file.read_text(encoding="utf-8")
+                        raw_text = src_file.read_text(encoding="utf-8-sig")
                         scrubbed_text, path_reasons = scrub_os_home_paths(
                             raw_text,
                             os_usernames=os_usernames,
@@ -3096,6 +3180,7 @@ def scrub_plugin_data(
     *,
     ctx: ScrubContext,
     rule: Optional[PluginRule] = None,
+    allowed_root: Optional[Path] = None,
 ) -> PluginScrubReport:
     """Execute the 4-tier plugin data sanitization engine for one plugin.
 
@@ -3138,7 +3223,37 @@ def scrub_plugin_data(
             action="no_data_dir",
         )
 
-    root = src_data_dir.resolve()
+    root = allowed_root.resolve() if allowed_root is not None else src_data_dir.resolve()
+    ensure_within_root(src_data_dir, root)
+
+    def _filter_safe_subdirs(
+        current_dir: Path,
+        raw_dirnames: Sequence[str],
+        *,
+        skip_names: FrozenSet[str],
+        report_obj: PluginScrubReport,
+    ) -> List[str]:
+        kept: List[str] = []
+        for d in raw_dirnames:
+            if d.lower() in skip_names:
+                continue
+            sub = current_dir / d
+            if _is_symlink_or_junction(sub):
+                try:
+                    resolved_sub = ensure_within_root(sub, root)
+                except SymlinkEscapeError:
+                    report_obj.files_skipped += 1
+                    report_obj.notes.append(f"Blocked external symlink/junction dir: {d}")
+                    continue
+                if hasattr(sub, "is_junction") and sub.is_junction():
+                    try:
+                        current_dir.resolve().relative_to(resolved_sub)
+                        report_obj.files_skipped += 1
+                        continue
+                    except ValueError:
+                        pass
+            kept.append(d)
+        return kept
 
     if policy == "rule":
         if rule is None:
@@ -3170,13 +3285,12 @@ def scrub_plugin_data(
             report.files_copied += 1
             report.json_scrubbed += 1
 
+        rule_skip_dirs = _PLUGIN_CODE_SKIP_DIRS | _RULE_SKIP_DIR_NAMES
         for dirpath, dirnames, filenames in os.walk(src_data_dir, followlinks=False):
             current = Path(dirpath)
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d.lower() not in _PLUGIN_CODE_SKIP_DIRS and d.lower() not in _RULE_SKIP_DIR_NAMES
-            ]
+            dirnames[:] = _filter_safe_subdirs(
+                current, dirnames, skip_names=rule_skip_dirs, report_obj=report
+            )
             for fname in filenames:
                 if fname.lower().endswith(SQLITE_SIDECAR_SUFFIXES):
                     continue
@@ -3245,7 +3359,7 @@ def scrub_plugin_data(
                     report.files_copied += 1
                 elif src_file.suffix.lower() in _GENERIC_TEXT_SUFFIXES:
                     try:
-                        text = src_file.read_text(encoding="utf-8", errors="replace")
+                        text = src_file.read_text(encoding="utf-8-sig", errors="replace")
                     except OSError:
                         report.files_skipped += 1
                         continue
@@ -3262,11 +3376,12 @@ def scrub_plugin_data(
     )
     dst_data_dir.mkdir(parents=True, exist_ok=True)
 
+    generic_skip_dirs = _PLUGIN_CODE_SKIP_DIRS | frozenset({"cache"})
     for dirpath, dirnames, filenames in os.walk(src_data_dir, followlinks=False):
         current = Path(dirpath)
-        dirnames[:] = [
-            d for d in dirnames if d.lower() not in _PLUGIN_CODE_SKIP_DIRS and d.lower() != "cache"
-        ]
+        dirnames[:] = _filter_safe_subdirs(
+            current, dirnames, skip_names=generic_skip_dirs, report_obj=report
+        )
         for fname in filenames:
             name_lower = fname.lower()
             if name_lower.endswith(SQLITE_SIDECAR_SUFFIXES):
@@ -3324,6 +3439,7 @@ def scrub_plugin_data(
                     ctx.harvested_secrets.update(res.harvested_secrets)
                     ctx.harvested_relay_hosts.update(res.harvested_relay_hosts)
                     ctx.harvested_os_usernames.update(res.harvested_os_usernames)
+                    ctx.invalidate_scrub_cache()
                 else:
                     cleaned_obj = ctx.scrub_json_value(raw_obj)
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
@@ -3337,7 +3453,7 @@ def scrub_plugin_data(
 
             if src_file.suffix.lower() in _GENERIC_TEXT_SUFFIXES:
                 try:
-                    text = src_file.read_text(encoding="utf-8", errors="replace")
+                    text = src_file.read_text(encoding="utf-8-sig", errors="replace")
                 except OSError:
                     report.files_skipped += 1
                     continue

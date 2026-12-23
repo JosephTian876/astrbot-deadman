@@ -724,11 +724,29 @@ def is_private_whitelisted(
             if rest:
                 target_sids.add(rest)
 
+    generic_platform_names = BUILTIN_PLATFORMS | frozenset(PLATFORM_ALIASES.keys())
+
     def _platforms_compatible(wl_pid: str) -> bool:
         if not wl_pid or not target_pid:
             return True
         if wl_pid == target_pid:
             return True
+        # Require exact platform_id match when BOTH sides specify distinct concrete
+        # instance IDs (e.g., two configured bots sharing platform_type). Allow
+        # type/alias matching only when one side is a generic platform type name
+        # (such as a plugin DB storing "aiocqhttp" rather than an instance ID).
+        wl_is_instance = wl_pid in ptypes
+        target_is_instance = target_pid in ptypes
+        if wl_is_instance and target_is_instance:
+            return False
+        wl_is_generic = (
+            not wl_is_instance and wl_pid.strip().lower() in generic_platform_names
+        )
+        target_is_generic = (
+            not target_is_instance and target_pid.strip().lower() in generic_platform_names
+        )
+        if not (wl_is_generic or target_is_generic):
+            return False
         wl_ptype = normalize_platform_type(ptypes.get(wl_pid) or wl_pid)
         return bool(wl_ptype and target_ptype and wl_ptype == target_ptype)
 

@@ -1291,14 +1291,17 @@ def test_macos_and_linux_popup_providers_and_auto_factory() -> None:
     assert linux_z.show_confirm(60, "T", "S", dry_run=False)[0] == "timeout"
     assert linux_z.show_confirm(60, "T", "S", dry_run=True)[0] == "dry_run"
 
-    # Linux kdialog snooze (exit 1)
+    # Linux kdialog snooze (exit 1) via GNU `timeout` wrapper (NEVER unsupported `--timeout`)
     def kdialog_snooze(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        assert "--timeout" in cmd
+        assert cmd[0] == "/usr/bin/timeout"
+        assert cmd[1] == "60"
+        assert cmd[2] == "/usr/bin/kdialog"
+        assert "--timeout" not in cmd
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
 
     linux_k = LinuxPopupProvider(
         run_fn=kdialog_snooze,
-        which_fn=lambda b: "/usr/bin/kdialog" if b == "kdialog" else None,
+        which_fn=lambda b: f"/usr/bin/{b}" if b in ("kdialog", "timeout") else None,
     )
     assert linux_k.show_confirm(60, "T", "S", dry_run=False)[0] == "snooze"
 

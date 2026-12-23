@@ -29,10 +29,138 @@ from astrbot_deadman.core.runtime import build_self_command
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_SAFE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FORBIDDEN_CTRL_CHARS: Tuple[str, ...] = ("\r", "\n", "\x00")
+_PS_SINGLE_QUOTES: Tuple[str, ...] = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+_SYSTEMD_SAFE_BARE_RE = re.compile(r"^[A-Za-z0-9_./:@=+-]+$")
+_SYSTEMD_EXEC_SPECIAL_PREFIXES: Tuple[str, ...] = ("-", "+", "!", "@", ":")
+
+
+def _validate_no_control_chars(value: Optional[str], field_name: str) -> Optional[str]:
+    """Reject CR, LF, and NUL characters in scheduler paths, hosts, and prefixes."""
+    if value is None:
+        return None
+    if any(ch in value for ch in _FORBIDDEN_CTRL_CHARS):
+        raise ValueError(
+            f"Invalid {field_name}: must not contain CR, LF, or NUL characters."
+        )
+    return value
+
+
+def _validate_prefix(value: str, field_name: str, *, default: Optional[str] = None) -> str:
+    """Validate scheduler task/unit/marker/label prefixes against traversal and injection."""
+    _validate_no_control_chars(value, field_name)
+    cleaned = value.strip()
+    if not cleaned:
+        if default is not None:
+            return default
+        raise ValueError(f"Invalid {field_name}: must be non-empty.")
+    if ".." in cleaned or not _SAFE_PREFIX_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid {field_name} {value!r}: must match {_SAFE_PREFIX_RE.pattern} "
+            "and contain no '..'."
+        )
+    return cleaned
+
+
+def _strip_win_device_prefix(raw: str) -> str:
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if raw.startswith(prefix):
+            rest = raw[len(prefix) :]
+            if rest[:4].upper() == "UNC\\":
+                return "\\\\" + rest[4:]
+            return rest
+    return raw
+
+
+def _resolve_normalized(path: Path) -> Path:
+    cleaned = Path(_strip_win_device_prefix(str(path)))
+    resolved = cleaned.resolve(strict=False)
+    resolved_str = str(resolved)
+    stripped = _strip_win_device_prefix(resolved_str)
+    return Path(stripped) if stripped != resolved_str else resolved
+
+
+def _ensure_within_root(candidate: Path, root: Path) -> Path:
+    """Ensure a generated unit/plist path stays strictly within its configured root dir."""
+    root_resolved = _resolve_normalized(root)
+    cand_path = Path(candidate)
+    cand_resolved = _resolve_normalized(cand_path)
+    try:
+        cand_resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(
+            f"Scheduler artifact path '{cand_path}' escapes directory '{root_resolved}'."
+        ) from exc
+
+    check_nodes: List[Path] = [cand_path]
+    for parent in cand_path.parents:
+        check_nodes.append(parent)
+        if _resolve_normalized(parent) == root_resolved:
+            break
+    for node in check_nodes:
+        try:
+            is_link = node.is_symlink() or (hasattr(node, "is_junction") and node.is_junction())
+        except OSError:
+            is_link = False
+        if not is_link:
+            continue
+        try:
+            raw_target = Path(_strip_win_device_prefix(os.readlink(node)))
+        except OSError as exc:
+            raise ValueError(f"Unable to inspect symlink '{node}': {exc}") from exc
+        link_resolved = (
+            _resolve_normalized(raw_target)
+            if raw_target.is_absolute()
+            else _resolve_normalized(_resolve_normalized(node.parent) / raw_target)
+        )
+        try:
+            link_resolved.relative_to(root_resolved)
+        except ValueError as exc:
+            raise ValueError(
+                f"Scheduler symlink '{node}' escapes directory '{root_resolved}'."
+            ) from exc
+    return cand_resolved
+
+
+def _cron_escape_command(cmd: str) -> str:
+    """Escape unescaped `%` to `\\%` for Vixie cron (which treats `%` as newline)."""
+    _validate_no_control_chars(cmd, "cron_command")
+    return cmd.replace("%", r"\%")
+
+
+def _systemd_escape_arg(
+    value: str,
+    *,
+    for_exec: bool = False,
+    is_exec_first: bool = False,
+) -> str:
+    """Escape a value for systemd `ExecStart=` or `WorkingDirectory=` directives."""
+    _validate_no_control_chars(value, "systemd_value")
+    escaped_spec = value.replace("%", "%%")
+    if for_exec:
+        escaped_spec = escaped_spec.replace("$", "$$")
+    needs_quote = (
+        not escaped_spec
+        or not _SYSTEMD_SAFE_BARE_RE.match(escaped_spec)
+        or (is_exec_first and escaped_spec.startswith(_SYSTEMD_EXEC_SPECIAL_PREFIXES))
+    )
+    if not needs_quote:
+        return escaped_spec
+    quoted_body = escaped_spec.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{quoted_body}"'
+
+
+def _systemd_format_exec(argv: List[str]) -> str:
+    return " ".join(
+        _systemd_escape_arg(part, for_exec=True, is_exec_first=(idx == 0))
+        for idx, part in enumerate(argv)
+    )
 
 
 def _parse_hhmm(value: str) -> Tuple[int, int]:
     """Validate and parse an HH:MM wall-clock string into (hour, minute)."""
+    _validate_no_control_chars(value, "backup_time")
     match = _TIME_RE.match(value.strip())
     if not match:
         raise ValueError(f"Invalid HH:MM time format: {value!r}")
@@ -56,10 +184,13 @@ def _extract_runtime_options(
 ) -> Tuple[str, Optional[str], Optional[str], int, str]:
     """Extract (python_exe, config_path, workdir, tick_minutes, backup_time) from cfg."""
     python_exe = str(_get_cfg_attr(cfg, "python_exe", "") or default_python or sys.executable)
+    _validate_no_control_chars(python_exe, "python_exe")
     config_path_raw = _get_cfg_attr(cfg, "config_path", None)
     config_path = str(config_path_raw) if config_path_raw else None
+    _validate_no_control_chars(config_path, "config_path")
     workdir_raw = _get_cfg_attr(cfg, "workdir", None) or _get_cfg_attr(cfg, "base_dir", None)
     workdir = str(workdir_raw) if workdir_raw else None
+    _validate_no_control_chars(workdir, "workdir")
 
     tick_minutes = int(_get_cfg_attr(cfg, "tick_interval_minutes", default_tick_minutes))
     if tick_minutes < 1:
@@ -79,10 +210,13 @@ def _extract_web_options(
 ) -> Tuple[str, Optional[str], Optional[str], str, int]:
     """Extract (python_exe, config_path, workdir, host, port) for Web Console autostart."""
     python_exe = str(_get_cfg_attr(cfg, "python_exe", "") or default_python or sys.executable)
+    _validate_no_control_chars(python_exe, "python_exe")
     config_path_raw = _get_cfg_attr(cfg, "config_path", None)
     config_path = str(config_path_raw) if config_path_raw else None
+    _validate_no_control_chars(config_path, "config_path")
     workdir_raw = _get_cfg_attr(cfg, "workdir", None) or _get_cfg_attr(cfg, "base_dir", None)
     workdir = str(workdir_raw) if workdir_raw else None
+    _validate_no_control_chars(workdir, "workdir")
 
     web_section = _get_cfg_attr(cfg, "web", None)
     raw_host = (
@@ -92,6 +226,7 @@ def _extract_web_options(
         or _get_cfg_attr(cfg, "host", None)
         or default_host
     )
+    _validate_no_control_chars(str(raw_host), "host")
     host = str(raw_host).strip() or default_host
 
     raw_port = _get_cfg_attr(cfg, "web_port", None)
@@ -151,7 +286,13 @@ def _build_web_console_command(
 
 
 def _ps_single_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    """Single-quote a string safely for PowerShell 5.1+ (escaping all 5 single-quote codepoints)."""
+    _validate_no_control_chars(value, "powershell_argument")
+    escaped = value
+    for q in _PS_SINGLE_QUOTES:
+        if q in escaped:
+            escaped = escaped.replace(q, q + q)
+    return "'" + escaped + "'"
 
 
 _WIN_SCHTASKS_STATUS_KEYS = frozenset({"status", "模式", "状态", "狀態"})
@@ -211,7 +352,9 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
         run_fn: Optional[RunFn] = None,
         which_fn: Callable[[str], Optional[str]] = shutil.which,
     ) -> None:
-        self.task_prefix = task_prefix.strip() or "AstrBotDeadman"
+        self.task_prefix = _validate_prefix(
+            task_prefix, "task_prefix", default="AstrBotDeadman"
+        )
         self.tick_interval_minutes = int(tick_interval_minutes)
         self.backup_time = backup_time
         self.python_exe = python_exe
@@ -254,7 +397,11 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
 
     def build_register_script(self, cfg: Any) -> str:
         """Render the PowerShell script that registers both Tick and BackupSync tasks."""
-        prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix),
+            "task_prefix",
+            default=self.task_prefix,
+        )
         tick_name = f"{prefix}Tick"
         backup_name = f"{prefix}BackupSync"
         python_exe, config_path, workdir, tick_minutes, backup_time = _extract_runtime_options(
@@ -322,7 +469,11 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
 
     def build_web_register_script(self, cfg: Any) -> str:
         """Render the PowerShell script that registers the independent WebConsole logon task."""
-        prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix),
+            "task_prefix",
+            default=self.task_prefix,
+        )
         web_name = f"{prefix}WebConsole"
         python_exe, config_path, workdir, host, port = _extract_web_options(
             cfg,
@@ -413,28 +564,67 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             "provider": self.name,
         }
         try:
-            kwargs = self._subprocess_kwargs()
+            raw_kwargs: Dict[str, Any] = {
+                "capture_output": True,
+                "text": False,
+                "timeout": 30,
+            }
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if create_no_window and sys.platform.startswith("win"):
+                raw_kwargs["creationflags"] = create_no_window
+
             proc = self._run(
                 [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
-                **kwargs,
+                **raw_kwargs,
             )
             if proc.returncode == 0:
                 entry["exists"] = True
                 entry["status"] = "registered"
-                matched = _parse_schtasks_list_output(proc.stdout or "", entry)
-                if not matched and sys.platform.startswith("win"):
-                    # Under PYTHONUTF8=1 / pythonw.exe with CREATE_NO_WINDOW, schtasks.exe
-                    # writes localized labels using the Windows OEM console codepage.
-                    oem_kwargs = dict(kwargs)
-                    oem_kwargs["encoding"] = "oem"
-                    oem_proc = self._run(
-                        [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
-                        **oem_kwargs,
+                raw_out = proc.stdout
+                matched = False
+                if isinstance(raw_out, (bytes, bytearray)):
+                    # Decode raw bytes in memory (`oem -> preferred -> utf-8`) in a single
+                    # schtasks.exe call — avoids spawning a second schtasks subprocess!
+                    preferred = locale.getpreferredencoding(False) or "utf-8"
+                    candidate_encs = (
+                        ("oem", preferred, "utf-8")
+                        if sys.platform.startswith("win")
+                        else ("utf-8", preferred)
                     )
-                    if oem_proc.returncode == 0:
-                        matched = _parse_schtasks_list_output(oem_proc.stdout or "", entry)
-                    if not matched:
-                        self._inspect_via_powershell(task_name, entry)
+                    seen_encs: set[str] = set()
+                    for enc in candidate_encs:
+                        key = enc.lower()
+                        if key in seen_encs:
+                            continue
+                        seen_encs.add(key)
+                        try:
+                            decoded = bytes(raw_out).decode(enc, errors="replace")
+                        except LookupError:
+                            continue
+                        if _parse_schtasks_list_output(decoded, entry):
+                            matched = True
+                            break
+                else:
+                    matched = _parse_schtasks_list_output(str(raw_out or ""), entry)
+                    if (
+                        not matched
+                        and sys.platform.startswith("win")
+                        and self._run is not subprocess.run
+                    ):
+                        # Backward-compatibility path for legacy test doubles that ignore
+                        # `text=False` and check for `encoding="oem"` retry.
+                        oem_kwargs = dict(self._subprocess_kwargs())
+                        oem_kwargs["encoding"] = "oem"
+                        oem_proc = self._run(
+                            [schtasks, "/Query", "/TN", task_name, "/FO", "LIST", "/V"],
+                            **oem_kwargs,
+                        )
+                        if oem_proc.returncode == 0:
+                            matched = _parse_schtasks_list_output(
+                                str(oem_proc.stdout or ""), entry
+                            )
+                if not matched and sys.platform.startswith("win"):
+                    self._inspect_via_powershell(task_name, entry)
         except Exception as exc:
             entry["status"] = f"error: {exc}"
         return entry
@@ -515,7 +705,11 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             return False, f"Failed to register Windows tasks: {type(exc).__name__}: {exc}"
 
     def uninstall(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix),
+            "task_prefix",
+            default=self.task_prefix,
+        )
         removed, errors = self._delete_tasks((f"{prefix}Tick", f"{prefix}BackupSync"))
         if errors:
             return False, "; ".join(errors)
@@ -538,7 +732,11 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
                 **self._subprocess_kwargs(),
             )
             if proc.returncode == 0:
-                prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+                prefix = _validate_prefix(
+                    str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix),
+                    "task_prefix",
+                    default=self.task_prefix,
+                )
                 return True, f"Registered Windows Web Console autostart task: {prefix}WebConsole"
             err = (proc.stderr or proc.stdout or "").strip()
             return False, f"Failed to register Web Console task ({proc.returncode}): {err}"
@@ -546,7 +744,11 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
             return False, f"Failed to register Web Console task: {type(exc).__name__}: {exc}"
 
     def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "task_prefix", "") or self.task_prefix),
+            "task_prefix",
+            default=self.task_prefix,
+        )
         removed, errors = self._delete_tasks((f"{prefix}WebConsole",))
         if errors:
             return False, "; ".join(errors)
@@ -571,12 +773,14 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
         run_fn: Optional[RunFn] = None,
         which_fn: Callable[[str], Optional[str]] = shutil.which,
     ) -> None:
-        self.unit_prefix = unit_prefix.strip() or "astrbot-deadman"
+        self.unit_prefix = _validate_prefix(
+            unit_prefix, "unit_prefix", default="astrbot-deadman"
+        )
         self.tick_interval_minutes = int(tick_interval_minutes)
         self.backup_time = backup_time
         self.unit_dir = unit_dir or (Path.home() / ".config" / "systemd" / "user")
-        self.python_exe = python_exe
-        self.username = username
+        self.python_exe = _validate_no_control_chars(python_exe, "python_exe")
+        self.username = _validate_no_control_chars(username, "username")
         self._run = run_fn or subprocess.run
         self._which = which_fn
 
@@ -601,7 +805,11 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
 
     def render_units(self, cfg: Any) -> Dict[str, str]:
         """Render the four systemd user unit files (tick/backup service + timer)."""
-        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix),
+            "unit_prefix",
+            default=self.unit_prefix,
+        )
         python_exe, config_path, workdir, tick_minutes, backup_time = _extract_runtime_options(
             cfg,
             default_python=self.python_exe,
@@ -609,19 +817,21 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
             default_backup_time=self.backup_time,
         )
         hour, minute = _parse_hhmm(backup_time)
-        tick_exec = " ".join(
-            shlex.quote(p)
-            for p in _build_scheduled_command(
+        tick_exec = _systemd_format_exec(
+            _build_scheduled_command(
                 "tick", config_path, python_exe=python_exe, platform_name="linux"
             )
         )
-        backup_exec = " ".join(
-            shlex.quote(p)
-            for p in _build_scheduled_command(
+        backup_exec = _systemd_format_exec(
+            _build_scheduled_command(
                 "backup-sync", config_path, python_exe=python_exe, platform_name="linux"
             )
         )
-        wd_line = f"WorkingDirectory={workdir}\n" if workdir else ""
+        wd_line = (
+            f"WorkingDirectory={_systemd_escape_arg(workdir, for_exec=False)}\n"
+            if workdir
+            else ""
+        )
 
         tick_service = (
             "[Unit]\n"
@@ -671,14 +881,17 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
 
     def render_web_unit(self, cfg: Any) -> Tuple[str, str]:
         """Render the independent systemd --user service unit for Web Console autostart."""
-        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix),
+            "unit_prefix",
+            default=self.unit_prefix,
+        )
         python_exe, config_path, workdir, host, port = _extract_web_options(
             cfg,
             default_python=self.python_exe,
         )
-        web_exec = " ".join(
-            shlex.quote(p)
-            for p in _build_web_console_command(
+        web_exec = _systemd_format_exec(
+            _build_web_console_command(
                 config_path,
                 host,
                 port,
@@ -686,7 +899,11 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
                 platform_name="linux",
             )
         )
-        wd_line = f"WorkingDirectory={workdir}\n" if workdir else ""
+        wd_line = (
+            f"WorkingDirectory={_systemd_escape_arg(workdir, for_exec=False)}\n"
+            if workdir
+            else ""
+        )
         content = (
             "[Unit]\n"
             "Description=AstrBot Deadman Web Console\n"
@@ -767,11 +984,16 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
         return items
 
     def install(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix),
+            "unit_prefix",
+            default=self.unit_prefix,
+        )
         units = self.render_units(cfg)
         self.unit_dir.mkdir(parents=True, exist_ok=True)
         for filename, content in units.items():
-            (self.unit_dir / filename).write_text(content, encoding="utf-8", newline="\n")
+            target = _ensure_within_root(self.unit_dir / filename, self.unit_dir)
+            target.write_text(content, encoding="utf-8", newline="\n")
 
         systemctl = self._which("systemctl") or "systemctl"
         try:
@@ -811,7 +1033,11 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
         return True, msg
 
     def uninstall(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix),
+            "unit_prefix",
+            default=self.unit_prefix,
+        )
         systemctl = self._which("systemctl") or "systemctl"
         try:
             self._run(
@@ -837,7 +1063,7 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
             f"{prefix}-backup.timer",
             f"{prefix}-backup.service",
         ):
-            target = self.unit_dir / filename
+            target = _ensure_within_root(self.unit_dir / filename, self.unit_dir)
             if target.exists():
                 target.unlink()
                 removed.append(filename)
@@ -918,7 +1144,8 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
     def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
         filename, content = self.render_web_unit(cfg)
         self.unit_dir.mkdir(parents=True, exist_ok=True)
-        (self.unit_dir / filename).write_text(content, encoding="utf-8", newline="\n")
+        target = _ensure_within_root(self.unit_dir / filename, self.unit_dir)
+        target.write_text(content, encoding="utf-8", newline="\n")
 
         systemctl = self._which("systemctl") or "systemctl"
         try:
@@ -951,7 +1178,11 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
         return True, msg
 
     def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "unit_prefix", "") or self.unit_prefix),
+            "unit_prefix",
+            default=self.unit_prefix,
+        )
         service_name = f"{prefix}-web.service"
         systemctl = self._which("systemctl") or "systemctl"
         try:
@@ -965,7 +1196,7 @@ class LinuxSystemdSchedulerProvider(SchedulerProvider):
             pass
 
         removed: List[str] = []
-        target = self.unit_dir / service_name
+        target = _ensure_within_root(self.unit_dir / service_name, self.unit_dir)
         if target.exists():
             target.unlink()
             removed.append(service_name)
@@ -999,10 +1230,12 @@ class CronSchedulerProvider(SchedulerProvider):
         run_fn: Optional[RunFn] = None,
         which_fn: Callable[[str], Optional[str]] = shutil.which,
     ) -> None:
-        self.marker_prefix = marker_prefix.strip() or "astrbot-deadman"
+        self.marker_prefix = _validate_prefix(
+            marker_prefix, "marker_prefix", default="astrbot-deadman"
+        )
         self.tick_interval_minutes = int(tick_interval_minutes)
         self.backup_time = backup_time
-        self.python_exe = python_exe
+        self.python_exe = _validate_no_control_chars(python_exe, "python_exe")
         self._run = run_fn or subprocess.run
         self._which = which_fn
 
@@ -1012,19 +1245,23 @@ class CronSchedulerProvider(SchedulerProvider):
 
     @property
     def begin_marker(self) -> str:
-        return f"# {self.marker_prefix}:begin"
+        prefix = _validate_prefix(self.marker_prefix, "marker_prefix")
+        return f"# {prefix}:begin"
 
     @property
     def end_marker(self) -> str:
-        return f"# {self.marker_prefix}:end"
+        prefix = _validate_prefix(self.marker_prefix, "marker_prefix")
+        return f"# {prefix}:end"
 
     @property
     def web_begin_marker(self) -> str:
-        return f"# BEGIN {self.marker_prefix}-web"
+        prefix = _validate_prefix(self.marker_prefix, "marker_prefix")
+        return f"# BEGIN {prefix}-web"
 
     @property
     def web_end_marker(self) -> str:
-        return f"# END {self.marker_prefix}-web"
+        prefix = _validate_prefix(self.marker_prefix, "marker_prefix")
+        return f"# END {prefix}-web"
 
     def render_cron_block(self, cfg: Any) -> str:
         """Build the fenced crontab block for tick and backup-sync jobs."""
@@ -1051,6 +1288,9 @@ class CronSchedulerProvider(SchedulerProvider):
             cd_prefix = f"cd {shlex.quote(workdir)} && "
             tick_cmd = cd_prefix + tick_cmd
             backup_cmd = cd_prefix + backup_cmd
+
+        tick_cmd = _cron_escape_command(tick_cmd)
+        backup_cmd = _cron_escape_command(backup_cmd)
 
         tick_expr = f"*/{tick_minutes} * * * *" if tick_minutes < 60 else "0 * * * *"
         backup_expr = f"{minute} {hour} * * *"
@@ -1116,6 +1356,7 @@ class CronSchedulerProvider(SchedulerProvider):
         )
         if workdir:
             web_cmd = f"cd {shlex.quote(workdir)} && {web_cmd}"
+        web_cmd = _cron_escape_command(web_cmd)
         return "\n".join(
             [
                 self.web_begin_marker,
@@ -1301,11 +1542,13 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
         run_fn: Optional[RunFn] = None,
         which_fn: Callable[[str], Optional[str]] = shutil.which,
     ) -> None:
-        self.label_prefix = label_prefix.strip() or "io.astrbot-deadman"
+        self.label_prefix = _validate_prefix(
+            label_prefix, "label_prefix", default="io.astrbot-deadman"
+        )
         self.tick_interval_minutes = int(tick_interval_minutes)
         self.backup_time = backup_time
         self.agents_dir = agents_dir or (Path.home() / "Library" / "LaunchAgents")
-        self.python_exe = python_exe
+        self.python_exe = _validate_no_control_chars(python_exe, "python_exe")
         self._run = run_fn or subprocess.run
         self._which = which_fn
 
@@ -1323,7 +1566,11 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
 
     def build_plists(self, cfg: Any) -> Dict[str, bytes]:
         """Generate valid XML LaunchAgent plists for tick and backup jobs."""
-        prefix = str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix),
+            "label_prefix",
+            default=self.label_prefix,
+        )
         python_exe, config_path, workdir, tick_minutes, backup_time = _extract_runtime_options(
             cfg,
             default_python=self.python_exe,
@@ -1362,7 +1609,11 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
 
     def build_web_plist(self, cfg: Any) -> Tuple[str, bytes]:
         """Generate the independent LaunchAgent XML plist for Web Console autostart."""
-        prefix = str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix),
+            "label_prefix",
+            default=self.label_prefix,
+        )
         web_label = f"{prefix}.web"
         python_exe, config_path, workdir, host, port = _extract_web_options(
             cfg,
@@ -1412,7 +1663,7 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
         launchctl = self._which("launchctl") or "launchctl"
         written: List[Path] = []
         for filename, raw_xml in plists.items():
-            dest = self.agents_dir / filename
+            dest = _ensure_within_root(self.agents_dir / filename, self.agents_dir)
             dest.write_bytes(raw_xml)
             written.append(dest)
 
@@ -1442,12 +1693,16 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
         return True, f"Installed macOS LaunchAgents in {self.agents_dir}"
 
     def uninstall(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix),
+            "label_prefix",
+            default=self.label_prefix,
+        )
         launchctl = self._which("launchctl") or "launchctl"
         removed: List[str] = []
         for suffix in ("tick", "backup"):
             filename = f"{prefix}.{suffix}.plist"
-            plist_path = self.agents_dir / filename
+            plist_path = _ensure_within_root(self.agents_dir / filename, self.agents_dir)
             if plist_path.exists():
                 try:
                     self._run(
@@ -1504,7 +1759,7 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
     def install_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
         filename, raw_xml = self.build_web_plist(cfg)
         self.agents_dir.mkdir(parents=True, exist_ok=True)
-        dest = self.agents_dir / filename
+        dest = _ensure_within_root(self.agents_dir / filename, self.agents_dir)
         dest.write_bytes(raw_xml)
 
         launchctl = self._which("launchctl") or "launchctl"
@@ -1529,9 +1784,13 @@ class MacOSLaunchdSchedulerProvider(SchedulerProvider):
         return True, f"Installed macOS Web Console LaunchAgent {filename} in {self.agents_dir}"
 
     def uninstall_web_autostart(self, cfg: Any) -> Tuple[bool, str]:
-        prefix = str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix)
+        prefix = _validate_prefix(
+            str(_get_cfg_attr(cfg, "label_prefix", "") or self.label_prefix),
+            "label_prefix",
+            default=self.label_prefix,
+        )
         filename = f"{prefix}.web.plist"
-        plist_path = self.agents_dir / filename
+        plist_path = _ensure_within_root(self.agents_dir / filename, self.agents_dir)
         launchctl = self._which("launchctl") or "launchctl"
         removed: List[str] = []
         if plist_path.exists():

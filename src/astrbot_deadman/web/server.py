@@ -16,15 +16,18 @@ from __future__ import annotations
 import argparse
 import copy
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
+import socket
 import sys
 import threading
 import time
 import urllib.parse
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -104,10 +107,22 @@ logger = logging.getLogger(__name__)
 UI_DIR = bundle_asset_path("web", "ui")
 SESSION_COOKIE_NAME = "deadman_session"
 SESSION_TTL_SECONDS = 12 * 3600
+SESSION_MAX_LIFETIME_SECONDS = 24 * 3600
+MAX_ACTIVE_SESSIONS = 256
 ONE_TIME_TOKEN_TTL_SECONDS = 300
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 REMOTE_CACHE_TTL_SECONDS = 30.0
+TASKS_CACHE_TTL_SECONDS = 60.0
+DISCOVER_CACHE_TTL_SECONDS = 15.0
+DISCOVER_CACHE_MAX_ENTRIES = 32
+REQUEST_SOCKET_TIMEOUT_SECONDS = 30.0
+DEMO_SSE_STEP_DELAY_SECONDS = 0.32
 CONSOLE_SERVER_META_FILENAME = "console_server.json"
+WEBHOOK_URL_MASK_TOKEN = "••••"
+WEBHOOK_URL_SECRET_PREFIX = "webhook_url_"
+_WEBHOOK_COMPUTED_KEYS = frozenset({"url_masked", "has_url", "has_secret"})
+_SECRET_KEY_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WEBHOOK_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 ARM_CONFIRM_PHRASES = frozenset({"确认启用", "confirm arm"})
 UNLOCK_CONFIRM_PHRASES = frozenset({"确认解除锁定", "unlock", "unlock-post-trigger"})
@@ -287,21 +302,232 @@ DEFAULT_REPO_GITIGNORE = (
 # ---------------------------------------------------------------------------
 
 
-def _normalize_host_header(raw_host: str) -> str:
-    """Extract canonical lowercased hostname (without port or trailing dot) from Host header."""
+def _parse_host_header(raw_host: str) -> Tuple[str, Optional[int]]:
+    """Parse and validate an HTTP Host header into ``(canonical_host, optional_port)``.
+
+    Rejects malformed IPv6 brackets (including trailing garbage like
+    ``[::1]evil.com``), non-numeric or out-of-range ports, and illegal characters.
+    """
     text = (raw_host or "").strip().lower()
-    if not text:
-        return ""
+    if not text or any(ch.isspace() or ord(ch) < 32 or ch in "/\\@?" for ch in text):
+        return "", None
+
+    port: Optional[int] = None
     if text.startswith("["):
         end = text.find("]")
-        if end == -1:
-            return ""
+        if end <= 1:
+            return "", None
         host = text[1:end]
-    elif text.count(":") == 1:
-        host = text.split(":", 1)[0]
+        rest = text[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return "", None
+            port_str = rest[1:]
+            if not port_str.isdigit():
+                return "", None
+            port = int(port_str)
+            if not (1 <= port <= 65535):
+                return "", None
+        try:
+            host = str(ipaddress.IPv6Address(host))
+        except ValueError:
+            return "", None
+        return host, port
+
+    if "[" in text or "]" in text:
+        return "", None
+
+    colon_count = text.count(":")
+    if colon_count == 1:
+        host_part, port_str = text.split(":", 1)
+        if not host_part or not port_str.isdigit():
+            return "", None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return "", None
+        host = host_part
+    elif colon_count > 1:
+        try:
+            host = str(ipaddress.IPv6Address(text))
+        except ValueError:
+            return "", None
     else:
         host = text
-    return host.rstrip(".")
+
+    return host.rstrip("."), port
+
+
+def _normalize_host_header(raw_host: str) -> str:
+    """Extract canonical lowercased hostname (without port or trailing dot) from Host header."""
+    host, _port = _parse_host_header(raw_host)
+    return host
+
+
+def _mask_webhook_url(raw_url: str) -> str:
+    """Return a host-only masked preview ``<scheme>://<host>/••••`` for a webhook URL."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    if WEBHOOK_URL_MASK_TOKEN in cleaned:
+        return cleaned
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return WEBHOOK_URL_MASK_TOKEN
+    scheme = (parsed.scheme or "").lower()
+    hostname = parsed.hostname
+    if scheme in ("http", "https") and hostname:
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None:
+            host_display = f"{host_display}:{port}"
+        return f"{scheme}://{host_display}/{WEBHOOK_URL_MASK_TOKEN}"
+    return WEBHOOK_URL_MASK_TOKEN
+
+
+def _is_masked_webhook_url(raw_url: str) -> bool:
+    """Return True if a submitted webhook URL is a masked placeholder rather than a raw URL."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return False
+    return WEBHOOK_URL_MASK_TOKEN in cleaned or cleaned == "..." or cleaned.endswith("/...")
+
+
+def _is_valid_secret_key(key: str) -> bool:
+    return bool(key) and ".." not in key and bool(_SECRET_KEY_SAFE_RE.match(key))
+
+
+def _make_webhook_url_secret_key(section_tag: str, provider: str, name: str) -> str:
+    raw_slug = f"{provider}_{name}".lower()
+    slug = _WEBHOOK_SLUG_RE.sub("_", raw_slug).strip("_")[:32] or "hook"
+    return f"{WEBHOOK_URL_SECRET_PREFIX}{section_tag}_{slug}_{secrets.token_hex(6)}"
+
+
+def _collect_existing_webhook_url_keys(cfg: DeadmanConfig) -> set[str]:
+    keys: set[str] = set()
+    for target in (*cfg.notifications.webhooks, *cfg.notifications.post_release_contacts):
+        key = (target.url_secret_key or "").strip()
+        if key:
+            keys.add(key)
+    return keys
+
+
+def _serialize_webhook_targets(
+    raw_items: Sequence[Mapping[str, Any]],
+    lookup_secret: Callable[[str], Optional[str]],
+) -> List[Dict[str, Any]]:
+    """Return API-safe webhook dicts: raw URL is never returned, only host-masked preview."""
+    result: List[Dict[str, Any]] = []
+    for item in raw_items:
+        entry = dict(item)
+        raw_url = str(entry.get("url") or "").strip()
+        url_secret_key = str(entry.get("url_secret_key") or "").strip()
+        effective_url = raw_url
+        if not effective_url and url_secret_key:
+            effective_url = (lookup_secret(url_secret_key) or "").strip()
+        entry["url"] = ""
+        entry["url_masked"] = _mask_webhook_url(effective_url) if effective_url else ""
+        entry["has_url"] = bool(effective_url)
+        result.append(entry)
+    return result
+
+
+def _prepare_webhook_targets_for_save(
+    merged_dict: Dict[str, Any],
+    existing_cfg: DeadmanConfig,
+    reserved_keys: Collection[str],
+) -> Tuple[Dict[str, str], set[str]]:
+    """Sanitize webhook lists in-place, moving raw URLs into secret_store updates.
+
+    Returns ``(secret_writes, active_url_secret_keys)``. Callers must apply
+    ``secret_writes`` only after ``DeadmanConfig.validate()`` succeeds.
+    """
+    notif = merged_dict.get("notifications")
+    if not isinstance(notif, dict):
+        return {}, _collect_existing_webhook_url_keys(existing_cfg)
+
+    existing_keys = _collect_existing_webhook_url_keys(existing_cfg)
+    secret_writes: Dict[str, str] = {}
+    used_keys: set[str] = set()
+
+    sections = (
+        ("webhooks", "wh", existing_cfg.notifications.webhooks),
+        ("post_release_contacts", "pr", existing_cfg.notifications.post_release_contacts),
+    )
+    for field_name, section_tag, existing_targets in sections:
+        raw_list = notif.get(field_name)
+        if not isinstance(raw_list, list):
+            continue
+        cleaned_list: List[Any] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, Mapping):
+                cleaned_list.append(item)
+                continue
+            entry = {k: v for k, v in item.items() if k not in _WEBHOOK_COMPUTED_KEYS}
+            submitted_url = str(entry.get("url") or "").strip()
+            submitted_key = str(entry.get("url_secret_key") or "").strip()
+            provider = str(entry.get("provider") or "generic").strip().lower() or "generic"
+            name = str(entry.get("name") or provider).strip()
+
+            if submitted_key and (
+                not _is_valid_secret_key(submitted_key)
+                or (
+                    submitted_key not in existing_keys
+                    and (
+                        not submitted_key.startswith(WEBHOOK_URL_SECRET_PREFIX)
+                        or submitted_key in reserved_keys
+                    )
+                )
+            ):
+                submitted_key = ""
+
+            if submitted_url and not _is_masked_webhook_url(submitted_url):
+                key = submitted_key if (submitted_key and submitted_key not in used_keys) else ""
+                if not key:
+                    key = _make_webhook_url_secret_key(section_tag, provider, name)
+                secret_writes[key] = submitted_url
+                entry["url_secret_key"] = key
+                entry["url"] = ""
+                used_keys.add(key)
+            else:
+                if submitted_key:
+                    entry["url_secret_key"] = submitted_key
+                    entry["url"] = ""
+                    used_keys.add(submitted_key)
+                else:
+                    # Migrate legacy plaintext URL from existing config if user didn't re-enter it.
+                    legacy_url = ""
+                    if idx < len(existing_targets):
+                        cand = existing_targets[idx]
+                        if (cand.url or "").strip() and (
+                            cand.provider == provider or cand.name == name
+                        ):
+                            legacy_url = cand.url.strip()
+                    if not legacy_url:
+                        for cand in existing_targets:
+                            if (
+                                (cand.url or "").strip()
+                                and cand.provider == provider
+                                and cand.name == name
+                            ):
+                                legacy_url = cand.url.strip()
+                                break
+                    if legacy_url:
+                        key = _make_webhook_url_secret_key(section_tag, provider, name)
+                        secret_writes[key] = legacy_url
+                        entry["url_secret_key"] = key
+                        entry["url"] = ""
+                        used_keys.add(key)
+                    else:
+                        entry["url_secret_key"] = ""
+                        entry["url"] = ""
+            cleaned_list.append(entry)
+        notif[field_name] = cleaned_list
+
+    return secret_writes, used_keys
 
 
 def build_allowed_hosts(cfg: DeadmanConfig, bind_host: Optional[str] = None) -> frozenset[str]:
@@ -375,18 +601,56 @@ def _write_json_owner_only(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe in-memory per-key sliding-window rate limiter."""
+    """Thread-safe in-memory per-key sliding-window rate limiter with periodic pruning."""
 
-    def __init__(self, max_requests: int, window_seconds: float) -> None:
+    def __init__(
+        self,
+        max_requests: int,
+        window_seconds: float,
+        *,
+        prune_interval_seconds: Optional[float] = None,
+        max_buckets: int = 4096,
+    ) -> None:
         self._max_requests = max(1, int(max_requests))
         self._window = max(1.0, float(window_seconds))
+        self._prune_interval = (
+            max(1.0, float(prune_interval_seconds))
+            if prune_interval_seconds is not None
+            else max(self._window, 60.0)
+        )
+        self._max_buckets = max(16, int(max_buckets))
         self._lock = threading.Lock()
         self._buckets: Dict[str, Deque[float]] = {}
+        self._last_prune: Optional[float] = None
+
+    def _prune_expired_locked(self, cutoff: float, now: float) -> None:
+        stale_keys: List[str] = []
+        for k, dq in self._buckets.items():
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                stale_keys.append(k)
+        for k in stale_keys:
+            self._buckets.pop(k, None)
+        self._last_prune = now
 
     def allow(self, key: str, now: Optional[float] = None) -> bool:
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self._window
         with self._lock:
+            if self._last_prune is None:
+                self._last_prune = ts
+            elif (
+                (ts - self._last_prune) >= self._prune_interval
+                or ts < self._last_prune
+                or len(self._buckets) > self._max_buckets
+            ):
+                self._prune_expired_locked(cutoff, ts)
+                if len(self._buckets) > self._max_buckets:
+                    overflow = len(self._buckets) - self._max_buckets
+                    for old_k in list(self._buckets.keys())[:overflow]:
+                        self._buckets.pop(old_k, None)
+
             bucket = self._buckets.get(key)
             if bucket is None:
                 bucket = deque()
@@ -407,25 +671,40 @@ class SessionRecord:
     csrf_token: str
     created_at: float
     expires_at: float
+    absolute_expires_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.absolute_expires_at <= 0.0:
+            self.absolute_expires_at = self.created_at + SESSION_MAX_LIFETIME_SECONDS
 
 
 class SessionManager:
-    """Thread-safe manager for one-time launch tokens and session cookies."""
+    """Thread-safe manager for one-time launch tokens and bounded LRU session cookies."""
 
     def __init__(
         self,
         *,
         session_ttl_seconds: float = SESSION_TTL_SECONDS,
+        max_lifetime_seconds: float = SESSION_MAX_LIFETIME_SECONDS,
         token_ttl_seconds: float = ONE_TIME_TOKEN_TTL_SECONDS,
+        max_sessions: int = MAX_ACTIVE_SESSIONS,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._session_ttl = float(session_ttl_seconds)
+        self._max_lifetime = float(max_lifetime_seconds)
         self._token_ttl = float(token_ttl_seconds)
+        self._max_sessions = max(1, int(max_sessions))
+        self._clock: Callable[[], float] = clock or time.monotonic
         self._lock = threading.Lock()
-        self._sessions: Dict[str, SessionRecord] = {}
+        self._sessions: OrderedDict[str, SessionRecord] = OrderedDict()
         self._one_time_tokens: Dict[str, float] = {}
 
     def _prune_locked(self, now: float) -> None:
-        expired_sids = [sid for sid, rec in self._sessions.items() if rec.expires_at <= now]
+        expired_sids = [
+            sid
+            for sid, rec in self._sessions.items()
+            if rec.expires_at <= now or rec.absolute_expires_at <= now
+        ]
         for sid in expired_sids:
             self._sessions.pop(sid, None)
         expired_toks = [tok for tok, exp in self._one_time_tokens.items() if exp <= now]
@@ -433,11 +712,14 @@ class SessionManager:
             self._one_time_tokens.pop(tok, None)
 
     def mint_one_time_token(self) -> str:
-        now = time.monotonic()
+        now = self._clock()
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._prune_locked(now)
             self._one_time_tokens[token] = now + self._token_ttl
+            while len(self._one_time_tokens) > self._max_sessions:
+                oldest_tok = next(iter(self._one_time_tokens))
+                self._one_time_tokens.pop(oldest_tok, None)
         return token
 
     def consume_one_time_token(self, token: str) -> Optional[SessionRecord]:
@@ -445,7 +727,7 @@ class SessionManager:
         cleaned = (token or "").strip()
         if not cleaned:
             return None
-        now = time.monotonic()
+        now = self._clock()
         with self._lock:
             self._prune_locked(now)
             exp = self._one_time_tokens.pop(cleaned, None)
@@ -456,17 +738,22 @@ class SessionManager:
     def _create_session_locked(self, now: float) -> SessionRecord:
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(32)
+        abs_exp = now + self._max_lifetime
         rec = SessionRecord(
             session_id=sid,
             csrf_token=csrf,
             created_at=now,
-            expires_at=now + self._session_ttl,
+            expires_at=min(now + self._session_ttl, abs_exp),
+            absolute_expires_at=abs_exp,
         )
         self._sessions[sid] = rec
+        self._sessions.move_to_end(sid)
+        while len(self._sessions) > self._max_sessions:
+            self._sessions.popitem(last=False)
         return rec
 
     def create_session(self) -> SessionRecord:
-        now = time.monotonic()
+        now = self._clock()
         with self._lock:
             self._prune_locked(now)
             return self._create_session_locked(now)
@@ -474,14 +761,29 @@ class SessionManager:
     def get_session(self, session_id: Optional[str]) -> Optional[SessionRecord]:
         if not session_id:
             return None
-        now = time.monotonic()
+        now = self._clock()
         with self._lock:
             self._prune_locked(now)
             rec = self._sessions.get(session_id)
             if rec is None:
                 return None
-            rec.expires_at = now + self._session_ttl
+            rec.expires_at = min(now + self._session_ttl, rec.absolute_expires_at)
+            self._sessions.move_to_end(session_id)
             return rec
+
+    def revoke_session(self, session_id: Optional[str]) -> bool:
+        """Immediately revoke a single session by ID."""
+        if not session_id:
+            return False
+        with self._lock:
+            return self._sessions.pop(session_id, None) is not None
+
+    def revoke_all(self) -> int:
+        """Immediately revoke all active sessions (e.g. after auth token rotation)."""
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+            return count
 
     def validate_csrf(self, session: Optional[SessionRecord], header_token: Optional[str]) -> bool:
         if session is None or not header_token:
@@ -1181,6 +1483,22 @@ class DemoBackend:
         cfg.archive.astrbot.plugin_policies.setdefault("custom_notes_plugin", "holdback")
         cfg.archive.astrbot.plugin_policies.setdefault("weather_widget", "generic_scrub")
         cfg.archive.astrbot.plugin_policies.setdefault("private_vault_plugin", "exclude")
+        self._webhook_urls: Dict[str, str] = {}
+        for section_tag, items in (
+            ("wh", cfg.notifications.webhooks),
+            ("pr", cfg.notifications.post_release_contacts),
+        ):
+            for target in items:
+                raw_u = (target.url or "").strip()
+                if raw_u and not _is_masked_webhook_url(raw_u):
+                    key = (target.url_secret_key or "").strip()
+                    if not key or not _is_valid_secret_key(key):
+                        key = _make_webhook_url_secret_key(
+                            section_tag, target.provider or "generic", target.name or "hook"
+                        )
+                    self._webhook_urls[key] = raw_u
+                    target.url_secret_key = key
+                    target.url = ""
         self.cfg = cfg
 
         now = utc_now()
@@ -1319,7 +1637,7 @@ class DemoBackend:
         if priv_policy == "keep_all":
             retained_count = len(all_priv)
             gate3_detail = self.tr(
-                f"已按私聊策略 keep_all 保留全部 {retained_count} 个私聊会话"
+                f"已按「保留全部私聊」策略保留全部 {retained_count} 个私聊会话"
                 "（API 密钥、管理员权限与本机路径仍保持 100% 严格清除）。",
                 f"Private chats intentionally retained by user policy (keep_all, "
                 f"retained={retained_count}); secrets, admin IDs, and OS paths remain 100% strict.",
@@ -1328,14 +1646,14 @@ class DemoBackend:
             retained_count = sum(1 for item in all_priv if item.whitelisted)
             if retained_count > 0:
                 gate3_detail = self.tr(
-                    f"已按私聊策略 whitelist_only 仅保留 {retained_count} 个白名单私聊，"
+                    f"已按「仅保留白名单私聊」策略仅保留 {retained_count} 个白名单私聊，"
                     "其余非白名单私聊与陌生人标识 0 泄露。",
                     f"Policy whitelist_only verified: {retained_count} whitelisted private "
                     "chat(s) retained; zero non-whitelisted private UMOs or stranger IDs leaked.",
                 )
             else:
                 gate3_detail = self.tr(
-                    "已按私聊策略 whitelist_only 核验（白名单为空，保留 0 个私聊）；"
+                    "已按「仅保留白名单私聊」策略核验（白名单为空，保留 0 个私聊）；"
                     "未检测到任何私聊 UMO 或主人标识信息。",
                     "Policy whitelist_only verified (empty whitelist, retained=0); "
                     "zero private UMOs or owner identifiers detected.",
@@ -1343,7 +1661,7 @@ class DemoBackend:
         else:
             retained_count = 0
             gate3_detail = self.tr(
-                "未检测到任何私聊 UMO 或主人标识信息（strip_all）。",
+                "已按「清除全部私聊」策略核验：未检测到任何私聊 UMO 或主人标识信息。",
                 "Zero private UMOs or owner identifiers detected (strip_all).",
             )
 
@@ -1442,6 +1760,16 @@ class DemoBackend:
             )
             pat_exp = now + timedelta(days=120, hours=12)
             cfg_dict = self.cfg.to_dict()
+            notif_dict = cfg_dict.get("notifications")
+            if isinstance(notif_dict, dict):
+                notif_dict["webhooks"] = _serialize_webhook_targets(
+                    notif_dict.get("webhooks") or (),
+                    self._webhook_urls.get,
+                )
+                notif_dict["post_release_contacts"] = _serialize_webhook_targets(
+                    notif_dict.get("post_release_contacts") or (),
+                    self._webhook_urls.get,
+                )
             cfg_dict.update(
                 {
                     "has_github_pat": self.has_github_pat,
@@ -2050,16 +2378,26 @@ class _DeadmanHTTPServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(self, server_address: Tuple[str, int], app: DeadmanWebServer) -> None:
         self.app = app
         super().__init__(server_address, _DeadmanRequestHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _CLIENT_DISCONNECT_ERRORS):
+            logger.debug("Client %s disconnected or timed out: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
 
 
 _CLIENT_DISCONNECT_ERRORS = (
     BrokenPipeError,
     ConnectionResetError,
     ConnectionAbortedError,
+    TimeoutError,
+    socket.timeout,
 )
 
 
@@ -2067,9 +2405,17 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
     """HTTP request handler enforcing Host allowlist, auth, CSRF, and REST/SSE routes."""
 
     protocol_version = "HTTP/1.1"
+    timeout = REQUEST_SOCKET_TIMEOUT_SECONDS
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logger.debug("HTTP %s - %s", self.address_string(), format % args)
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except _CLIENT_DISCONNECT_ERRORS as exc:
+            logger.debug("Client connection closed or timed out: %s", exc)
+            self.close_connection = True
 
     def finish(self) -> None:
         try:
@@ -2094,8 +2440,8 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP_HEADER_VALUE)
         if is_static_or_html:
-            self.send_header("Content-Security-Policy", CSP_HEADER_VALUE)
             self.send_header("Cache-Control", "no-cache")
         else:
             self.send_header("Cache-Control", "no-store")
@@ -2155,6 +2501,99 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         if (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https":
             parts.append("Secure")
         return ("Set-Cookie", "; ".join(parts))
+
+    def _clear_session_cookie_header(self) -> Tuple[str, str]:
+        parts = [
+            f"{SESSION_COOKIE_NAME}=",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Path=/",
+            "Max-Age=0",
+            "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+        ]
+        if (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https":
+            parts.append("Secure")
+        return ("Set-Cookie", "; ".join(parts))
+
+    def _check_login_content_type_and_origin(self) -> bool:
+        """Enforce application/json Content-Type and same-origin Origin/Sec-Fetch-Site on login."""
+        raw_ct = (self.headers.get("Content-Type") or "").strip()
+        media_type = raw_ct.split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            self._send_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {
+                    "ok": False,
+                    "error": "unsupported_media_type",
+                    "detail": "Content-Type must be application/json.",
+                },
+            )
+            return False
+
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site != "same-origin":
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "ok": False,
+                    "error": "forbidden_origin",
+                    "detail": "Cross-site login request rejected.",
+                },
+            )
+            return False
+
+        raw_origin = (self.headers.get("Origin") or "").strip()
+        if raw_origin:
+            if raw_origin.lower() == "null":
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "ok": False,
+                        "error": "forbidden_origin",
+                        "detail": "Null Origin header rejected.",
+                    },
+                )
+                return False
+            try:
+                parsed_origin = urllib.parse.urlsplit(raw_origin)
+            except ValueError:
+                parsed_origin = None
+            if (
+                parsed_origin is None
+                or parsed_origin.scheme.lower() not in ("http", "https")
+                or not parsed_origin.netloc
+                or parsed_origin.path not in ("", "/")
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or parsed_origin.username is not None
+                or parsed_origin.password is not None
+            ):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "ok": False,
+                        "error": "forbidden_origin",
+                        "detail": "Invalid Origin header.",
+                    },
+                )
+                return False
+            orig_host, orig_port = _parse_host_header(parsed_origin.netloc)
+            req_host, req_port = _parse_host_header(self.headers.get("Host", ""))
+            default_port = 443 if parsed_origin.scheme.lower() == "https" else 80
+            eff_orig_port = orig_port if orig_port is not None else default_port
+            eff_req_port = req_port if req_port is not None else default_port
+            if not orig_host or orig_host != req_host or eff_orig_port != eff_req_port:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "ok": False,
+                        "error": "forbidden_origin",
+                        "detail": "Origin header does not match Host.",
+                    },
+                )
+                return False
+
+        return True
 
     def _get_session_from_cookie(self) -> Optional[SessionRecord]:
         raw_cookie = self.headers.get("Cookie", "")
@@ -2351,11 +2790,11 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
 
             while True:
                 with job.condition:
-                    pending = [ev for ev in job.events if ev["seq"] > last_seq]
+                    pending = job.events[last_seq:]
                     done = job.status != "running"
                     if not pending and not done:
                         job.condition.wait(timeout=10.0)
-                        pending = [ev for ev in job.events if ev["seq"] > last_seq]
+                        pending = job.events[last_seq:]
                         done = job.status != "running"
 
                 if not pending and not done:
@@ -2455,10 +2894,12 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                     or None
                 )
                 include_private = _parse_bool_flag(qs.get("include_private", ["0"])[0])
+                refresh = _parse_bool_flag(qs.get("refresh", ["0"])[0])
                 status, payload = self.app.handle_discover(
                     adapter=adapter,
                     path=src_path,
                     include_private=include_private,
+                    refresh=refresh,
                 )
                 self._send_json(status, payload)
                 return
@@ -2490,14 +2931,14 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         except _CLIENT_DISCONNECT_ERRORS as exc:
             logger.debug("Client disconnected during GET %s: %s", path, exc)
             self.close_connection = True
-        except Exception as exc:
+        except Exception:
             logger.exception("Unhandled GET error on %s", path)
             self._send_json(
                 500,
                 {
                     "ok": False,
                     "error": "internal_error",
-                    "detail": f"{type(exc).__name__}: {exc}",
+                    "detail": "Internal server error.",
                 },
             )
 
@@ -2536,14 +2977,10 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                 threading.Thread(target=self.app.stop, daemon=True, name="deadman-shutdown").start()
                 return
 
-            body, err = self._read_json_body()
-            if err is not None:
-                self._send_json(err[0], err[1])
-                return
-            assert body is not None
-
-            # 2. Headless auth login (exempt from session cookie & CSRF)
+            # 2. Headless login (exempt from session/CSRF; enforces JSON + same-origin)
             if path == "/api/auth/login":
+                if not self._check_login_content_type_and_origin():
+                    return
                 if not self.app.login_limiter.allow(self._client_ip()):
                     self._send_json(
                         429,
@@ -2554,10 +2991,21 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                body, err = self._read_json_body()
+                if err is not None:
+                    self._send_json(err[0], err[1])
+                    return
+                assert body is not None
                 status, payload, session = self.app.handle_auth_login(body)
                 extra = [self._cookie_header_for_session(session)] if session is not None else None
                 self._send_json(status, payload, extra_headers=extra)
                 return
+
+            body, err = self._read_json_body()
+            if err is not None:
+                self._send_json(err[0], err[1])
+                return
+            assert body is not None
 
             # 3. External machine keepalive webhook (Bearer token auth, exempt from session/CSRF)
             if path == "/api/webhooks/keepalive":
@@ -2585,19 +3033,28 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
             if session is None:
                 return
 
+            if path == "/api/auth/logout":
+                self.app.sessions.revoke_session(session.session_id)
+                self._send_json(
+                    200,
+                    {"ok": True, "logged_out": True},
+                    extra_headers=[self._clear_session_cookie_header()],
+                )
+                return
+
             status, payload = self.app.dispatch_api_post(path, body)
             self._send_json(status, payload)
         except _CLIENT_DISCONNECT_ERRORS as exc:
             logger.debug("Client disconnected during POST %s: %s", path, exc)
             self.close_connection = True
-        except Exception as exc:
+        except Exception:
             logger.exception("Unhandled POST error on %s", path)
             self._send_json(
                 500,
                 {
                     "ok": False,
                     "error": "internal_error",
-                    "detail": f"{type(exc).__name__}: {exc}",
+                    "detail": "Internal server error.",
                 },
             )
 
@@ -2643,6 +3100,21 @@ class DeadmanWebServer:
         self._state_lock = threading.RLock()
         self._remote_cache_lock = threading.Lock()
         self._remote_cache: Optional[Tuple[float, RemoteRepoSnapshot]] = None
+        self._remote_cache_gen: int = 0
+        self._remote_cache_populated_gen: int = -1
+        self._remote_refresh_inflight: Optional[threading.Event] = None
+        self._tasks_cache_lock = threading.Lock()
+        self._tasks_cache: Optional[
+            Tuple[float, List[Dict[str, Any]], Dict[str, Any]]
+        ] = None
+        self._tasks_cache_gen: int = 0
+        self._tasks_cache_populated_gen: int = -1
+        self._tasks_refresh_inflight: Optional[threading.Event] = None
+        self._discover_cache_lock = threading.Lock()
+        self._discover_cache: Dict[
+            Tuple[str, str, bool], Tuple[float, int, Dict[str, Any]]
+        ] = {}
+        self._discover_cache_gen: int = 0
 
         self.instance_secret: str = secrets.token_urlsafe(32)
         self.sessions = SessionManager()
@@ -2713,89 +3185,255 @@ class DeadmanWebServer:
             return True
         return not is_loopback_host(self.bind_host)
 
+    def _reserved_non_webhook_secret_keys(
+        self, cfg: Optional[DeadmanConfig] = None
+    ) -> frozenset[str]:
+        target = cfg or self.cfg
+        return frozenset(
+            k
+            for k in (
+                target.github.token_secret_key,
+                target.notifications.email.password_secret_key,
+                target.archive.encryption_passphrase_key,
+                target.activity.webhook_keepalive_token_key,
+                target.notifications.astrbot_im.openapi_key_secret,
+                target.web.auth_token_secret_key,
+            )
+            if k
+        )
+
     def ensure_headless_auth_token(self) -> Optional[str]:
-        """Return configured headless auth token, generating one on startup if needed."""
-        if self._explicit_auth_token:
-            return self._explicit_auth_token
-        key = self.cfg.web.auth_token_secret_key
-        stored = self.secret_store.get(key)
-        if stored and stored.strip():
-            return stored.strip()
-        if self.is_headless_auth_required():
-            generated = secrets.token_urlsafe(24)
-            try:
-                self.secret_store.set(key, generated)
-            except Exception:
-                pass
-            self._explicit_auth_token = generated
-            return generated
-        return None
+        """Return configured headless auth token, preferring SecretStore over cached fallback."""
+        with self._state_lock:
+            key = self.cfg.web.auth_token_secret_key
+            stored = self.secret_store.get(key)
+            if stored and stored.strip():
+                cleaned = stored.strip()
+                if self._explicit_auth_token and self._explicit_auth_token != cleaned:
+                    self._explicit_auth_token = None
+                return cleaned
+            if self._explicit_auth_token:
+                return self._explicit_auth_token
+            if self.is_headless_auth_required():
+                generated = secrets.token_urlsafe(24)
+                try:
+                    self.secret_store.set(key, generated)
+                except Exception:
+                    self._explicit_auth_token = generated
+                    return generated
+                if not (self.secret_store.get(key) or "").strip():
+                    self._explicit_auth_token = generated
+                return generated
+            return None
 
     def _invalidate_remote_cache(self) -> None:
         with self._remote_cache_lock:
             self._remote_cache = None
+            self._remote_cache_gen += 1
+
+    def _invalidate_tasks_cache(self) -> None:
+        with self._tasks_cache_lock:
+            self._tasks_cache = None
+            self._tasks_cache_gen += 1
+
+    def _invalidate_discover_cache(self) -> None:
+        with self._discover_cache_lock:
+            self._discover_cache.clear()
+            self._discover_cache_gen += 1
+
+    def _snapshot_github_sync(self) -> Optional[GitHubSyncClient]:
+        ctrl = self.controller
+        if ctrl is None:
+            return None
+        with ctrl._state_lock:
+            return ctrl.github_sync
 
     def _rebuild_controller_for_cfg(self) -> None:
         if self.demo_mode or self.controller is None:
             return
-        self.allowed_hosts = build_allowed_hosts(self.cfg, bind_host=self.bind_host)
-        self.controller.cfg = self.cfg
-        if self.cfg.github.repo.strip():
-            self.controller.github_sync = GitHubSyncClient(
-                self.cfg,
-                secret_store=self.secret_store,
-                transport=self._github_transport,
-            )
-        else:
-            self.controller.github_sync = None
         from astrbot_deadman.core.notifier import NotificationHub
+        from astrbot_deadman.core.popup import create_popup_provider
 
-        self.controller.notifier = NotificationHub.from_config(
-            self.cfg,
-            secret_store=self.secret_store,
-            transport=self._webhook_transport,
-        )
-        self._invalidate_remote_cache()
+        ctrl = self.controller
+        with self._state_lock:
+            with ctrl._state_lock:
+                self.allowed_hosts = build_allowed_hosts(self.cfg, bind_host=self.bind_host)
+                ctrl.cfg = self.cfg
+                if self.cfg.github.repo.strip():
+                    ctrl.github_sync = GitHubSyncClient(
+                        self.cfg,
+                        secret_store=self.secret_store,
+                        transport=self._github_transport,
+                    )
+                else:
+                    ctrl.github_sync = None
+                ctrl.notifier = NotificationHub.from_config(
+                    self.cfg,
+                    secret_store=self.secret_store,
+                    transport=self._webhook_transport,
+                )
+                if hasattr(ctrl, "_build_default_activity_provider"):
+                    ctrl.activity_provider = ctrl._build_default_activity_provider()
+                if self._popup_provider_override is not None:
+                    ctrl.popup_provider = self._popup_provider_override
+                else:
+                    ctrl.popup_provider = create_popup_provider(
+                        notify_cb=None,
+                        check_cancelled=ctrl._is_active_confirm_cancelled,
+                        repo=self.cfg.github.repo,
+                        repo_url=ctrl._repo_url(),
+                    )
+                self._invalidate_remote_cache()
+                self._invalidate_discover_cache()
 
     def _get_remote_snapshot(self, *, refresh: bool = False) -> Optional[RemoteRepoSnapshot]:
-        if self.controller is None or self.controller.github_sync is None:
+        gh = self._snapshot_github_sync()
+        if gh is None:
             return None
-        now = time.monotonic()
-        with self._remote_cache_lock:
-            if not refresh and self._remote_cache is not None:
-                ts, cached = self._remote_cache
-                if (now - ts) < REMOTE_CACHE_TTL_SECONDS:
-                    return cached
-        snap = self.controller.github_sync.inspect_remote()
-        with self._remote_cache_lock:
-            self._remote_cache = (time.monotonic(), snap)
-        return snap
+        min_gen = -1
+        if refresh:
+            with self._remote_cache_lock:
+                self._remote_cache = None
+                self._remote_cache_gen += 1
+                min_gen = self._remote_cache_gen
+        while True:
+            now = time.monotonic()
+            with self._remote_cache_lock:
+                if self._remote_cache is not None:
+                    ts, cached = self._remote_cache
+                    if not refresh and (now - ts) < REMOTE_CACHE_TTL_SECONDS:
+                        return cached
+                    if refresh and self._remote_cache_populated_gen >= min_gen:
+                        return cached
+                if self._remote_refresh_inflight is not None:
+                    wait_ev = self._remote_refresh_inflight
+                    is_leader = False
+                else:
+                    wait_ev = threading.Event()
+                    self._remote_refresh_inflight = wait_ev
+                    start_gen = self._remote_cache_gen
+                    fetch_started_at = now
+                    is_leader = True
+
+            if not is_leader:
+                wait_ev.wait(timeout=30.0)
+                gh = self._snapshot_github_sync()
+                if gh is None:
+                    return None
+                continue
+
+            try:
+                snap = gh.inspect_remote()
+                with self._remote_cache_lock:
+                    if self._remote_cache_gen == start_gen:
+                        self._remote_cache = (fetch_started_at, snap)
+                        self._remote_cache_populated_gen = start_gen
+                return snap
+            finally:
+                with self._remote_cache_lock:
+                    if self._remote_refresh_inflight is wait_ev:
+                        self._remote_refresh_inflight = None
+                    wait_ev.set()
+
+    def _get_tasks_and_autostart(
+        self, *, refresh: bool = False
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Return cached (60s TTL) scheduled tasks and web_autostart inspection results."""
+        min_gen = -1
+        if refresh:
+            with self._tasks_cache_lock:
+                self._tasks_cache = None
+                self._tasks_cache_gen += 1
+                min_gen = self._tasks_cache_gen
+        while True:
+            now = time.monotonic()
+            with self._tasks_cache_lock:
+                if self._tasks_cache is not None:
+                    ts, cached_tasks, cached_web = self._tasks_cache
+                    if not refresh and (now - ts) < TASKS_CACHE_TTL_SECONDS:
+                        return [dict(t) for t in cached_tasks], dict(cached_web)
+                    if refresh and self._tasks_cache_populated_gen >= min_gen:
+                        return [dict(t) for t in cached_tasks], dict(cached_web)
+                if self._tasks_refresh_inflight is not None:
+                    wait_ev = self._tasks_refresh_inflight
+                    is_leader = False
+                else:
+                    wait_ev = threading.Event()
+                    self._tasks_refresh_inflight = wait_ev
+                    start_gen = self._tasks_cache_gen
+                    fetch_started_at = now
+                    is_leader = True
+
+            if not is_leader:
+                wait_ev.wait(timeout=30.0)
+                continue
+
+            try:
+                inspect_ok = True
+                try:
+                    tasks = _normalize_task_entries(self.scheduler_provider.inspect())
+                except Exception as exc:
+                    inspect_ok = False
+                    tasks = [
+                        {
+                            "name": "scheduler",
+                            "state": f"error: {exc}",
+                            "last_run": "",
+                            "next_run": "",
+                        }
+                    ]
+                web_autostart = self._inspect_web_autostart()
+                if inspect_ok:
+                    with self._tasks_cache_lock:
+                        if self._tasks_cache_gen == start_gen:
+                            self._tasks_cache = (
+                                fetch_started_at,
+                                [dict(t) for t in tasks],
+                                dict(web_autostart),
+                            )
+                            self._tasks_cache_populated_gen = start_gen
+                return [dict(t) for t in tasks], dict(web_autostart)
+            finally:
+                with self._tasks_cache_lock:
+                    if self._tasks_refresh_inflight is wait_ev:
+                        self._tasks_refresh_inflight = None
+                    wait_ev.set()
 
     def _serialize_config_with_flags(self) -> Dict[str, Any]:
-        cfg_dict = self.cfg.to_dict()
+        with self._state_lock:
+            cfg = self.cfg
+            cfg_dict = cfg.to_dict()
+        notif_dict = cfg_dict.get("notifications")
+        if isinstance(notif_dict, dict):
+            notif_dict["webhooks"] = _serialize_webhook_targets(
+                notif_dict.get("webhooks") or (),
+                self.secret_store.get,
+            )
+            notif_dict["post_release_contacts"] = _serialize_webhook_targets(
+                notif_dict.get("post_release_contacts") or (),
+                self.secret_store.get,
+            )
         detected_proxy = detect_system_proxy()
         try:
-            effective_proxy = resolve_github_proxy(
-                self.cfg.github.proxy_mode, self.cfg.github.proxy_url
-            )
+            effective_proxy = resolve_github_proxy(cfg.github.proxy_mode, cfg.github.proxy_url)
         except ValueError:
             effective_proxy = ""
         has_flags = {
-            "has_github_pat": bool(self.secret_store.exists(self.cfg.github.token_secret_key)),
+            "has_github_pat": bool(self.secret_store.exists(cfg.github.token_secret_key)),
             "has_smtp_password": bool(
-                self.secret_store.exists(self.cfg.notifications.email.password_secret_key)
+                self.secret_store.exists(cfg.notifications.email.password_secret_key)
             ),
             "has_archive_passphrase": bool(
-                self.secret_store.exists(self.cfg.archive.encryption_passphrase_key)
+                self.secret_store.exists(cfg.archive.encryption_passphrase_key)
             ),
             "has_webhook_keepalive_token": bool(
-                self.secret_store.exists(self.cfg.activity.webhook_keepalive_token_key)
+                self.secret_store.exists(cfg.activity.webhook_keepalive_token_key)
             ),
             "has_astrbot_openapi_key": bool(
-                self.secret_store.exists(self.cfg.notifications.astrbot_im.openapi_key_secret)
+                self.secret_store.exists(cfg.notifications.astrbot_im.openapi_key_secret)
             ),
             "has_console_auth_token": bool(
-                self.secret_store.exists(self.cfg.web.auth_token_secret_key)
+                self.secret_store.exists(cfg.web.auth_token_secret_key)
             ),
         }
         cfg_dict.update(has_flags)
@@ -2804,13 +3442,16 @@ class DeadmanWebServer:
         return cfg_dict
 
     def _read_message_state(self, *, refresh: bool = False) -> Dict[str, Any]:
-        local_msg_path = self.cfg.resolve_path(self.cfg.state_dir) / "MESSAGE.md"
-        if refresh and self.controller is not None and self.controller.github_sync is not None:
+        with self._state_lock:
+            cfg = self.cfg
+        local_msg_path = cfg.resolve_path(cfg.state_dir) / "MESSAGE.md"
+        gh = self._snapshot_github_sync()
+        if refresh and gh is not None:
             try:
-                tok, _src = self.controller.github_sync.resolve_token()
-                repo = validate_repo_slug(self.cfg.github.repo)
-                content, _sha, status, _detail = (
-                    self.controller.github_sync._fetch_repo_file_content(repo, "MESSAGE.md", tok)
+                tok, _src = gh.resolve_token()
+                repo = validate_repo_slug(cfg.github.repo)
+                content, _sha, status, _detail = gh._fetch_repo_file_content(
+                    repo, "MESSAGE.md", tok
                 )
                 if status == 200 and content is not None:
                     return {"text": content, "source": "remote"}
@@ -2823,7 +3464,7 @@ class DeadmanWebServer:
                 pass
         default_msg = (
             DEFAULT_MESSAGE_EN
-            if str(self.cfg.profile.language).lower().startswith("en")
+            if str(cfg.profile.language).lower().startswith("en")
             else DEFAULT_MESSAGE_ZH
         )
         return {"text": default_msg, "source": "default"}
@@ -2894,20 +3535,11 @@ class DeadmanWebServer:
             )
 
         assert self.controller is not None
-        status_raw = self.controller.get_status(include_remote=False)
-        try:
-            _winner, signals = self.controller._probe_activity()
-            signal_dicts = [
-                {
-                    "source": s.source,
-                    "healthy": s.healthy,
-                    "idle_seconds": s.idle_seconds,
-                    "detail": s.detail,
-                }
-                for s in signals
-            ]
-        except Exception:
-            signal_dicts = []
+        status_raw = self.controller.get_status(
+            include_remote=False,
+            include_live_activity=True,
+        )
+        signal_dicts = list(status_raw.get("activity_signals") or [])
 
         last_backup_utc = status_raw["backup"]["last_backup_sync_utc"]
         next_backup_due_utc: Optional[str] = None
@@ -2996,14 +3628,7 @@ class DeadmanWebServer:
         )
         needs_onboarding = (not self.cfg.github.repo.strip()) or source_missing
 
-        try:
-            tasks = _normalize_task_entries(self.scheduler_provider.inspect())
-        except Exception as exc:
-            tasks = [
-                {"name": "scheduler", "state": f"error: {exc}", "last_run": "", "next_run": ""}
-            ]
-
-        web_autostart = self._inspect_web_autostart()
+        tasks, web_autostart = self._get_tasks_and_autostart(refresh=refresh)
 
         return {
             "ok": True,
@@ -3028,12 +3653,40 @@ class DeadmanWebServer:
             "active_job": self.jobs.active_job_summary(),
         }
 
+    def _normalize_discover_cache_key(
+        self,
+        adapter: Optional[str],
+        path: Optional[str],
+        include_private: bool,
+    ) -> Tuple[str, str, bool]:
+        with self._state_lock:
+            cfg = self.cfg
+            chosen = (adapter or cfg.archive.adapter or "astrbot").strip().lower()
+            raw_path = (path or "").strip()
+            if not raw_path:
+                raw_path = (
+                    cfg.archive.astrbot.data_dir.strip()
+                    if chosen == "astrbot"
+                    else cfg.archive.folder.source_dir.strip()
+                )
+            if raw_path:
+                try:
+                    norm_path = str(cfg.resolve_path(raw_path))
+                except OSError:
+                    norm_path = raw_path
+                if os.name == "nt":
+                    norm_path = norm_path.lower()
+            else:
+                norm_path = ""
+        return (chosen, norm_path, bool(include_private))
+
     def handle_discover(
         self,
         *,
         adapter: Optional[str] = None,
         path: Optional[str] = None,
         include_private: bool = False,
+        refresh: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
         if self.demo is not None:
             chosen = (adapter or self.demo.cfg.archive.adapter or "astrbot").strip().lower()
@@ -3048,20 +3701,52 @@ class DeadmanWebServer:
                 include_private=include_private,
             )
 
+        cache_key = self._normalize_discover_cache_key(adapter, path, include_private)
+        now = time.monotonic()
+        with self._discover_cache_lock:
+            if refresh:
+                self._discover_cache.pop(cache_key, None)
+            else:
+                cached_entry = self._discover_cache.get(cache_key)
+                if cached_entry is not None:
+                    ts, cached_status, cached_payload = cached_entry
+                    if (now - ts) < DISCOVER_CACHE_TTL_SECONDS:
+                        return cached_status, copy.deepcopy(cached_payload)
+                    self._discover_cache.pop(cache_key, None)
+            start_gen = self._discover_cache_gen
+            fetch_ts = now
+
+        with self._state_lock:
+            cfg_snap = self.cfg
         try:
             candidates, summary = discover_source(
-                self.cfg,
+                cfg_snap,
                 adapter_id=adapter,
                 path_override=path,
                 include_private_chats=include_private,
             )
         except ValueError as exc:
             return 400, {"ok": False, "error": "invalid_adapter", "detail": str(exc)}
-        return 200, {
+        payload: Dict[str, Any] = {
             "ok": True,
             "candidates": candidates,
             "discovery": summary.to_dict(),
         }
+        with self._discover_cache_lock:
+            if self._discover_cache_gen == start_gen:
+                cutoff = time.monotonic() - DISCOVER_CACHE_TTL_SECONDS
+                expired_keys = [
+                    k
+                    for k, (entry_ts, _st, _pl) in self._discover_cache.items()
+                    if entry_ts <= cutoff
+                ]
+                for k in expired_keys:
+                    self._discover_cache.pop(k, None)
+                while len(self._discover_cache) >= DISCOVER_CACHE_MAX_ENTRIES:
+                    oldest_k = next(iter(self._discover_cache))
+                    self._discover_cache.pop(oldest_k, None)
+                self._discover_cache[cache_key] = (fetch_ts, 200, copy.deepcopy(payload))
+        return 200, payload
 
     def handle_auth_login(
         self,
@@ -3196,7 +3881,7 @@ class DeadmanWebServer:
             return self._handle_post_test_notify()
         if path == "/api/action/test-github":
             return self._handle_post_test_github(body)
-        if path == "/api/webhook/test":
+        if path in ("/api/webhook/test", "/api/webhooks/test"):
             return self._handle_post_webhook_test(body)
         if path == "/api/workflow/enable":
             return self._handle_post_workflow_enable(body)
@@ -3235,31 +3920,24 @@ class DeadmanWebServer:
         include_private = (
             raw_inc if isinstance(raw_inc, bool) else _parse_bool_flag(str(raw_inc))
         )
+        raw_ref = body.get("refresh", False)
+        refresh = raw_ref if isinstance(raw_ref, bool) else _parse_bool_flag(str(raw_ref))
         return self.handle_discover(
             adapter=adapter,
             path=src_path,
             include_private=include_private,
+            refresh=refresh,
         )
 
     def _handle_post_config(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         sync_cloud = bool(body.get("sync_cloud", False))
 
-        # Extract optional secret updates before merging config so raw secrets never hit JSON.
-        secret_updates: Dict[str, str] = {}
+        raw_secrets_in: Dict[str, str] = {}
         raw_secrets = body.get("secrets")
         if isinstance(raw_secrets, Mapping):
             for k, v in raw_secrets.items():
                 if isinstance(v, str) and v.strip():
-                    secret_updates[str(k)] = v.strip()
-        for top_key, cfg_secret_key in (
-            ("smtp_password", self.cfg.notifications.email.password_secret_key),
-            ("webhook_keepalive_token", self.cfg.activity.webhook_keepalive_token_key),
-            ("astrbot_openapi_key", self.cfg.notifications.astrbot_im.openapi_key_secret),
-            ("console_auth_token", self.cfg.web.auth_token_secret_key),
-        ):
-            val = body.get(top_key)
-            if isinstance(val, str) and val.strip():
-                secret_updates[cfg_secret_key] = val.strip()
+                    raw_secrets_in[str(k)] = v.strip()
 
         clean_patch = {k: v for k, v in body.items() if k not in COMPUTED_CONFIG_KEYS}
         if isinstance(clean_patch.get("config"), Mapping):
@@ -3267,74 +3945,159 @@ class DeadmanWebServer:
                 k: v for k, v in clean_patch["config"].items() if k not in COMPUTED_CONFIG_KEYS
             }
 
-        target_cfg = self.demo.cfg if self.demo is not None else self.cfg
-        merged_dict = _deep_merge_dict(
-            target_cfg.to_dict(),
-            clean_patch,
-            replace_paths=_CONFIG_REPLACE_PATHS,
-        )
-        try:
-            new_cfg = DeadmanConfig.from_dict(merged_dict, base_dir=target_cfg.base_dir)
-            new_cfg.validate()
-        except ConfigValidationError as exc:
-            return 400, {"ok": False, "error": "validation_error", "detail": str(exc)}
-
         if self.demo is not None:
-            new_cfg.profile.demo_mode = True
-            self.demo.cfg = new_cfg
-            self.demo.sync_language_defaults()
-            self.cfg = new_cfg
+            with self._state_lock:
+                with self.demo._lock:
+                    old_url_keys = _collect_existing_webhook_url_keys(self.demo.cfg)
+                    merged_dict = _deep_merge_dict(
+                        self.demo.cfg.to_dict(),
+                        clean_patch,
+                        replace_paths=_CONFIG_REPLACE_PATHS,
+                    )
+                    webhook_url_writes, active_url_keys = _prepare_webhook_targets_for_save(
+                        merged_dict,
+                        self.demo.cfg,
+                        self._reserved_non_webhook_secret_keys(self.demo.cfg),
+                    )
+                    try:
+                        new_cfg = DeadmanConfig.from_dict(
+                            merged_dict, base_dir=self.demo.cfg.base_dir
+                        )
+                        new_cfg.validate()
+                    except ConfigValidationError as exc:
+                        return 400, {
+                            "ok": False,
+                            "error": "validation_error",
+                            "detail": str(exc),
+                        }
+
+                    for wk, wv in webhook_url_writes.items():
+                        self.demo._webhook_urls[wk] = wv
+                    for orphan_key in old_url_keys - active_url_keys:
+                        if orphan_key.startswith(WEBHOOK_URL_SECRET_PREFIX):
+                            self.demo._webhook_urls.pop(orphan_key, None)
+                    new_cfg.profile.demo_mode = True
+                    self.demo.cfg = new_cfg
+                    self.demo.sync_language_defaults()
+                    self.cfg = new_cfg
+                    demo_cfg_out = self.demo.bootstrap_payload("", None)["config"]
+                    demo_detail = self.demo.tr(
+                        "演示模式：配置仅在内存中更新（未写入磁盘）。",
+                        "Demo mode: config updated in memory only.",
+                    )
             return 200, {
                 "ok": True,
                 "demo_mode": True,
-                "config": self.demo.bootstrap_payload("", None)["config"],
+                "config": demo_cfg_out,
                 "cloud_synced": False,
-                "cloud_detail": self.demo.tr(
-                    "演示模式：配置仅在内存中更新（未写入磁盘）。",
-                    "Demo mode: config updated in memory only.",
-                ),
+                "cloud_detail": demo_detail,
             }
 
-        for sec_key, sec_val in secret_updates.items():
-            self.secret_store.set(sec_key, sec_val)
+        gh_for_sync: Optional[GitHubSyncClient] = None
+        hb_for_sync: Optional[HeartbeatState] = None
+        wf_yaml_for_sync: Optional[str] = None
 
-        old_interval = self.cfg.timing.cloud_check_interval_hours
-        old_lang = self.cfg.profile.language
-        self.cfg = new_cfg
-        if self.config_path is not None:
-            save_config(self.cfg, self.config_path, validate=True)
-        self._rebuild_controller_for_cfg()
+        with self._state_lock:
+            ctrl = self.controller
+            lock_ctx = ctrl._state_lock if ctrl is not None else self._state_lock
+            with lock_ctx:
+                old_url_keys = _collect_existing_webhook_url_keys(self.cfg)
+                reserved_keys = self._reserved_non_webhook_secret_keys(self.cfg)
+                merged_dict = _deep_merge_dict(
+                    self.cfg.to_dict(),
+                    clean_patch,
+                    replace_paths=_CONFIG_REPLACE_PATHS,
+                )
+                webhook_url_writes, active_url_keys = _prepare_webhook_targets_for_save(
+                    merged_dict,
+                    self.cfg,
+                    reserved_keys,
+                )
+                try:
+                    new_cfg = DeadmanConfig.from_dict(merged_dict, base_dir=self.cfg.base_dir)
+                    new_cfg.validate()
+                except ConfigValidationError as exc:
+                    return 400, {"ok": False, "error": "validation_error", "detail": str(exc)}
+
+                secret_updates: Dict[str, str] = dict(raw_secrets_in)
+                for top_key, cfg_secret_key in (
+                    ("smtp_password", new_cfg.notifications.email.password_secret_key),
+                    ("webhook_keepalive_token", new_cfg.activity.webhook_keepalive_token_key),
+                    ("astrbot_openapi_key", new_cfg.notifications.astrbot_im.openapi_key_secret),
+                    ("console_auth_token", new_cfg.web.auth_token_secret_key),
+                ):
+                    val = body.get(top_key)
+                    if isinstance(val, str) and val.strip():
+                        secret_updates[cfg_secret_key] = val.strip()
+
+                auth_key_old = self.cfg.web.auth_token_secret_key
+                auth_key_new = new_cfg.web.auth_token_secret_key
+                prev_auth_token = (
+                    (self.secret_store.get(auth_key_old) or "").strip()
+                    or self._explicit_auth_token
+                )
+
+                for sec_key, sec_val in secret_updates.items():
+                    self.secret_store.set(sec_key, sec_val)
+                for wh_key, wh_url in webhook_url_writes.items():
+                    self.secret_store.set(wh_key, wh_url)
+                for orphan_key in old_url_keys - active_url_keys:
+                    if orphan_key.startswith(WEBHOOK_URL_SECRET_PREFIX):
+                        try:
+                            self.secret_store.delete(orphan_key)
+                        except Exception:
+                            pass
+
+                rotated_auth = secret_updates.get(auth_key_new) or secret_updates.get(auth_key_old)
+                if rotated_auth is not None:
+                    self._explicit_auth_token = None
+                    if prev_auth_token is None or not hmac.compare_digest(
+                        prev_auth_token, rotated_auth
+                    ):
+                        self.sessions.revoke_all()
+
+                old_interval = self.cfg.timing.cloud_check_interval_hours
+                old_lang = self.cfg.profile.language
+                self.cfg = new_cfg
+                if self.config_path is not None:
+                    save_config(self.cfg, self.config_path, validate=True)
+                self._rebuild_controller_for_cfg()
+                self._invalidate_discover_cache()
+
+                if sync_cloud and ctrl is not None and ctrl.github_sync is not None:
+                    gh_for_sync = ctrl.github_sync
+                    state = ctrl.state_store.load()
+                    now_iso = format_utc_datetime(utc_now()) or ""
+                    hb_for_sync = ctrl._build_heartbeat_state(
+                        state, now_iso=now_iso, updated_by="web_config_sync"
+                    )
+                    if (
+                        self.cfg.timing.cloud_check_interval_hours != old_interval
+                        or self.cfg.profile.language != old_lang
+                    ):
+                        wf_lang = "en" if self.cfg.profile.language == "en" else "zh"
+                        wf_name = (
+                            f"{self.cfg.profile.brand_name} Cloud Watchdog"
+                            if wf_lang == "en"
+                            else f"{self.cfg.profile.brand_name} 云端看门狗"
+                        )
+                        wf_yaml_for_sync = render_deadman_workflow(
+                            workflow_name=wf_name,
+                            interval_hours=self.cfg.timing.cloud_check_interval_hours,
+                            lang=wf_lang,
+                        )
 
         cloud_synced = False
         cloud_detail = ""
-        if sync_cloud and self.controller is not None and self.controller.github_sync is not None:
-            state = self.controller.state_store.load()
-            now_iso = format_utc_datetime(utc_now()) or ""
-            hb = self.controller._build_heartbeat_state(
-                state, now_iso=now_iso, updated_by="web_config_sync"
-            )
-            hb_res = self.controller.github_sync.push_heartbeat(
-                hb, commit_message="chore(deadman): sync config thresholds [skip ci]"
+        if sync_cloud and gh_for_sync is not None and hb_for_sync is not None:
+            hb_res = gh_for_sync.push_heartbeat(
+                hb_for_sync, commit_message="chore(deadman): sync config thresholds [skip ci]"
             )
             cloud_synced = hb_res.ok
             cloud_detail = hb_res.detail
-            if hb_res.ok and (
-                self.cfg.timing.cloud_check_interval_hours != old_interval
-                or self.cfg.profile.language != old_lang
-            ):
-                wf_lang = "en" if self.cfg.profile.language == "en" else "zh"
-                wf_name = (
-                    f"{self.cfg.profile.brand_name} Cloud Watchdog"
-                    if wf_lang == "en"
-                    else f"{self.cfg.profile.brand_name} 云端看门狗"
-                )
-                wf_yaml = render_deadman_workflow(
-                    workflow_name=wf_name,
-                    interval_hours=self.cfg.timing.cloud_check_interval_hours,
-                    lang=wf_lang,
-                )
-                wf_res = self.controller.github_sync.bootstrap_private_repo(
-                    {".github/workflows/deadman-watch.yml": wf_yaml},
+            if hb_res.ok and wf_yaml_for_sync is not None:
+                wf_res = gh_for_sync.bootstrap_private_repo(
+                    {".github/workflows/deadman-watch.yml": wf_yaml_for_sync},
                     commit_message="chore(deadman): update cloud watchdog schedule [skip ci]",
                 )
                 if not wf_res.ok:
@@ -3379,9 +4142,10 @@ class DeadmanWebServer:
 
         pushed = False
         detail = "Saved locally."
-        if push_to_repo and self.controller is not None and self.controller.github_sync is not None:
+        gh = self._snapshot_github_sync()
+        if push_to_repo and gh is not None:
             readme = render_vault_readme(self.cfg, text)
-            res = self.controller.github_sync.bootstrap_private_repo(
+            res = gh.bootstrap_private_repo(
                 {"MESSAGE.md": text, "README.md": readme},
                 commit_message="chore(deadman): update owner message [skip ci]",
             )
@@ -3455,8 +4219,8 @@ class DeadmanWebServer:
         repo_dict: Optional[Dict[str, Any]] = None
         pat_expiry_dict: Optional[Dict[str, Any]] = None
 
-        if self.controller is not None and self.controller.github_sync is not None:
-            gh = self.controller.github_sync
+        gh = self._snapshot_github_sync()
+        if gh is not None:
             if sync_release:
                 res = gh.set_actions_secret(SECRET_RELEASE_TOKEN, active_token)
                 synced[SECRET_RELEASE_TOKEN] = res.to_dict()
@@ -3821,9 +4585,35 @@ class DeadmanWebServer:
             return 200, {"ok": True, "demo_mode": True, "result": res.to_dict(), **res.to_dict()}
 
         raw_url = str(wh.get("url") or "").strip()
+        if _is_masked_webhook_url(raw_url):
+            raw_url = ""
         raw_secret = str(wh.get("secret") or "").strip()
         url_secret_key = str(wh.get("url_secret_key") or "").strip()
         secret_key = str(wh.get("secret_key") or "").strip()
+
+        with self._state_lock:
+            cfg = self.cfg
+            reserved_keys = self._reserved_non_webhook_secret_keys(cfg)
+            configured_url_keys = _collect_existing_webhook_url_keys(cfg)
+            configured_secret_keys = {
+                (t.secret_key or "").strip()
+                for t in (
+                    *cfg.notifications.webhooks,
+                    *cfg.notifications.post_release_contacts,
+                )
+                if (t.secret_key or "").strip()
+            }
+
+        if url_secret_key and (
+            not _is_valid_secret_key(url_secret_key)
+            or (url_secret_key in reserved_keys and url_secret_key not in configured_url_keys)
+        ):
+            url_secret_key = ""
+        if secret_key and (
+            not _is_valid_secret_key(secret_key)
+            or (secret_key in reserved_keys and secret_key not in configured_secret_keys)
+        ):
+            secret_key = ""
 
         def _url_provider() -> Optional[str]:
             return self.secret_store.get(url_secret_key) if url_secret_key else None
@@ -3887,7 +4677,8 @@ class DeadmanWebServer:
                 ),
             }
 
-        if self.controller is None or self.controller.github_sync is None:
+        gh = self._snapshot_github_sync()
+        if gh is None:
             return 400, {
                 "ok": False,
                 "error": "repo_not_configured",
@@ -3895,7 +4686,7 @@ class DeadmanWebServer:
             }
 
         wf_name = str(body.get("workflow_filename") or "").strip() or None
-        res = self.controller.github_sync.enable_workflow(workflow_filename=wf_name)
+        res = gh.enable_workflow(workflow_filename=wf_name)
         self._invalidate_remote_cache()
         if not res.ok:
             status = (
@@ -3941,7 +4732,7 @@ class DeadmanWebServer:
                     done_detail = "演示模式：模拟备份同步已完成，7/7 项零泄露审计通过。"
                 for stage, msg in steps:
                     job.append_event("log", {"stage": stage, "message": msg})
-                    time.sleep(0.05)
+                    time.sleep(DEMO_SSE_STEP_DELAY_SECONDS)
                 demo_backend.last_backup_dt = utc_now()
                 return {
                     "ok": True,
@@ -4054,7 +4845,7 @@ class DeadmanWebServer:
             }
 
         if not local_only_ok:
-            if self.controller.github_sync is None:
+            if self._snapshot_github_sync() is None:
                 return 400, {
                     "ok": False,
                     "error": "repo_not_configured",
@@ -4274,6 +5065,7 @@ class DeadmanWebServer:
             fn_name = "install_web_autostart" if install else "uninstall_web_autostart"
             web_fn = getattr(self.scheduler_provider, fn_name, None)
             if not callable(web_fn):
+                self._invalidate_tasks_cache()
                 tasks = _normalize_task_entries(self.scheduler_provider.inspect())
                 web_autostart = self._inspect_web_autostart()
                 msg = "Web console autostart is not supported by the active scheduler provider."
@@ -4295,6 +5087,7 @@ class DeadmanWebServer:
             else:
                 ok, detail = self.scheduler_provider.uninstall(sched_cfg)
 
+        self._invalidate_tasks_cache()
         tasks = _normalize_task_entries(self.scheduler_provider.inspect())
         web_autostart = self._inspect_web_autostart()
         payload: Dict[str, Any] = {

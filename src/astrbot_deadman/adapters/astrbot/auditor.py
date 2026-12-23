@@ -37,12 +37,15 @@ never re-leak raw credentials, owner IDs, or denylist terms.
 
 from __future__ import annotations
 
+import base64
+import codecs
 import hashlib
 import hmac
 import json
 import re
 import shutil
 import sqlite3
+import struct
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -60,7 +63,7 @@ from typing import (
     Tuple,
     Union,
 )
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from astrbot_deadman.adapters.astrbot.umo import (
     extract_sender_id_from_umo,
@@ -69,6 +72,7 @@ from astrbot_deadman.adapters.astrbot.umo import (
     is_private_whitelisted,
     parse_umo,
 )
+from astrbot_deadman.adapters.base import detect_text_encoding
 from astrbot_deadman.core.models import (
     PRIVATE_CHAT_POLICIES,
     AuditGateResult,
@@ -440,10 +444,146 @@ _RAW_WEBHOOK_KEY_BYTES_RE = re.compile(
     rb"(?i)webhook[^\s\"']{0,80}[?&](?:key|token|access_token|secret)=[A-Za-z0-9_-]{16,}"
 )
 _RAW_TG_TOKEN_PREFILTER_RE = re.compile(rb"[0-9]{8,10}:[A-Za-z0-9_-]{35}")
+_RAW_TG_TOKEN_U16LE_RE = re.compile(
+    rb"(?:[0-9]\x00){8,10}:\x00(?:[A-Za-z0-9_-]\x00){35}"
+)
+_RAW_TG_TOKEN_U16BE_RE = re.compile(
+    rb"(?:\x00[0-9]){8,10}\x00:(?:\x00[A-Za-z0-9_-]){35}"
+)
+_RAW_SECRET_BYTE_TRIGGERS_U16LE: Tuple[Tuple[bytes, Tuple[str, ...]], ...] = tuple(
+    (tb.decode("ascii").encode("utf-16le"), rids) for tb, rids in _RAW_SECRET_BYTE_TRIGGERS
+)
+_RAW_SECRET_BYTE_TRIGGERS_U16BE: Tuple[Tuple[bytes, Tuple[str, ...]], ...] = tuple(
+    (tb.decode("ascii").encode("utf-16be"), rids) for tb, rids in _RAW_SECRET_BYTE_TRIGGERS
+)
+_RAW_HOME_PATH_UTF8_TRIGGERS: Tuple[bytes, ...] = (b"users\\", b"users/", b"/home/")
+_RAW_HOME_PATH_U16LE_TRIGGERS: Tuple[bytes, ...] = (
+    "users\\".encode("utf-16le"),
+    "users/".encode("utf-16le"),
+    "/home/".encode("utf-16le"),
+)
+_RAW_HOME_PATH_U16BE_TRIGGERS: Tuple[bytes, ...] = (
+    "users\\".encode("utf-16be"),
+    "users/".encode("utf-16be"),
+    "/home/".encode("utf-16be"),
+)
+_PCT_HEX_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _RAW_WEBCHAT_MARKERS: Tuple[bytes, ...] = (b"webchat!", b"WEBCHAT!", b"WebChat!")
+_RAW_WEBCHAT_MARKERS_U16LE: Tuple[bytes, ...] = tuple(
+    m.decode("ascii").encode("utf-16le") for m in _RAW_WEBCHAT_MARKERS
+)
+_RAW_WEBCHAT_MARKERS_U16BE: Tuple[bytes, ...] = tuple(
+    m.decode("ascii").encode("utf-16be") for m in _RAW_WEBCHAT_MARKERS
+)
+_RAW_UMO_MARKERS_U16LE: Tuple[bytes, ...] = (
+    "FriendMessage".encode("utf-16le"),
+    "OtherMessage".encode("utf-16le"),
+)
+_RAW_UMO_MARKERS_U16BE: Tuple[bytes, ...] = (
+    "FriendMessage".encode("utf-16be"),
+    "OtherMessage".encode("utf-16be"),
+)
 _RAW_UMO_CONT_BYTES: FrozenSet[int] = frozenset(
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.-"
 )
+
+
+def _ascii_clean_binary_snippet(raw_slice: bytes, encoding: str) -> str:
+    """Decode raw binary slice, turning non-ASCII/control chars into spaces for regex ``\\b``."""
+    if encoding in ("utf-16le", "utf-16be"):
+        raw_slice = raw_slice[: len(raw_slice) & ~1]
+    decoded = raw_slice.decode(encoding, errors="replace")
+    return "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in decoded)
+
+
+def _invariant_b64_needles(raw_text: str) -> Tuple[str, ...]:
+    """Return alignment-invariant Base64/URL-safe Base64 substrings for ``raw_text``.
+
+    By comparing ``b64encode(0x00*pad + raw + 0x00)`` against
+    ``b64encode(0xff*pad + raw + 0xff)`` for ``pad in (0, 1, 2)``, every returned
+    substring is guaranteed to appear regardless of arbitrary surrounding bytes.
+    """
+    raw = raw_text.encode("utf-8")
+    if len(raw) < 8:
+        return ()
+    out: List[str] = []
+    seen: Set[str] = set()
+    for encoder in (base64.b64encode, base64.urlsafe_b64encode):
+        for pad in (0, 1, 2):
+            a = encoder(b"\x00" * pad + raw + b"\x00").decode("ascii")
+            b = encoder(b"\xff" * pad + raw + b"\xff").decode("ascii")
+            start = 0
+            n = min(len(a), len(b))
+            while start < n and a[start] != b[start]:
+                start += 1
+            end = start
+            while end < n and a[end] == b[end]:
+                end += 1
+            sub = a[start:end]
+            if len(sub) >= 8 and sub not in seen:
+                seen.add(sub)
+                out.append(sub)
+    return tuple(out)
+
+
+def _is_abconf_member(norm_path: str) -> bool:
+    lower = norm_path.lower()
+    if not lower.endswith(".json"):
+        return False
+    return lower.startswith("directories/config/abconf_") or lower.startswith("config/abconf_")
+
+
+def _iter_sqlite_freelist_pages(db_path: Path) -> List[bytes]:
+    """Read raw SQLite freelist trunk & leaf page bytes directly from the DB header."""
+    pages: List[bytes] = []
+    try:
+        file_size = db_path.stat().st_size
+        if file_size < 100:
+            return pages
+        with db_path.open("rb") as fh:
+            header = fh.read(100)
+            if not header.startswith(SQLITE_MAGIC):
+                return pages
+            raw_psize = struct.unpack(">H", header[16:18])[0]
+            page_size = 65536 if raw_psize == 1 else raw_psize
+            if page_size < 512 or page_size > 65536:
+                return pages
+            trunk_pg = struct.unpack(">I", header[32:36])[0]
+            freelist_total = struct.unpack(">I", header[36:40])[0]
+            if trunk_pg == 0 or freelist_total == 0:
+                return pages
+            max_pages = min(freelist_total + 4, 4096)
+            visited: Set[int] = set()
+            while trunk_pg > 0 and trunk_pg not in visited and len(pages) < max_pages:
+                visited.add(trunk_pg)
+                offset = (trunk_pg - 1) * page_size
+                if offset < 0 or offset + page_size > file_size:
+                    break
+                fh.seek(offset)
+                trunk_data = fh.read(page_size)
+                if len(trunk_data) < 8:
+                    break
+                pages.append(trunk_data)
+                next_trunk, leaf_cnt = struct.unpack(">II", trunk_data[:8])
+                max_leaves = min(leaf_cnt, (len(trunk_data) - 8) // 4)
+                for idx in range(max_leaves):
+                    if len(pages) >= max_pages:
+                        break
+                    leaf_pg = struct.unpack(">I", trunk_data[8 + idx * 4 : 12 + idx * 4])[0]
+                    if leaf_pg <= 0 or leaf_pg in visited:
+                        continue
+                    visited.add(leaf_pg)
+                    leaf_off = (leaf_pg - 1) * page_size
+                    if leaf_off < 0 or leaf_off + page_size > file_size:
+                        continue
+                    fh.seek(leaf_off)
+                    leaf_data = fh.read(page_size)
+                    if leaf_data:
+                        pages.append(leaf_data)
+                trunk_pg = next_trunk
+    except OSError:
+        return pages
+    return pages
 _SQLITE_SERIAL_FIXED_LENS: Tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 8, 0, 0)
 
 
@@ -792,15 +932,17 @@ def _is_code_member(norm_path: str) -> bool:
     return suffix in CODE_EXTENSIONS
 
 
-def _looks_like_text(sample_bytes: bytes, norm_path: str) -> bool:
+def _detect_text_encoding(sample_bytes: bytes, norm_path: str) -> Optional[str]:
     if sample_bytes.startswith(SQLITE_MAGIC):
-        return False
+        return None
     suffix = Path(norm_path).suffix.lower()
-    if b"\x00" in sample_bytes:
-        return False
     if suffix in BINARY_MEDIA_EXTENSIONS:
-        return False
-    return True
+        return None
+    return detect_text_encoding(sample_bytes)
+
+
+def _looks_like_text(sample_bytes: bytes, norm_path: str) -> bool:
+    return _detect_text_encoding(sample_bytes, norm_path) is not None
 
 
 def _quote_sqlite_ident(name: str) -> str:
@@ -866,9 +1008,11 @@ class AuditContext:
     webchat_cids: Set[str] = field(default_factory=set)
     private_only_session_ids: Set[str] = field(default_factory=set)
     private_chat_policy: PrivateChatPolicy = "strip_all"
+    platform_types: Dict[str, str] = field(default_factory=dict)
     retained_private_umos: Set[str] = field(default_factory=set)
     retained_private_session_ids: Set[str] = field(default_factory=set)
     retained_webchat_cids: Set[str] = field(default_factory=set)
+    retained_private_pairs: Set[Tuple[str, str]] = field(default_factory=set)
     harvested_secrets: Set[str] = field(default_factory=set)
     relay_hosts: Set[str] = field(default_factory=set)
     os_usernames: Set[str] = field(default_factory=set)
@@ -876,6 +1020,7 @@ class AuditContext:
     custom_denylist: List[str] = field(default_factory=list)
     whitelisted_group_ids: Set[str] = field(default_factory=set)
     require_manifest: bool = True
+    _explicit_bare_retained_sids: Set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.private_chat_policy not in PRIVATE_CHAT_POLICIES:
@@ -892,43 +1037,73 @@ class AuditContext:
         self.private_only_session_ids = {
             str(x).strip() for x in self.private_only_session_ids if str(x).strip()
         }
+        self.platform_types = {
+            str(k).strip(): str(v).strip()
+            for k, v in (self.platform_types or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         self.retained_private_umos = {
             str(x).strip() for x in self.retained_private_umos if str(x).strip()
         }
-        self.retained_private_session_ids = {
+        caller_sids = {
             str(x).strip() for x in self.retained_private_session_ids if str(x).strip()
         }
+        self.retained_private_session_ids = set(caller_sids)
         self.retained_webchat_cids = {
             str(x).strip() for x in self.retained_webchat_cids if str(x).strip()
         }
-        # Derive session/sender/webchat CIDs from retained_private_umos automatically.
+        self.retained_private_pairs = {
+            (str(pid).strip(), str(sid).strip())
+            for pid, sid in self.retained_private_pairs
+            if str(pid).strip() and str(sid).strip()
+        }
+        # Derive platform-scoped (platform_id, session_id) pairs from retained_private_umos.
         for umo in list(self.retained_private_umos):
             parsed = parse_umo(umo)
             if parsed is not None:
+                self.retained_private_pairs.add((parsed.platform_id, parsed.session_id))
                 self.retained_private_session_ids.add(parsed.session_id)
                 if parsed.is_webchat:
                     wc_cid = extract_webchat_cid(parsed)
                     if wc_cid:
                         self.retained_webchat_cids.add(wc_cid)
                         self.retained_private_session_ids.add(wc_cid)
+                        self.retained_private_pairs.add(("webchat", wc_cid))
                 else:
-                    sender = extract_sender_id_from_umo(parsed)
+                    sender = extract_sender_id_from_umo(
+                        parsed, platform_types=self.platform_types
+                    )
                     if sender:
                         self.retained_private_session_ids.add(sender)
+                        self.retained_private_pairs.add((parsed.platform_id, sender))
             elif umo.startswith("webchat!"):
                 self.retained_private_session_ids.add(umo)
+                self.retained_private_pairs.add(("webchat", umo))
                 wc_cid = extract_webchat_cid(umo)
                 if wc_cid:
                     self.retained_webchat_cids.add(wc_cid)
                     self.retained_private_session_ids.add(wc_cid)
+                    self.retained_private_pairs.add(("webchat", wc_cid))
         for sid in list(self.retained_private_session_ids):
             if sid.startswith("webchat!"):
+                self.retained_private_pairs.add(("webchat", sid))
                 wc_cid = extract_webchat_cid(sid)
                 if wc_cid:
                     self.retained_webchat_cids.add(wc_cid)
                     self.retained_private_session_ids.add(wc_cid)
+                    self.retained_private_pairs.add(("webchat", wc_cid))
         for cid in list(self.retained_webchat_cids):
             self.retained_private_session_ids.add(cid)
+            self.retained_private_pairs.add(("webchat", cid))
+
+        # Only bare IDs explicitly passed WITHOUT a platform qualifier are globally bare-retained;
+        # IDs derived from platform-scoped UMOs/pairs stay strictly platform-scoped (H-6)!
+        scoped_pair_sids = {sid for _pid, sid in self.retained_private_pairs}
+        self._explicit_bare_retained_sids = {
+            sid
+            for sid in caller_sids
+            if sid and not sid.startswith("webchat!") and sid not in scoped_pair_sids
+        }
 
         # Never treat pure-digit numeric IDs as harvested secret strings (avoids self-collision).
         self.harvested_secrets = {
@@ -956,12 +1131,24 @@ class AuditContext:
         """Return all discovered private session IDs (WebChat + private-only + explicit)."""
         return self.webchat_cids | self.private_only_session_ids | self.private_session_ids
 
+    def scoped_retained_session_ids(self) -> Set[str]:
+        """Bare IDs retained ONLY within matching platform/UMO scope under ``whitelist_only``."""
+        if self.private_chat_policy != "whitelist_only":
+            return set()
+        return (
+            {sid for _pid, sid in self.retained_private_pairs}
+            - self._explicit_bare_retained_sids
+            - self.retained_webchat_cids
+        )
+
     def forbidden_owner_ids(self) -> Set[str]:
         if self.private_chat_policy == "keep_all":
             return set()
         if self.private_chat_policy == "strip_all":
             return set(self.owner_ids)
-        return self.owner_ids - self.retained_private_session_ids - self.retained_webchat_cids
+        # Never globally strip a platform-scoped whitelisted ID from owner_ids (H-6):
+        # bare owner IDs remain forbidden in unscoped files and non-matching platforms.
+        return self.owner_ids - self._explicit_bare_retained_sids - self.retained_webchat_cids
 
     def forbidden_private_umos(self) -> Set[str]:
         if self.private_chat_policy == "keep_all":
@@ -976,7 +1163,7 @@ class AuditContext:
         strict = self.strict_private_session_ids()
         if self.private_chat_policy == "strip_all":
             return strict
-        return strict - self.retained_private_session_ids - self.retained_webchat_cids
+        return strict - self._explicit_bare_retained_sids - self.retained_webchat_cids
 
     def has_retained_webchat(self) -> bool:
         if self.private_chat_policy == "strip_all":
@@ -1010,6 +1197,58 @@ class AuditContext:
             | self.strict_private_session_ids()
         )
 
+    def _pair_whitelist_entries(self) -> Set[str]:
+        entries = set(self.retained_private_umos)
+        for pid, sid in self.retained_private_pairs:
+            entries.add(f"{pid}:{sid}")
+        return entries
+
+    def retained_bare_ids_for_platform(self, platform_id: str) -> Set[str]:
+        """Return bare session IDs legitimately retained for ``platform_id``."""
+        pid = str(platform_id or "").strip()
+        if not pid or self.private_chat_policy != "whitelist_only":
+            return set()
+        allowed: Set[str] = set()
+        wl_entries = self._pair_whitelist_entries()
+        for _rp, sid in self.retained_private_pairs:
+            if (pid, sid) in self.retained_private_pairs or (
+                wl_entries
+                and is_private_whitelisted(
+                    sid,
+                    wl_entries,
+                    platform_id=pid,
+                    platform_types=self.platform_types,
+                )
+            ):
+                allowed.add(sid)
+        return allowed
+
+    def retained_bare_ids_for_umo(self, raw_umo: str) -> Set[str]:
+        """Return bare session/sender IDs legitimately scoped to a retained private UMO."""
+        if self.private_chat_policy != "whitelist_only":
+            return set()
+        cleaned = str(raw_umo or "").strip()
+        if not cleaned or not self.is_retained_private_value(cleaned):
+            return set()
+        out: Set[str] = set()
+        parsed = parse_umo(cleaned)
+        if parsed is not None:
+            out.add(parsed.session_id)
+            if parsed.is_webchat:
+                wc_cid = extract_webchat_cid(parsed)
+                if wc_cid:
+                    out.add(wc_cid)
+            else:
+                sender = extract_sender_id_from_umo(parsed, platform_types=self.platform_types)
+                if sender:
+                    out.add(sender)
+        elif cleaned.startswith("webchat!"):
+            out.add(cleaned)
+            wc_cid = extract_webchat_cid(cleaned)
+            if wc_cid:
+                out.add(wc_cid)
+        return out
+
     def is_retained_private_value(self, value: str, *, platform_id: str = "") -> bool:
         """Return True iff ``value`` matches a retained private UMO/session/WebChat CID."""
         if self.private_chat_policy == "strip_all":
@@ -1021,32 +1260,35 @@ class AuditContext:
             return False
         if cleaned in self.retained_private_umos:
             return True
+        wl_entries = self._pair_whitelist_entries()
         parsed = parse_umo(cleaned)
         if parsed is not None:
             if parsed.canonical in self.retained_private_umos:
                 return True
-            if self.retained_private_umos and is_private_whitelisted(
-                parsed, self.retained_private_umos
+            if (parsed.platform_id, parsed.session_id) in self.retained_private_pairs:
+                return True
+            if wl_entries and is_private_whitelisted(
+                parsed, wl_entries, platform_types=self.platform_types
             ):
                 return True
             if parsed.is_webchat:
                 wc_cid = extract_webchat_cid(parsed)
                 if wc_cid and wc_cid in self.retained_webchat_cids:
                     return True
-            if (
-                not self.retained_private_umos
-                and parsed.session_id in self.retained_private_session_ids
-            ):
+            if parsed.session_id in self._explicit_bare_retained_sids:
                 return True
             return False
         if cleaned.startswith("webchat!"):
-            if cleaned in self.retained_private_session_ids:
+            if ("webchat", cleaned) in self.retained_private_pairs:
                 return True
             wc_cid = extract_webchat_cid(cleaned)
             if wc_cid and wc_cid in self.retained_webchat_cids:
                 return True
-            if self.retained_private_umos and is_private_whitelisted(
-                cleaned, self.retained_private_umos, platform_id="webchat"
+            if wl_entries and is_private_whitelisted(
+                cleaned,
+                wl_entries,
+                platform_id="webchat",
+                platform_types=self.platform_types,
             ):
                 return True
             return False
@@ -1055,17 +1297,30 @@ class AuditContext:
             wc_cid = extract_webchat_cid(cleaned) or cleaned
             if wc_cid in self.retained_webchat_cids:
                 return True
-            if self.retained_private_umos and is_private_whitelisted(
-                cleaned, self.retained_private_umos, platform_id="webchat"
+            if wl_entries and is_private_whitelisted(
+                cleaned,
+                wl_entries,
+                platform_id="webchat",
+                platform_types=self.platform_types,
             ):
                 return True
             return False
-        if pid and self.retained_private_umos:
-            return is_private_whitelisted(
-                cleaned, self.retained_private_umos, platform_id=pid
-            )
+        if pid:
+            if (pid, cleaned) in self.retained_private_pairs:
+                return True
+            if cleaned in self._explicit_bare_retained_sids:
+                return True
+            if wl_entries:
+                return is_private_whitelisted(
+                    cleaned,
+                    wl_entries,
+                    platform_id=pid,
+                    platform_types=self.platform_types,
+                )
+            return False
+        # Without platform context, ONLY explicitly unscoped bare IDs or WebChat CIDs match!
         return (
-            cleaned in self.retained_private_session_ids
+            cleaned in self._explicit_bare_retained_sids
             or cleaned in self.retained_webchat_cids
         )
 
@@ -1147,10 +1402,33 @@ class _CompiledPatterns:
             )
             for uname in sorted(context.os_usernames, key=len, reverse=True)
         ]
+        self.scoped_retained_sids: FrozenSet[str] = frozenset(
+            context.scoped_retained_session_ids()
+        )
+        self.retained_umo_literals: Tuple[str, ...] = (
+            tuple(sorted(context.retained_private_umos, key=len, reverse=True))
+            if context.private_chat_policy == "whitelist_only"
+            else ()
+        )
         self.custom_denylist_lower: List[Tuple[str, str]] = [
             (term, term.lower()) for term in context.custom_denylist
         ]
-        self.raw_sqlite_needles: List[Tuple[str, str, bytes, bytes, Optional[bytes]]] = (
+        # Precompute alignment-invariant Base64 needles for harvested secrets & forbidden UMOs.
+        b64_sec: List[Tuple[str, str]] = []
+        for sec in self.harvested_secrets:
+            if len(sec) >= 8:
+                for needle in _invariant_b64_needles(sec):
+                    b64_sec.append((sec, needle))
+        self.b64_secret_needles: Tuple[Tuple[str, str], ...] = tuple(b64_sec)
+
+        b64_umos: List[Tuple[str, str]] = []
+        for umo in self.private_umo_literals:
+            if len(umo) >= 8:
+                for needle in _invariant_b64_needles(umo):
+                    b64_umos.append((umo, needle))
+        self.b64_private_umo_needles: Tuple[Tuple[str, str], ...] = tuple(b64_umos)
+
+        self.raw_sqlite_needles: List[Tuple[str, str, bytes, bytes, bytes, Optional[bytes]]] = (
             self._build_raw_needles(
                 context,
                 forbidden_owners=forbidden_owners,
@@ -1159,7 +1437,7 @@ class _CompiledPatterns:
             )
         )
         self.has_raw_ci_needles: bool = any(
-            ci is not None for _cat, _orig, _u8, _u16, ci in self.raw_sqlite_needles
+            ci is not None for _cat, _orig, _u8, _u16le, _u16be, ci in self.raw_sqlite_needles
         )
         # Precompute exact UTF-8 byte spans + SQLite serial-type varints of retained private UMOs
         # for raw SQLite page checks (verifies trailing boundary or exact SQLite cell record).
@@ -1200,8 +1478,8 @@ class _CompiledPatterns:
         forbidden_owners: Set[str],
         forbidden_umos: Set[str],
         forbidden_sids: Set[str],
-    ) -> List[Tuple[str, str, bytes, bytes, Optional[bytes]]]:
-        needles: List[Tuple[str, str, bytes, bytes, Optional[bytes]]] = []
+    ) -> List[Tuple[str, str, bytes, bytes, bytes, Optional[bytes]]]:
+        needles: List[Tuple[str, str, bytes, bytes, bytes, Optional[bytes]]] = []
         seen: Set[Tuple[str, str]] = set()
 
         def _add(
@@ -1225,6 +1503,7 @@ class _CompiledPatterns:
                         item,
                         u8,
                         item.encode("utf-16le"),
+                        item.encode("utf-16be"),
                         u8.lower() if case_insensitive else None,
                     )
                 )
@@ -1406,6 +1685,7 @@ class ZeroLeakAuditor:
         manifest_bytes: Optional[bytes] = None
         main_db_bytes: Optional[bytes] = None
         cmd_config_bytes: Optional[bytes] = None
+        abconf_bytes_map: Dict[str, bytes] = {}
         sqlite_entries: List[Tuple[str, Path]] = []
         scanned_files = 0
 
@@ -1419,20 +1699,29 @@ class ZeroLeakAuditor:
             if norm_path == "manifest.json":
                 manifest_indices.append(idx)
 
-            # Single streaming read: compute SHA-256 and sniff first 8 KiB.
+            # SINGLE streaming zf.open() pass: compute SHA-256 while extracting SQLite /
+            # capturing special JSONs / streaming text or binary security scans (zero double read!).
             hasher = hashlib.sha256()
-            head_buf = bytearray()
             is_sqlite = False
             sqlite_out_path: Optional[Path] = None
             sqlite_fh = None
+            is_special_json = norm_path in (
+                "manifest.json",
+                "databases/main_db.json",
+                "config/cmd_config.json",
+            ) or _is_abconf_member(norm_path)
+            special_full_bytes: Optional[bytes] = None
+            is_code = _is_code_member(norm_path)
+            in_plugins_dir = _is_under_plugins_dir(norm_path)
+            suffix_lower = Path(norm_path).suffix.lower()
 
             try:
                 with zf.open(info, "r") as zfh:
                     first_chunk = zfh.read(STREAM_CHUNK_BYTES)
                     hasher.update(first_chunk)
-                    head_buf.extend(first_chunk[:8192])
+                    head_bytes = first_chunk[:8192]
 
-                    if bytes(head_buf[: len(SQLITE_MAGIC)]) == SQLITE_MAGIC:
+                    if head_bytes[: len(SQLITE_MAGIC)] == SQLITE_MAGIC:
                         is_sqlite = True
                         sqlite_out_path = sqlite_dir / f"db_{len(sqlite_entries):04d}.sqlite"
                         sqlite_fh = sqlite_out_path.open("wb")
@@ -1443,11 +1732,7 @@ class ZeroLeakAuditor:
                                 break
                             hasher.update(chunk)
                             sqlite_fh.write(chunk)
-                    elif norm_path in (
-                        "manifest.json",
-                        "databases/main_db.json",
-                        "config/cmd_config.json",
-                    ):
+                    elif is_special_json:
                         chunks = [first_chunk]
                         while True:
                             chunk = zfh.read(STREAM_CHUNK_BYTES)
@@ -1455,19 +1740,112 @@ class ZeroLeakAuditor:
                                 break
                             hasher.update(chunk)
                             chunks.append(chunk)
-                        full_bytes = b"".join(chunks)
+                        special_full_bytes = b"".join(chunks)
                         if norm_path == "manifest.json":
-                            manifest_bytes = full_bytes
+                            manifest_bytes = special_full_bytes
                         elif norm_path == "databases/main_db.json":
-                            main_db_bytes = full_bytes
+                            main_db_bytes = special_full_bytes
+                        elif norm_path == "config/cmd_config.json":
+                            cmd_config_bytes = special_full_bytes
                         else:
-                            cmd_config_bytes = full_bytes
+                            abconf_bytes_map[norm_path] = special_full_bytes
                     else:
-                        while True:
-                            chunk = zfh.read(STREAM_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            hasher.update(chunk)
+                        text_enc = _detect_text_encoding(head_bytes, norm_path)
+                        if text_enc is not None:
+                            decoder = codecs.getincrementaldecoder(text_enc)(errors="replace")
+                            prev_tail = ""
+                            first_text = decoder.decode(first_chunk, final=False)
+                            if first_text.startswith("\ufeff"):
+                                first_text = first_text[1:]
+                            if first_text:
+                                self._scan_text_window(
+                                    location=norm_path,
+                                    text=first_text,
+                                    overlap_len=0,
+                                    is_code=is_code,
+                                    in_plugins_dir=in_plugins_dir,
+                                    compiled=compiled,
+                                    g3=g3,
+                                    g4=g4,
+                                    g6=g6,
+                                )
+                                prev_tail = (
+                                    first_text[-TEXT_OVERLAP_BYTES:]
+                                    if len(first_text) > TEXT_OVERLAP_BYTES
+                                    else first_text
+                                )
+                            while True:
+                                chunk = zfh.read(TEXT_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                                decoded_chunk = decoder.decode(chunk, final=False)
+                                if not decoded_chunk:
+                                    continue
+                                window = prev_tail + decoded_chunk
+                                self._scan_text_window(
+                                    location=norm_path,
+                                    text=window,
+                                    overlap_len=len(prev_tail),
+                                    is_code=is_code,
+                                    in_plugins_dir=in_plugins_dir,
+                                    compiled=compiled,
+                                    g3=g3,
+                                    g4=g4,
+                                    g6=g6,
+                                )
+                                prev_tail = (
+                                    window[-TEXT_OVERLAP_BYTES:]
+                                    if len(window) > TEXT_OVERLAP_BYTES
+                                    else window
+                                )
+                            trailing = decoder.decode(b"", final=True)
+                            if trailing:
+                                window = prev_tail + trailing
+                                self._scan_text_window(
+                                    location=norm_path,
+                                    text=window,
+                                    overlap_len=len(prev_tail),
+                                    is_code=is_code,
+                                    in_plugins_dir=in_plugins_dir,
+                                    compiled=compiled,
+                                    g3=g3,
+                                    g4=g4,
+                                    g6=g6,
+                                )
+                        elif suffix_lower not in BINARY_MEDIA_EXTENSIONS:
+                            # Unknown non-media binary blob containing NULs: scan raw UTF-8
+                            # + UTF-16LE/BE bytes in-flight so NULs can never hide leaks (H-4)!
+                            bin_seen: Set[Tuple[str, str]] = set()
+                            prev_raw = b""
+                            cur_raw = first_chunk
+                            while True:
+                                if cur_raw:
+                                    self._scan_unknown_binary_window(
+                                        location=norm_path,
+                                        window=prev_raw + cur_raw,
+                                        compiled=compiled,
+                                        seen_hits=bin_seen,
+                                        g3=g3,
+                                        g4=g4,
+                                        g6=g6,
+                                    )
+                                    prev_raw = (
+                                        cur_raw[-RAW_SQLITE_OVERLAP_BYTES:]
+                                        if len(cur_raw) > RAW_SQLITE_OVERLAP_BYTES
+                                        else cur_raw
+                                    )
+                                nxt = zfh.read(STREAM_CHUNK_BYTES)
+                                if not nxt:
+                                    break
+                                hasher.update(nxt)
+                                cur_raw = nxt
+                        else:
+                            while True:
+                                chunk = zfh.read(STREAM_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
             finally:
                 if sqlite_fh is not None:
                     sqlite_fh.close()
@@ -1487,17 +1865,44 @@ class ZeroLeakAuditor:
                 sqlite_entries.append((norm_path, sqlite_out_path))
                 continue
 
-            # Gates 3, 4, 6 on every non-SQLite text/JSON/config member (including plugins!).
-            if _looks_like_text(bytes(head_buf), norm_path):
-                self._scan_text_member(
-                    zf=zf,
-                    info=info,
-                    norm_path=norm_path,
-                    compiled=compiled,
-                    g3=g3,
-                    g4=g4,
-                    g6=g6,
-                )
+            # Scan already-buffered special JSON files directly in memory (zero ZIP reopen!).
+            if special_full_bytes is not None:
+                if (
+                    norm_path == "databases/main_db.json"
+                    and compiled.private_chat_policy == "whitelist_only"
+                    and compiled.scoped_retained_sids
+                ):
+                    self._scan_main_db_json_scoped(
+                        main_db_bytes=special_full_bytes,
+                        compiled=compiled,
+                        g3=g3,
+                        g4=g4,
+                        g6=g6,
+                    )
+                else:
+                    spec_enc = _detect_text_encoding(special_full_bytes[:8192], norm_path)
+                    if spec_enc is not None:
+                        self._scan_text_bytes(
+                            norm_path=norm_path,
+                            raw_bytes=special_full_bytes,
+                            encoding=spec_enc,
+                            is_code=is_code,
+                            in_plugins_dir=in_plugins_dir,
+                            compiled=compiled,
+                            g3=g3,
+                            g4=g4,
+                            g6=g6,
+                        )
+                    else:
+                        self._scan_unknown_binary_window(
+                            location=norm_path,
+                            window=special_full_bytes,
+                            compiled=compiled,
+                            seen_hits=set(),
+                            g3=g3,
+                            g4=g4,
+                            g6=g6,
+                        )
 
         # Gate 1: Verify duplicates, manifest version >= 1.1, and constant-time checksums.
         self._check_manifest_and_checksums(
@@ -1522,10 +1927,11 @@ class ZeroLeakAuditor:
                 g6=g6,
             )
 
-        # Gate 7: databases/main_db.json & cmd_config.json structural & privacy invariants.
+        # Gate 7: databases/main_db.json, cmd_config.json, & abconf_*.json invariants.
         self._check_main_db_invariants(
             main_db_bytes=main_db_bytes,
             cmd_config_bytes=cmd_config_bytes,
+            abconf_bytes_map=abconf_bytes_map,
             context=context,
             compiled=compiled,
             collector=g7,
@@ -1716,7 +2122,7 @@ class ZeroLeakAuditor:
                 collector.add(f"forbidden runtime database inside plugins dir: {norm_path}")
 
     # ------------------------------------------------------------------
-    # Gates 3, 4, 6: Streaming Text / JSON / Config Scanning
+    # Gates 3, 4, 6: Streaming Text / JSON / Config / Binary Scanning
     # ------------------------------------------------------------------
     def _scan_text_member(
         self,
@@ -1728,17 +2134,26 @@ class ZeroLeakAuditor:
         g3: _GateCollector,
         g4: _GateCollector,
         g6: _GateCollector,
+        encoding: str = "utf-8",
     ) -> None:
         is_code = _is_code_member(norm_path)
         in_plugins_dir = _is_under_plugins_dir(norm_path)
+        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         prev_tail = ""
+        first = True
 
         with zf.open(info, "r") as zfh:
             while True:
                 raw_chunk = zfh.read(TEXT_CHUNK_BYTES)
                 if not raw_chunk:
                     break
-                text_chunk = raw_chunk.decode("utf-8", errors="replace")
+                text_chunk = decoder.decode(raw_chunk, final=False)
+                if first:
+                    first = False
+                    if text_chunk.startswith("\ufeff"):
+                        text_chunk = text_chunk[1:]
+                if not text_chunk:
+                    continue
                 window = prev_tail + text_chunk
                 overlap_len = len(prev_tail)
 
@@ -1758,6 +2173,289 @@ class ZeroLeakAuditor:
                     if len(window) > TEXT_OVERLAP_BYTES
                     else window
                 )
+            trailing = decoder.decode(b"", final=True)
+            if trailing:
+                window = prev_tail + trailing
+                self._scan_text_window(
+                    location=norm_path,
+                    text=window,
+                    overlap_len=len(prev_tail),
+                    is_code=is_code,
+                    in_plugins_dir=in_plugins_dir,
+                    compiled=compiled,
+                    g3=g3,
+                    g4=g4,
+                    g6=g6,
+                )
+
+    def _scan_text_bytes(
+        self,
+        *,
+        norm_path: str,
+        raw_bytes: bytes,
+        encoding: str,
+        is_code: bool,
+        in_plugins_dir: bool,
+        compiled: _CompiledPatterns,
+        g3: _GateCollector,
+        g4: _GateCollector,
+        g6: _GateCollector,
+    ) -> None:
+        if not raw_bytes:
+            return
+        decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        prev_tail = ""
+        offset = 0
+        total = len(raw_bytes)
+        first = True
+        while offset < total:
+            chunk = raw_bytes[offset : offset + TEXT_CHUNK_BYTES]
+            offset += len(chunk)
+            text_chunk = decoder.decode(chunk, final=(offset >= total))
+            if first:
+                first = False
+                if text_chunk.startswith("\ufeff"):
+                    text_chunk = text_chunk[1:]
+            if not text_chunk:
+                continue
+            window = prev_tail + text_chunk
+            self._scan_text_window(
+                location=norm_path,
+                text=window,
+                overlap_len=len(prev_tail),
+                is_code=is_code,
+                in_plugins_dir=in_plugins_dir,
+                compiled=compiled,
+                g3=g3,
+                g4=g4,
+                g6=g6,
+            )
+            prev_tail = (
+                window[-TEXT_OVERLAP_BYTES:]
+                if len(window) > TEXT_OVERLAP_BYTES
+                else window
+            )
+
+    def _scan_main_db_json_scoped(
+        self,
+        *,
+        main_db_bytes: bytes,
+        compiled: _CompiledPatterns,
+        g3: _GateCollector,
+        g4: _GateCollector,
+        g6: _GateCollector,
+    ) -> None:
+        """Scan ``databases/main_db.json`` row-by-row with strict platform/UMO scoping (H-6)."""
+        try:
+            parsed = json.loads(main_db_bytes.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._scan_text_bytes(
+                norm_path="databases/main_db.json",
+                raw_bytes=main_db_bytes,
+                encoding="utf-8",
+                is_code=False,
+                in_plugins_dir=False,
+                compiled=compiled,
+                g3=g3,
+                g4=g4,
+                g6=g6,
+            )
+            return
+
+        if not isinstance(parsed, Mapping):
+            self._scan_text_bytes(
+                norm_path="databases/main_db.json",
+                raw_bytes=main_db_bytes,
+                encoding="utf-8",
+                is_code=False,
+                in_plugins_dir=False,
+                compiled=compiled,
+                g3=g3,
+                g4=g4,
+                g6=g6,
+            )
+            return
+
+        tables: Mapping[str, Any] = (
+            parsed["tables"] if isinstance(parsed.get("tables"), Mapping) else parsed
+        )
+        context = compiled.context
+
+        # Map conversations_v3 id / conversation_id -> retained bare IDs for event inheritance.
+        conv_allowed_by_key: Dict[str, FrozenSet[str]] = {}
+        conv_rows = tables.get("conversations_v3")
+        if isinstance(conv_rows, list):
+            for row in conv_rows:
+                if not isinstance(row, Mapping):
+                    continue
+                umo_val = str(row.get("umo") or row.get("unified_msg_origin") or "").strip()
+                allowed = frozenset(context.retained_bare_ids_for_umo(umo_val))
+                if not allowed:
+                    continue
+                for k_field in ("id", "cid", "conversation_id"):
+                    kv = row.get(k_field)
+                    if kv is not None and str(kv).strip():
+                        conv_allowed_by_key[str(kv).strip()] = allowed
+
+        for tbl_name, rows in tables.items():
+            if not isinstance(rows, list):
+                row_txt = json.dumps(rows, ensure_ascii=False)
+                self._scan_text_window(
+                    location=f"databases/main_db.json::{tbl_name}",
+                    text=row_txt,
+                    overlap_len=0,
+                    is_code=False,
+                    compiled=compiled,
+                    g3=g3,
+                    g4=g4,
+                    g6=g6,
+                )
+                continue
+
+            for idx, row in enumerate(rows):
+                row_allowed: Set[str] = set()
+                if isinstance(row, Mapping):
+                    if tbl_name == "conversation_events":
+                        for ref_k in ("conversation_ref", "conversation_id", "cid"):
+                            rv = row.get(ref_k)
+                            if rv is not None:
+                                inherited = conv_allowed_by_key.get(str(rv).strip())
+                                if inherited:
+                                    row_allowed.update(inherited)
+                                    break
+                    raw_plat = str(row.get("platform_id") or row.get("platform") or "").strip()
+                    if raw_plat:
+                        row_allowed.update(context.retained_bare_ids_for_platform(raw_plat))
+                    for u_key in (
+                        "umo",
+                        "unified_msg_origin",
+                        "target_umo",
+                        "scope_id",
+                        "user_id",
+                        "session_id",
+                    ):
+                        u_val = row.get(u_key)
+                        if isinstance(u_val, str) and u_val.strip():
+                            row_allowed.update(context.retained_bare_ids_for_umo(u_val))
+                    payload_val = row.get("payload")
+                    if isinstance(payload_val, Mapping):
+                        for p_key in (
+                            "umo",
+                            "target_umo",
+                            "unified_msg_origin",
+                            "session",
+                            "session_id",
+                        ):
+                            pv = payload_val.get(p_key)
+                            if isinstance(pv, str) and pv.strip():
+                                row_allowed.update(context.retained_bare_ids_for_umo(pv))
+
+                row_txt = json.dumps(row, ensure_ascii=False)
+                self._scan_text_window(
+                    location=f"databases/main_db.json::{tbl_name}[{idx}]",
+                    text=row_txt,
+                    overlap_len=0,
+                    is_code=False,
+                    compiled=compiled,
+                    g3=g3,
+                    g4=g4,
+                    g6=g6,
+                    row_allowed_sids=frozenset(row_allowed),
+                )
+
+    def _scan_unknown_binary_window(
+        self,
+        *,
+        location: str,
+        window: bytes,
+        compiled: _CompiledPatterns,
+        seen_hits: Set[Tuple[str, str]],
+        g3: _GateCollector,
+        g4: _GateCollector,
+        g6: _GateCollector,
+    ) -> None:
+        """Scan an unknown non-media binary blob for UTF-8 + UTF-16LE/BE leaks (H-4)."""
+        if not window:
+            return
+        window_lower: Optional[bytes] = None
+
+        def _emit(gate: _GateCollector, tag: str, raw_val: str) -> None:
+            key = (tag, raw_val)
+            if key in seen_hits:
+                return
+            seen_hits.add(key)
+            gate.add(f"{location} [binary_{tag}]: {mask_sensitive(raw_val)}")
+
+        for category, orig, u8, u16le, u16be, ci in compiled.raw_sqlite_needles:
+            key = (category, orig)
+            if key in seen_hits:
+                continue
+            found = u8 in window or u16le in window or u16be in window
+            if not found and ci is not None:
+                if window_lower is None:
+                    window_lower = window.lower()
+                found = ci in window_lower
+            if not found:
+                continue
+            if category in ("owner_id", "private_umo", "private_session_id"):
+                _emit(g3, category, orig)
+            elif category in ("harvested_secret", "relay_host"):
+                _emit(g4, category, orig)
+            else:
+                _emit(g6, category, orig)
+
+        # Universal secret token triggers across UTF-8, UTF-16LE, and UTF-16BE.
+        for enc_name, triggers in (
+            ("utf-8", _RAW_SECRET_BYTE_TRIGGERS),
+            ("utf-16le", _RAW_SECRET_BYTE_TRIGGERS_U16LE),
+            ("utf-16be", _RAW_SECRET_BYTE_TRIGGERS_U16BE),
+        ):
+            step = 1 if enc_name == "utf-8" else 2
+            for trig, rule_ids in triggers:
+                pos = window.find(trig)
+                while pos != -1:
+                    start = pos - 64 if pos >= 64 else (pos & 1 if step == 2 else 0)
+                    snippet = _ascii_clean_binary_snippet(window[start : pos + 512], enc_name)
+                    for rid in rule_ids:
+                        pat = _UNIVERSAL_SECRET_BY_ID[rid]
+                        for m in pat.finditer(snippet):
+                            _emit(g4, rid, m.group(0))
+                    pos = window.find(trig, pos + len(trig))
+
+        # Private UMO markers across UTF-8, UTF-16LE, and UTF-16BE.
+        if compiled.private_chat_policy != "keep_all":
+            for enc_name, markers, is_wc in (
+                ("utf-8", (b"FriendMessage", b"OtherMessage"), False),
+                ("utf-16le", _RAW_UMO_MARKERS_U16LE, False),
+                ("utf-16be", _RAW_UMO_MARKERS_U16BE, False),
+                ("utf-8", _RAW_WEBCHAT_MARKERS, True),
+                ("utf-16le", _RAW_WEBCHAT_MARKERS_U16LE, True),
+                ("utf-16be", _RAW_WEBCHAT_MARKERS_U16BE, True),
+            ):
+                step = 1 if enc_name == "utf-8" else 2
+                umo_re = _PRIVATE_WEBCHAT_UMO_RE if is_wc else _PRIVATE_UMO_INLINE_RE
+                tag = "private_umo_webchat" if is_wc else "private_umo_friend"
+                for marker in markers:
+                    pos = window.find(marker)
+                    while pos != -1:
+                        start = pos - 80 if pos >= 80 else (pos & 1 if step == 2 else 0)
+                        end = pos + 384
+                        raw_slice = window[start:end]
+                        if step == 2:
+                            raw_slice = raw_slice[: len(raw_slice) & ~1]
+                        snippet = raw_slice.decode(enc_name, errors="ignore")
+                        for m in umo_re.finditer(snippet):
+                            matched_umo = m.group(0)
+                            if (
+                                compiled.private_chat_policy == "whitelist_only"
+                                and compiled.context.is_retained_private_value(
+                                    matched_umo,
+                                    platform_id="webchat" if is_wc else "",
+                                )
+                            ):
+                                continue
+                            _emit(g3, tag, matched_umo)
+                        pos = window.find(marker, pos + len(marker))
 
     def _scan_text_window(
         self,
@@ -1771,6 +2469,7 @@ class ZeroLeakAuditor:
         g4: _GateCollector,
         g6: _GateCollector,
         in_plugins_dir: bool = False,
+        row_allowed_sids: FrozenSet[str] = frozenset(),
     ) -> None:
         if not text:
             return
@@ -1779,14 +2478,37 @@ class ZeroLeakAuditor:
         def _after_overlap(match_end: int) -> bool:
             return match_end > overlap_len
 
+        retained_umo_spans_cache: Optional[List[Tuple[int, int]]] = None
+
+        def _is_inside_retained_umo(span_start: int, span_end: int) -> bool:
+            nonlocal retained_umo_spans_cache
+            if not compiled.retained_umo_literals:
+                return False
+            if retained_umo_spans_cache is None:
+                spans: List[Tuple[int, int]] = []
+                for r_umo in compiled.retained_umo_literals:
+                    if r_umo not in text:
+                        continue
+                    r_len = len(r_umo)
+                    p = text.find(r_umo)
+                    while p != -1:
+                        spans.append((p, p + r_len))
+                        p = text.find(r_umo, p + r_len)
+                retained_umo_spans_cache = spans
+            return any(rs <= span_start and span_end <= re_ for rs, re_ in retained_umo_spans_cache)
+
         # --- Gate 3: Owner IDs, Private UMOs, Private Session IDs ---
         policy = compiled.private_chat_policy
         for oid, pattern in compiled.owner_patterns:
-            if oid not in text:
+            if oid in row_allowed_sids or oid not in text:
                 continue
+            is_scoped = oid in compiled.scoped_retained_sids
             for match in pattern.finditer(text):
-                if _after_overlap(match.end()):
-                    g3.add(f"{location} [owner_id]: {mask_sensitive(match.group(0))}")
+                if not _after_overlap(match.end()):
+                    continue
+                if is_scoped and _is_inside_retained_umo(match.start(), match.end()):
+                    continue
+                g3.add(f"{location} [owner_id]: {mask_sensitive(match.group(0))}")
 
         for umo in compiled.private_umo_literals:
             if umo not in text:
@@ -1800,6 +2522,14 @@ class ZeroLeakAuditor:
                 if _after_overlap(end):
                     g3.add(f"{location} [private_umo]: {mask_sensitive(umo)}")
                 start = end
+
+        # Base64-encoded forbidden private UMOs (M-6).
+        for orig_umo, b64_needle in compiled.b64_private_umo_needles:
+            if b64_needle not in text:
+                continue
+            pos = text.find(b64_needle)
+            if pos != -1 and _after_overlap(pos + len(b64_needle)):
+                g3.add(f"{location} [b64_private_umo]: {mask_sensitive(orig_umo)}")
 
         # For code/doc files under directories/plugins/, real private UMO / owner / private-session
         # leaks are caught by compiled.owner_patterns, compiled.private_umo_literals, and
@@ -1873,11 +2603,15 @@ class ZeroLeakAuditor:
                         g3.add(f"{location} [{rule_id}]: {mask_sensitive(matched_val)}")
 
         for sid, pattern in compiled.private_session_patterns:
-            if sid not in text:
+            if sid in row_allowed_sids or sid not in text:
                 continue
+            is_scoped = sid in compiled.scoped_retained_sids
             for match in pattern.finditer(text):
-                if _after_overlap(match.end()):
-                    g3.add(f"{location} [private_session_id]: {mask_sensitive(match.group(0))}")
+                if not _after_overlap(match.end()):
+                    continue
+                if is_scoped and _is_inside_retained_umo(match.start(), match.end()):
+                    continue
+                g3.add(f"{location} [private_session_id]: {mask_sensitive(match.group(0))}")
 
         # --- Gate 4: Harvested Secrets, Relay Hosts, Universal Token Regexes ---
         for secret in compiled.harvested_secrets:
@@ -1892,6 +2626,14 @@ class ZeroLeakAuditor:
                 if _after_overlap(end):
                     g4.add(f"{location} [harvested_secret]: {mask_sensitive(secret)}")
                 start = end
+
+        # Base64-encoded harvested known secrets (M-6).
+        for orig_secret, b64_needle in compiled.b64_secret_needles:
+            if b64_needle not in text:
+                continue
+            pos = text.find(b64_needle)
+            if pos != -1 and _after_overlap(pos + len(b64_needle)):
+                g4.add(f"{location} [b64_harvested_secret]: {mask_sensitive(orig_secret)}")
 
         for host, pattern in compiled.relay_host_patterns:
             if host not in text_lower:
@@ -1917,6 +2659,20 @@ class ZeroLeakAuditor:
             if rule_id == "basic_auth_url" and _is_basic_auth_placeholder(matched_text):
                 continue
             g4.add(f"{location} [{rule_id}]: {mask_sensitive(matched_text)}")
+
+        # URL-decoded local-window scan for encoded secrets / private UMOs / owners (M-6).
+        if "%" in text and _PCT_HEX_RE.search(text):
+            self._scan_url_decoded_slices(
+                location=location,
+                text=text,
+                overlap_len=overlap_len,
+                skip_generic_umo=skip_generic_umo,
+                require_pem_body=require_pem_body,
+                compiled=compiled,
+                g3=g3,
+                g4=g4,
+                row_allowed_sids=row_allowed_sids,
+            )
 
         # --- Gate 6: OS Home Paths & Custom Denylist ---
         if "users" in text_lower or "/home/" in text_lower:
@@ -1955,6 +2711,106 @@ class ZeroLeakAuditor:
                     g6.add(f"{location} [custom_denylist]: {mask_sensitive(orig_term)}")
                 start = end
 
+    def _scan_url_decoded_slices(
+        self,
+        *,
+        location: str,
+        text: str,
+        overlap_len: int,
+        skip_generic_umo: bool,
+        require_pem_body: bool,
+        compiled: _CompiledPatterns,
+        g3: _GateCollector,
+        g4: _GateCollector,
+        row_allowed_sids: FrozenSet[str] = frozenset(),
+    ) -> None:
+        """Decode merged local slices around ``%XX`` escapes and scan for hidden leaks (M-6)."""
+        text_len = len(text)
+        windows: List[Tuple[int, int]] = []
+        for m in _PCT_HEX_RE.finditer(text):
+            ws = max(0, m.start() - 128)
+            we = min(text_len, m.end() + 256)
+            if windows and ws <= windows[-1][1]:
+                if we > windows[-1][1]:
+                    windows[-1] = (windows[-1][0], we)
+            else:
+                windows.append((ws, we))
+
+        policy = compiled.private_chat_policy
+        for ws, we in windows:
+            if we <= overlap_len:
+                continue
+            raw_slice = text[ws:we]
+            decoded = unquote(raw_slice)
+            if decoded == raw_slice:
+                continue
+            decoded_lower = decoded.lower()
+
+            # Gate 3: URL-encoded private UMOs & owner/session IDs.
+            for umo in compiled.private_umo_literals:
+                if umo in decoded and umo not in raw_slice:
+                    g3.add(f"{location} [url_decoded_private_umo]: {mask_sensitive(umo)}")
+
+            if not skip_generic_umo and (
+                ":FriendMessage:" in decoded
+                or ":OtherMessage:" in decoded
+                or "webchat!" in decoded_lower
+            ):
+                for rule_id, pat in STRICT_PRIVATE_UMO_PATTERNS:
+                    for m in pat.finditer(decoded):
+                        mv = m.group(0)
+                        if mv in raw_slice:
+                            continue
+                        if (
+                            policy == "whitelist_only"
+                            and compiled.context.is_retained_private_value(mv)
+                        ):
+                            continue
+                        g3.add(f"{location} [url_decoded_{rule_id}]: {mask_sensitive(mv)}")
+
+            for oid, pat in compiled.owner_patterns:
+                if oid in row_allowed_sids or oid not in decoded or oid in raw_slice:
+                    continue
+                for m in pat.finditer(decoded):
+                    g3.add(
+                        f"{location} [url_decoded_owner_id]: {mask_sensitive(m.group(0))}"
+                    )
+
+            for sid, pat in compiled.private_session_patterns:
+                if sid in row_allowed_sids or sid not in decoded or sid in raw_slice:
+                    continue
+                for m in pat.finditer(decoded):
+                    g3.add(
+                        f"{location} [url_decoded_private_session]: "
+                        f"{mask_sensitive(m.group(0))}"
+                    )
+
+            # Gate 4: URL-encoded harvested secrets, relay hosts, and universal tokens.
+            for secret in compiled.harvested_secrets:
+                if secret in decoded and secret not in raw_slice:
+                    g4.add(
+                        f"{location} [url_decoded_harvested_secret]: {mask_sensitive(secret)}"
+                    )
+
+            for host, pat in compiled.relay_host_patterns:
+                if host not in decoded_lower or host in raw_slice.lower():
+                    continue
+                for m in pat.finditer(decoded):
+                    g4.add(
+                        f"{location} [url_decoded_relay_host]: {mask_sensitive(m.group(0))}"
+                    )
+
+            for rule_id, match in _iter_universal_secret_matches(decoded, decoded_lower):
+                matched_text = match.group(0)
+                if matched_text in raw_slice:
+                    continue
+                if rule_id == "pem_private_key" and require_pem_body:
+                    if _PEM_PRIVATE_KEY_BODY_RE.match(decoded, match.start()) is None:
+                        continue
+                if rule_id == "basic_auth_url" and _is_basic_auth_placeholder(matched_text):
+                    continue
+                g4.add(f"{location} [url_decoded_{rule_id}]: {mask_sensitive(matched_text)}")
+
     # ------------------------------------------------------------------
     # Gates 3, 4, 5, 6: Read-Only SQLite Inspection + Forensic Raw Scan
     # ------------------------------------------------------------------
@@ -1970,6 +2826,8 @@ class ZeroLeakAuditor:
         g6: _GateCollector,
     ) -> None:
         conn: Optional[sqlite3.Connection] = None
+        freelist_count = 0
+        live_retained_bare_ids: Set[str] = set()
         try:
             uri = db_path.resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
@@ -1994,6 +2852,13 @@ class ZeroLeakAuditor:
                     f"table={tbl} rowid={rowid} parent={parent} fkid={fkid}"
                 )
 
+            try:
+                fl_row = conn.execute("PRAGMA freelist_count").fetchone()
+                if fl_row and fl_row[0]:
+                    freelist_count = int(fl_row[0])
+            except sqlite3.DatabaseError:
+                freelist_count = 0
+
             # Inspect all user tables (regular + FTS shadow tables).
             tables = conn.execute(
                 "SELECT name, sql FROM sqlite_master "
@@ -2015,6 +2880,7 @@ class ZeroLeakAuditor:
                     g4=g4,
                     g5=g5,
                     g6=g6,
+                    live_retained_bare_ids=live_retained_bare_ids,
                 )
         except sqlite3.DatabaseError as exc:
             g5.add(f"{norm_path} [sqlite_error]: {exc}")
@@ -2031,26 +2897,69 @@ class ZeroLeakAuditor:
             db_path=db_path,
             compiled=compiled,
             collector=g5,
+            live_retained_bare_ids=frozenset(live_retained_bare_ids),
+            freelist_count=freelist_count,
         )
+
+    @staticmethod
+    def _sqlite_row_allowed_sids(
+        *,
+        row: Sequence[Any],
+        col_names: Sequence[str],
+        context: AuditContext,
+    ) -> FrozenSet[str]:
+        """Compute bare session/owner IDs legitimately allowed on THIS SQLite row (H-6)."""
+        if context.private_chat_policy != "whitelist_only":
+            return frozenset()
+        if not context.scoped_retained_session_ids():
+            return frozenset()
+
+        allowed: Set[str] = set()
+        for idx, cname in enumerate(col_names):
+            if idx >= len(row):
+                break
+            raw_val = row[idx]
+            if raw_val is None or isinstance(raw_val, bool):
+                continue
+            cname_l = cname.lower()
+            if cname_l in SQLITE_PLATFORM_COLUMNS:
+                pval = str(raw_val).strip()
+                if pval:
+                    allowed.update(context.retained_bare_ids_for_platform(pval))
+            elif isinstance(raw_val, str) and (
+                ":FriendMessage:" in raw_val
+                or ":OtherMessage:" in raw_val
+                or "webchat!" in raw_val.lower()
+            ):
+                sval = raw_val.strip()
+                allowed.update(context.retained_bare_ids_for_umo(sval))
+        return frozenset(allowed)
 
     def _flush_sqlite_text_batch(
         self,
         *,
         norm_path: str,
         table_name: str,
-        batch_cells: Sequence[Tuple[str, str]],
+        col_names: Sequence[str],
+        batch_cells: Sequence[Tuple[str, str, Sequence[Any]]],
         is_fts_shadow: bool,
         compiled: _CompiledPatterns,
         g3: _GateCollector,
         g4: _GateCollector,
         g5: _GateCollector,
         g6: _GateCollector,
+        live_retained_bare_ids: Set[str],
     ) -> None:
         """Scan a ~64 KiB batch of SQLite text cells once; pinpoint cell locations only on hit."""
         if not batch_cells:
             return
         if len(batch_cells) == 1:
-            col_name, text_val = batch_cells[0]
+            col_name, text_val, row_obj = batch_cells[0]
+            row_allowed = self._sqlite_row_allowed_sids(
+                row=row_obj, col_names=col_names, context=compiled.context
+            )
+            if row_allowed:
+                live_retained_bare_ids.update(row_allowed)
             location = f"{norm_path}::{table_name}.{col_name}"
             self._scan_text_window(
                 location=location,
@@ -2061,6 +2970,7 @@ class ZeroLeakAuditor:
                 g3=g3,
                 g4=g4,
                 g6=g6,
+                row_allowed_sids=row_allowed,
             )
             if is_fts_shadow:
                 self._scan_text_for_fts_residue(
@@ -2068,10 +2978,11 @@ class ZeroLeakAuditor:
                     text=text_val,
                     compiled=compiled,
                     collector=g5,
+                    row_allowed_sids=row_allowed,
                 )
             return
 
-        combined = "\n".join(text for _col, text in batch_cells)
+        combined = "\n".join(text for _col, text, _row in batch_cells)
         p3 = _GateCollector("p3", max_samples=1)
         p4 = _GateCollector("p4", max_samples=1)
         p5 = _GateCollector("p5", max_samples=1)
@@ -2098,10 +3009,20 @@ class ZeroLeakAuditor:
         if (p3.hits | p4.hits | p5.hits | p6.hits) == 0:
             return
 
-        # Slow path (rare): pinpoint exact table.column for each cell in the hit batch.
+        # Slow path (rare): pinpoint exact table.column with per-row platform/UMO scoping.
         need_text_gates = (p3.hits | p4.hits | p6.hits) > 0
         need_fts_gate = is_fts_shadow and p5.hits > 0
-        for col_name, text_val in batch_cells:
+        row_allowed_cache: Dict[int, FrozenSet[str]] = {}
+        for col_name, text_val, row_obj in batch_cells:
+            rid = id(row_obj)
+            row_allowed = row_allowed_cache.get(rid)
+            if row_allowed is None:
+                row_allowed = self._sqlite_row_allowed_sids(
+                    row=row_obj, col_names=col_names, context=compiled.context
+                )
+                row_allowed_cache[rid] = row_allowed
+                if row_allowed:
+                    live_retained_bare_ids.update(row_allowed)
             location = f"{norm_path}::{table_name}.{col_name}"
             if need_text_gates:
                 self._scan_text_window(
@@ -2113,6 +3034,7 @@ class ZeroLeakAuditor:
                     g3=g3,
                     g4=g4,
                     g6=g6,
+                    row_allowed_sids=row_allowed,
                 )
             if need_fts_gate:
                 self._scan_text_for_fts_residue(
@@ -2120,6 +3042,7 @@ class ZeroLeakAuditor:
                     text=text_val,
                     compiled=compiled,
                     collector=g5,
+                    row_allowed_sids=row_allowed,
                 )
 
     def _scan_sqlite_table(
@@ -2135,6 +3058,7 @@ class ZeroLeakAuditor:
         g4: _GateCollector,
         g5: _GateCollector,
         g6: _GateCollector,
+        live_retained_bare_ids: Set[str],
     ) -> None:
         quoted = _quote_sqlite_ident(table_name)
         try:
@@ -2152,7 +3076,7 @@ class ZeroLeakAuditor:
         col_is_platform = [c.lower() in SQLITE_PLATFORM_COLUMNS for c in col_names]
         has_numeric_targets = bool(compiled.numeric_owner_ids or compiled.numeric_private_sessions)
 
-        batch_cells: List[Tuple[str, str]] = []
+        batch_cells: List[Tuple[str, str, Sequence[Any]]] = []
         batch_chars = 0
 
         while True:
@@ -2167,26 +3091,34 @@ class ZeroLeakAuditor:
                     if isinstance(val, int):
                         if has_numeric_targets:
                             s_val = str(val)
-                            if s_val in compiled.numeric_owner_ids:
+                            if (
+                                s_val in compiled.numeric_owner_ids
+                                or s_val in compiled.numeric_private_sessions
+                            ):
+                                row_allowed = self._sqlite_row_allowed_sids(
+                                    row=row, col_names=col_names, context=compiled.context
+                                )
+                                if s_val in row_allowed:
+                                    live_retained_bare_ids.add(s_val)
+                                    continue
                                 col_name = (
                                     col_names[col_idx]
                                     if col_idx < len(col_names)
                                     else f"col{col_idx}"
                                 )
                                 loc = f"{norm_path}::{table_name}.{col_name}"
-                                g3.add(f"{loc} [owner_id]: {mask_sensitive(s_val)}")
-                                if is_fts_shadow:
-                                    g5.add(f"{loc} [fts_owner_residue]: {mask_sensitive(s_val)}")
-                            if s_val in compiled.numeric_private_sessions:
-                                col_name = (
-                                    col_names[col_idx]
-                                    if col_idx < len(col_names)
-                                    else f"col{col_idx}"
-                                )
-                                loc = f"{norm_path}::{table_name}.{col_name}"
-                                g3.add(f"{loc} [private_session_id]: {mask_sensitive(s_val)}")
-                                if is_fts_shadow:
-                                    g5.add(f"{loc} [fts_private_session]: {mask_sensitive(s_val)}")
+                                if s_val in compiled.numeric_owner_ids:
+                                    g3.add(f"{loc} [owner_id]: {mask_sensitive(s_val)}")
+                                    if is_fts_shadow:
+                                        g5.add(
+                                            f"{loc} [fts_owner_residue]: {mask_sensitive(s_val)}"
+                                        )
+                                if s_val in compiled.numeric_private_sessions:
+                                    g3.add(f"{loc} [private_session_id]: {mask_sensitive(s_val)}")
+                                    if is_fts_shadow:
+                                        g5.add(
+                                            f"{loc} [fts_private_session]: {mask_sensitive(s_val)}"
+                                        )
                         continue
 
                     col_name = (
@@ -2203,6 +3135,7 @@ class ZeroLeakAuditor:
                                 blob=raw_blob,
                                 compiled=compiled,
                                 collector=g5,
+                                live_retained_bare_ids=frozenset(live_retained_bare_ids),
                             )
                         if b"\x00" in raw_blob:
                             continue
@@ -2215,6 +3148,27 @@ class ZeroLeakAuditor:
 
                     if not text_val:
                         continue
+
+                    if compiled.scoped_retained_sids:
+                        if col_idx < len(col_names) and col_is_platform[col_idx]:
+                            plat_allowed = compiled.context.retained_bare_ids_for_platform(
+                                text_val
+                            )
+                            if plat_allowed:
+                                row_joined = " ".join(str(c) for c in row if c is not None)
+                                for sid in plat_allowed:
+                                    if sid in row_joined:
+                                        live_retained_bare_ids.add(sid)
+                        elif compiled.retained_umo_literals and (
+                            ":FriendMessage:" in text_val
+                            or ":OtherMessage:" in text_val
+                            or "webchat!" in text_val.lower()
+                        ):
+                            for r_umo in compiled.retained_umo_literals:
+                                if r_umo in text_val:
+                                    live_retained_bare_ids.update(
+                                        compiled.context.retained_bare_ids_for_umo(r_umo)
+                                    )
 
                     if col_idx < len(col_names) and compiled.private_chat_policy != "keep_all":
                         if col_is_private_type[col_idx]:
@@ -2253,6 +3207,7 @@ class ZeroLeakAuditor:
                             self._flush_sqlite_text_batch(
                                 norm_path=norm_path,
                                 table_name=table_name,
+                                col_names=col_names,
                                 batch_cells=batch_cells,
                                 is_fts_shadow=is_fts_shadow,
                                 compiled=compiled,
@@ -2260,27 +3215,31 @@ class ZeroLeakAuditor:
                                 g4=g4,
                                 g5=g5,
                                 g6=g6,
+                                live_retained_bare_ids=live_retained_bare_ids,
                             )
                             batch_cells.clear()
                             batch_chars = 0
                         self._flush_sqlite_text_batch(
                             norm_path=norm_path,
                             table_name=table_name,
-                            batch_cells=[(col_name, text_val)],
+                            col_names=col_names,
+                            batch_cells=[(col_name, text_val, row)],
                             is_fts_shadow=is_fts_shadow,
                             compiled=compiled,
                             g3=g3,
                             g4=g4,
                             g5=g5,
                             g6=g6,
+                            live_retained_bare_ids=live_retained_bare_ids,
                         )
                     else:
-                        batch_cells.append((col_name, text_val))
+                        batch_cells.append((col_name, text_val, row))
                         batch_chars += cell_len + 1
                         if batch_chars >= SQLITE_TEXT_BATCH_CHARS:
                             self._flush_sqlite_text_batch(
                                 norm_path=norm_path,
                                 table_name=table_name,
+                                col_names=col_names,
                                 batch_cells=batch_cells,
                                 is_fts_shadow=is_fts_shadow,
                                 compiled=compiled,
@@ -2288,6 +3247,7 @@ class ZeroLeakAuditor:
                                 g4=g4,
                                 g5=g5,
                                 g6=g6,
+                                live_retained_bare_ids=live_retained_bare_ids,
                             )
                             batch_cells.clear()
                             batch_chars = 0
@@ -2296,6 +3256,7 @@ class ZeroLeakAuditor:
             self._flush_sqlite_text_batch(
                 norm_path=norm_path,
                 table_name=table_name,
+                col_names=col_names,
                 batch_cells=batch_cells,
                 is_fts_shadow=is_fts_shadow,
                 compiled=compiled,
@@ -2303,6 +3264,7 @@ class ZeroLeakAuditor:
                 g4=g4,
                 g5=g5,
                 g6=g6,
+                live_retained_bare_ids=live_retained_bare_ids,
             )
 
     @staticmethod
@@ -2376,15 +3338,39 @@ class ZeroLeakAuditor:
         text: str,
         compiled: _CompiledPatterns,
         collector: _GateCollector,
+        row_allowed_sids: FrozenSet[str] = frozenset(),
     ) -> None:
         if not text:
             return
         text_lower = text.lower()
         policy = compiled.private_chat_policy
+
+        retained_spans: Optional[List[Tuple[int, int]]] = None
+
+        def _in_retained_umo(ms: int, me: int) -> bool:
+            nonlocal retained_spans
+            if not compiled.retained_umo_literals:
+                return False
+            if retained_spans is None:
+                spans: List[Tuple[int, int]] = []
+                for r_umo in compiled.retained_umo_literals:
+                    if r_umo not in text:
+                        continue
+                    r_len = len(r_umo)
+                    p = text.find(r_umo)
+                    while p != -1:
+                        spans.append((p, p + r_len))
+                        p = text.find(r_umo, p + r_len)
+                retained_spans = spans
+            return any(rs <= ms and me <= re_ for rs, re_ in retained_spans)
+
         for oid, pattern in compiled.owner_patterns:
-            if oid not in text:
+            if oid in row_allowed_sids or oid not in text:
                 continue
+            is_scoped = oid in compiled.scoped_retained_sids
             for match in pattern.finditer(text):
+                if is_scoped and _in_retained_umo(match.start(), match.end()):
+                    continue
                 collector.add(f"{location} [fts_owner_residue]: {mask_sensitive(match.group(0))}")
         for umo in compiled.private_umo_literals:
             if umo in text:
@@ -2410,9 +3396,12 @@ class ZeroLeakAuditor:
                             )
                             break
         for sid, pattern in compiled.private_session_patterns:
-            if sid not in text:
+            if sid in row_allowed_sids or sid not in text:
                 continue
+            is_scoped = sid in compiled.scoped_retained_sids
             for match in pattern.finditer(text):
+                if is_scoped and _in_retained_umo(match.start(), match.end()):
+                    continue
                 collector.add(
                     f"{location} [fts_private_session]: {mask_sensitive(match.group(0))}"
                 )
@@ -2440,12 +3429,24 @@ class ZeroLeakAuditor:
         blob: bytes,
         compiled: _CompiledPatterns,
         collector: _GateCollector,
+        live_retained_bare_ids: FrozenSet[str] = frozenset(),
     ) -> None:
         if not blob:
             return
         blob_lower: Optional[bytes] = None
-        for category, orig, needle_utf8, needle_utf16, needle_ci in compiled.raw_sqlite_needles:
-            matched = needle_utf8 in blob or needle_utf16 in blob
+        for (
+            category,
+            orig,
+            needle_utf8,
+            needle_utf16le,
+            needle_utf16be,
+            needle_ci,
+        ) in compiled.raw_sqlite_needles:
+            if orig in compiled.scoped_retained_sids and orig in live_retained_bare_ids:
+                continue
+            matched = (
+                needle_utf8 in blob or needle_utf16le in blob or needle_utf16be in blob
+            )
             if not matched and needle_ci is not None:
                 if blob_lower is None:
                     blob_lower = blob.lower()
@@ -2522,6 +3523,8 @@ class ZeroLeakAuditor:
         db_path: Path,
         compiled: _CompiledPatterns,
         collector: _GateCollector,
+        live_retained_bare_ids: FrozenSet[str] = frozenset(),
+        freelist_count: int = 0,
     ) -> None:
         prev_tail = b""
         seen_hits: Set[Tuple[str, str]] = set()
@@ -2535,6 +3538,30 @@ class ZeroLeakAuditor:
                 f"{norm_path} [raw_sqlite_residue:{rule_id}]: {mask_sensitive(matched)}"
             )
 
+        def _scan_home_path_snippet(snippet: str) -> None:
+            if not snippet:
+                return
+            for rule_id, pat in OS_HOME_PATH_PATTERNS:
+                for match in pat.finditer(snippet):
+                    username = match.group(1).strip().lower()
+                    if (
+                        username in SAFE_REDACTION_PLACEHOLDERS
+                        and username not in compiled.os_usernames_lower
+                    ):
+                        continue
+                    key = (rule_id, username)
+                    if key not in seen_hits:
+                        seen_hits.add(key)
+                        collector.add(
+                            f"{norm_path} [raw_sqlite_residue:{rule_id}]: "
+                            f"{_mask_os_path_match(rule_id)}"
+                        )
+            if compiled.os_username_path_patterns:
+                snip_lower = snippet.lower()
+                for uname, uname_lower, pat in compiled.os_username_path_patterns:
+                    if uname_lower in snip_lower and pat.search(snippet):
+                        _record_raw_hit("os_username_path", uname)
+
         with db_path.open("rb") as fh:
             while True:
                 chunk = fh.read(RAW_SQLITE_CHUNK_BYTES)
@@ -2542,23 +3569,38 @@ class ZeroLeakAuditor:
                     break
                 window = prev_tail + chunk
                 window_lower: Optional[bytes] = None
+                has_nul = b"\x00" in window
 
-                # 1. Exact C-speed byte needle scans (UTF-8, UTF-16LE, case-insensitive denylist).
+                # 1. Exact C-speed byte needle scans (UTF-8, UTF-16LE, UTF-16BE, CI denylist).
                 for (
                     category,
                     orig,
                     needle_utf8,
-                    needle_utf16,
+                    needle_utf16le,
+                    needle_utf16be,
                     needle_ci,
                 ) in compiled.raw_sqlite_needles:
+                    # On live pages, a platform-scoped bare ID verified present in retained
+                    # live rows of this DB is allowed (freelist pages still scanned strictly).
+                    if orig in compiled.scoped_retained_sids and orig in live_retained_bare_ids:
+                        continue
                     key = (category, orig)
                     if key in seen_hits:
                         continue
-                    found = needle_utf8 in window or needle_utf16 in window
+                    found = (
+                        needle_utf8 in window
+                        or (has_nul and (needle_utf16le in window or needle_utf16be in window))
+                    )
                     if not found and needle_ci is not None:
                         if window_lower is None:
                             window_lower = window.lower()
-                        found = needle_ci in window_lower
+                        found = needle_ci in window_lower or (
+                            has_nul
+                            and (
+                                orig.lower().encode("utf-16le") in window_lower
+                                or orig.lower().encode("utf-16be") in window_lower
+                            )
+                        )
                     if found:
                         seen_hits.add(key)
                         collector.add(
@@ -2566,12 +3608,12 @@ class ZeroLeakAuditor:
                             f"{mask_sensitive(orig)}"
                         )
 
-                # 2. Fast C-speed byte-prefix scans for universal secret tokens (local slice only).
+                # 2. Fast C-speed byte-prefix scans for universal secrets (UTF-8 + UTF-16LE/BE).
                 for trigger_bytes, rule_ids in _RAW_SECRET_BYTE_TRIGGERS:
                     pos = window.find(trigger_bytes)
                     while pos != -1:
-                        snippet = window[max(0, pos - 64) : pos + 384].decode(
-                            "utf-8", errors="ignore"
+                        snippet = _ascii_clean_binary_snippet(
+                            window[max(0, pos - 64) : pos + 384], "utf-8"
                         )
                         for rule_id in rule_ids:
                             pat = _UNIVERSAL_SECRET_BY_ID[rule_id]
@@ -2579,7 +3621,25 @@ class ZeroLeakAuditor:
                                 _record_raw_hit(rule_id, match.group(0))
                         pos = window.find(trigger_bytes, pos + len(trigger_bytes))
 
-                # 3. Local-slice scans for non-fixed-prefix tokens (only when hinted).
+                if has_nul:
+                    for enc_name, trig_table in (
+                        ("utf-16le", _RAW_SECRET_BYTE_TRIGGERS_U16LE),
+                        ("utf-16be", _RAW_SECRET_BYTE_TRIGGERS_U16BE),
+                    ):
+                        for trigger_bytes, rule_ids in trig_table:
+                            pos = window.find(trigger_bytes)
+                            while pos != -1:
+                                start = pos - 64 if pos >= 64 else (pos & 1)
+                                snippet = _ascii_clean_binary_snippet(
+                                    window[start : pos + 512], enc_name
+                                )
+                                for rule_id in rule_ids:
+                                    pat = _UNIVERSAL_SECRET_BY_ID[rule_id]
+                                    for match in pat.finditer(snippet):
+                                        _record_raw_hit(rule_id, match.group(0))
+                                pos = window.find(trigger_bytes, pos + len(trigger_bytes))
+
+                # 3. Local-slice scans for non-fixed-prefix tokens (UTF-8 + UTF-16LE/BE).
                 if b"://" in window and b"@" in window:
                     pos = window.find(b"://")
                     while pos != -1:
@@ -2609,8 +3669,21 @@ class ZeroLeakAuditor:
                         )
                         for match in tg_pat.finditer(snippet):
                             _record_raw_hit("telegram_bot_token", match.group(0))
+                    if has_nul:
+                        for enc_name, tg_u16_re in (
+                            ("utf-16le", _RAW_TG_TOKEN_U16LE_RE),
+                            ("utf-16be", _RAW_TG_TOKEN_U16BE_RE),
+                        ):
+                            for bmatch in tg_u16_re.finditer(window):
+                                start = bmatch.start()
+                                raw_slice = window[max(0, start - 4) : bmatch.end() + 4]
+                                snippet = raw_slice[: len(raw_slice) & ~1].decode(
+                                    enc_name, errors="ignore"
+                                )
+                                for match in tg_pat.finditer(snippet):
+                                    _record_raw_hit("telegram_bot_token", match.group(0))
 
-                # 4. Fast C-speed private UMO byte scans (FriendMessage / OtherMessage / webchat!).
+                # 4. Private UMO byte scans (UTF-8 + UTF-16LE/BE).
                 if compiled.private_chat_policy != "keep_all":
                     for marker in (b"FriendMessage", b"OtherMessage"):
                         retained_spans = compiled.retained_raw_marker_spans.get(marker, ())
@@ -2673,52 +3746,148 @@ class ZeroLeakAuditor:
                                 _record_raw_hit("private_umo_webchat", matched_wc)
                             pos = window.find(wc_marker, pos + len(wc_marker))
 
+                    if has_nul:
+                        for enc_name, markers, is_wc in (
+                            ("utf-16le", _RAW_UMO_MARKERS_U16LE, False),
+                            ("utf-16be", _RAW_UMO_MARKERS_U16BE, False),
+                            ("utf-16le", _RAW_WEBCHAT_MARKERS_U16LE, True),
+                            ("utf-16be", _RAW_WEBCHAT_MARKERS_U16BE, True),
+                        ):
+                            umo_re = (
+                                _PRIVATE_WEBCHAT_UMO_RE if is_wc else _PRIVATE_UMO_INLINE_RE
+                            )
+                            tag = "private_umo_webchat" if is_wc else "private_umo_friend"
+                            for marker in markers:
+                                pos = window.find(marker)
+                                while pos != -1:
+                                    start = pos - 128 if pos >= 128 else (pos & 1)
+                                    raw_slice = window[start : pos + 512]
+                                    snippet = raw_slice[: len(raw_slice) & ~1].decode(
+                                        enc_name, errors="ignore"
+                                    )
+                                    for match in umo_re.finditer(snippet):
+                                        matched_u = match.group(0)
+                                        if (
+                                            compiled.private_chat_policy == "whitelist_only"
+                                            and compiled.context.is_retained_private_value(
+                                                matched_u,
+                                                platform_id="webchat" if is_wc else "",
+                                            )
+                                        ):
+                                            continue
+                                        _record_raw_hit(tag, matched_u)
+                                    pos = window.find(marker, pos + len(marker))
+
+                # 5. OS home paths & os_usernames in raw SQLite bytes (UTF-8 + UTF-16, M-6).
+                if window_lower is None:
+                    window_lower = window.lower()
+                for hp_trig in _RAW_HOME_PATH_UTF8_TRIGGERS:
+                    pos = window_lower.find(hp_trig)
+                    while pos != -1:
+                        snippet = window[max(0, pos - 32) : pos + 256].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        _scan_home_path_snippet(snippet)
+                        pos = window_lower.find(hp_trig, pos + len(hp_trig))
+
+                if has_nul:
+                    for enc_name, hp_trigs in (
+                        ("utf-16le", _RAW_HOME_PATH_U16LE_TRIGGERS),
+                        ("utf-16be", _RAW_HOME_PATH_U16BE_TRIGGERS),
+                    ):
+                        for hp_trig in hp_trigs:
+                            pos = window_lower.find(hp_trig)
+                            while pos != -1:
+                                start = pos - 32 if pos >= 32 else (pos & 1)
+                                raw_slice = window[start : pos + 384]
+                                snippet = raw_slice[: len(raw_slice) & ~1].decode(
+                                    enc_name, errors="ignore"
+                                )
+                                _scan_home_path_snippet(snippet)
+                                pos = window_lower.find(hp_trig, pos + len(hp_trig))
+
                 prev_tail = (
                     chunk[-RAW_SQLITE_OVERLAP_BYTES:]
                     if len(chunk) > RAW_SQLITE_OVERLAP_BYTES
                     else chunk
                 )
 
+        # 6. Strict freelist-page scan for platform-scoped bare IDs when DB was not vacuumed!
+        if freelist_count > 0 and compiled.scoped_retained_sids and live_retained_bare_ids:
+            scoped_needles = [
+                n
+                for n in compiled.raw_sqlite_needles
+                if n[1] in compiled.scoped_retained_sids and n[1] in live_retained_bare_ids
+            ]
+            if scoped_needles:
+                for page in _iter_sqlite_freelist_pages(db_path):
+                    page_has_nul = b"\x00" in page
+                    for category, orig, u8, u16le, u16be, _ci in scoped_needles:
+                        key = (category, orig)
+                        if key in seen_hits:
+                            continue
+                        if u8 in page or (page_has_nul and (u16le in page or u16be in page)):
+                            seen_hits.add(key)
+                            collector.add(
+                                f"{norm_path} [raw_sqlite_freelist:{category}]: "
+                                f"{mask_sensitive(orig)}"
+                            )
+
     # ------------------------------------------------------------------
-    # Gate 7: databases/main_db.json & cmd_config.json Invariants
+    # Gate 7: databases/main_db.json, cmd_config.json & abconf_*.json Invariants
     # ------------------------------------------------------------------
+    @staticmethod
+    def _check_config_admins_invariant(
+        member_path: str,
+        raw_bytes: bytes,
+        collector: _GateCollector,
+    ) -> None:
+        """Enforce non-negotiable ``admins_id == ['astrbot']`` on core & profile configs (H-5)."""
+        try:
+            cfg_obj = json.loads(raw_bytes.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            collector.add(f"{member_path} is not valid UTF-8 JSON: {exc}")
+            return
+        if not isinstance(cfg_obj, Mapping):
+            collector.add(f"{member_path} top-level value must be a JSON object")
+            return
+        if "admins_id" not in cfg_obj:
+            return
+        admins_val = cfg_obj.get("admins_id")
+        if not isinstance(admins_val, list):
+            collector.add(f"{member_path} admins_id must be a list")
+            return
+        bad_admins = [
+            str(x).strip()
+            for x in admins_val
+            if str(x).strip() and str(x).strip().lower() != "astrbot"
+        ]
+        if bad_admins:
+            collector.add(
+                f"{member_path} admins_id must be reset to ['astrbot'] "
+                f"(found {len(bad_admins)} non-placeholder admin ID(s))",
+                count=len(bad_admins),
+            )
+
     def _check_main_db_invariants(
         self,
         *,
         main_db_bytes: Optional[bytes],
         cmd_config_bytes: Optional[bytes],
+        abconf_bytes_map: Optional[Mapping[str, bytes]] = None,
         context: AuditContext,
         compiled: _CompiledPatterns,
         collector: _GateCollector,
     ) -> None:
-        # 0. Non-negotiable: config/cmd_config.json["admins_id"] must NEVER contain real
-        #    admin/owner IDs in ANY private_chat_policy mode (even whitelist_only / keep_all).
-        #    Decodes with utf-8-sig (handles AstrBot's UTF-8 BOM) and fails closed on parse error.
+        # 0. Non-negotiable: config/cmd_config.json AND every directories/config/abconf_*.json
+        #    must NEVER contain real admin/owner IDs in ANY private_chat_policy mode (H-5).
         if cmd_config_bytes is not None:
-            try:
-                cmd_cfg = json.loads(cmd_config_bytes.decode("utf-8-sig"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                collector.add(f"config/cmd_config.json is not valid UTF-8 JSON: {exc}")
-                cmd_cfg = None
-            else:
-                if not isinstance(cmd_cfg, Mapping):
-                    collector.add("config/cmd_config.json top-level value must be a JSON object")
-                elif "admins_id" in cmd_cfg:
-                    admins_val = cmd_cfg.get("admins_id")
-                    if not isinstance(admins_val, list):
-                        collector.add("config/cmd_config.json admins_id must be a list")
-                    else:
-                        bad_admins = [
-                            str(x).strip()
-                            for x in admins_val
-                            if str(x).strip() and str(x).strip().lower() != "astrbot"
-                        ]
-                        if bad_admins:
-                            collector.add(
-                                "config/cmd_config.json admins_id must be reset to ['astrbot'] "
-                                f"(found {len(bad_admins)} non-placeholder admin ID(s))",
-                                count=len(bad_admins),
-                            )
+            self._check_config_admins_invariant(
+                "config/cmd_config.json", cmd_config_bytes, collector
+            )
+        if abconf_bytes_map:
+            for ab_path, ab_bytes in sorted(abconf_bytes_map.items()):
+                self._check_config_admins_invariant(ab_path, ab_bytes, collector)
 
         if main_db_bytes is None:
             collector.add("databases/main_db.json is missing from archive")
@@ -2996,6 +4165,15 @@ class ZeroLeakAuditor:
         collector: _GateCollector,
     ) -> None:
         raw_plat = str(row.get("platform_id") or "").strip()
+        effective_plat = raw_plat
+        if not effective_plat:
+            for u_field in ("umo", "unified_msg_origin", "target_umo"):
+                u_raw = row.get(u_field)
+                if isinstance(u_raw, str) and u_raw.strip():
+                    parsed_row_u = parse_umo(u_raw)
+                    if parsed_row_u is not None:
+                        effective_plat = parsed_row_u.platform_id
+                        break
         platform_id = raw_plat.lower()
         if platform_id == "webchat":
             if context.private_chat_policy == "strip_all" or not context.has_retained_webchat():
@@ -3029,6 +4207,11 @@ class ZeroLeakAuditor:
                     f"{mask_sensitive(sess_val)}"
                 )
 
+        row_allowed_sids = (
+            context.retained_bare_ids_for_platform(effective_plat)
+            if effective_plat and context.private_chat_policy == "whitelist_only"
+            else set()
+        )
         for key in (
             "user_id",
             "sender_id",
@@ -3044,15 +4227,18 @@ class ZeroLeakAuditor:
             text = str(raw_val).strip()
             if not text:
                 continue
-            if self._is_forbidden_private_identity_string(
-                text, context, platform_id=raw_plat
-            ):
-                collector.add(
-                    f"{table_name}[{row_idx}].{key} contains private identity: "
-                    f"{mask_sensitive(text)}"
-                )
+            if self._is_private_identity_string(text, context):
+                if self._is_forbidden_private_identity_string(
+                    text, context, platform_id=effective_plat
+                ):
+                    collector.add(
+                        f"{table_name}[{row_idx}].{key} contains private identity: "
+                        f"{mask_sensitive(text)}"
+                    )
                 continue
             for oid, pat in compiled.owner_patterns:
+                if oid in row_allowed_sids:
+                    continue
                 if oid in text and pat.search(text):
                     collector.add(
                         f"{table_name}[{row_idx}].{key} contains owner ID: "

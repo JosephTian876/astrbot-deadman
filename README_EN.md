@@ -45,7 +45,7 @@ Honest boundaries matter more than feature checklists. Review this table before 
 - **Smart Plugin Metadata & 4-Tier Disposition**: Automatically extracts localized Chinese/i18n plugin titles and descriptions (`metadata.yaml` + `.astrbot-plugin/i18n/`), detects uninstalled **`Leftover` (`is_orphan_data`)** `plugin_data/` directories, and provides 1-click presets, multi-select batch actions, an expandable `plugin_data/` file drawer, and rich hover tooltips; unknown plugins default safely to **`Plugin Only · No Data` (`holdback`)**.
 - **Independent 7-Gate Zero-Leak Audit & ~3.6× Faster SQLite Scrubbing**: Every built archive passes 7 hard-fail black-box gates (manifest SHA-256 integrity, forbidden paths & runtime DBs, policy-scoped owner/private identity verification, credentials & relay hosts, SQLite `PRAGMA secure_delete=ON` / `VACUUM` freelist & FTS5 check, OS home paths & custom denylist, main DB chain & security-table invariants), backed by an optimized batched SQLite scrubbing engine (**~3.6× faster** on large AstrBot databases). **Any single hit (`total_hits > 0`) deletes build artifacts and blocks upload.**
 - **Generic Folder Adapter (`folder`)**: Package any arbitrary directory with `.deadmanignore`, strict anti-symlink/junction escape enforcement, read-only snapshots of live WAL SQLite databases, `scan_only` vs `scrub_and_audit` modes, and ZIP64 splitting.
-- **Optional AEAD Encrypted Vault Mode (v1.0 Opt-In, Default OFF)**: Keep public community restores frictionless by default, or opt in to `ADME1` streaming authenticated encryption (`AES-256-GCM` + `scrypt`) for sensitive vaults—automatically bundling a zero-dependency offline decryptor (`decrypt_archive.py`).
+- **Optional AEAD Encrypted Vault Mode (Opt-In, Default OFF)**: Keep public community restores frictionless by default, or opt in to `ADME1` streaming authenticated encryption (`AES-256-GCM` + `scrypt`) for sensitive vaults—automatically bundling a zero-dependency offline decryptor (`decrypt_archive.py`).
 - **Cloud 48h Offline Pre-Warning & Trusted Contacts Post-Release Notice**: Even when your PC is powered off, GitHub Actions still dispatches 48h offline alerts to your channels; after public handover, it automatically notifies configured trusted contacts with the release URL and restore instructions.
 - **AstrBot Owner Chat Auto-Keepalive**: Ideal for headless servers without keyboard/mouse input—inspects AstrBot SQLite databases read-only (`mode=ro`) for genuine owner-initiated turns (`turn.started` with `trigger.kind IN ('agent', 'im_wake')`), **strictly excluding bot `cron` and `subagent` jobs** to prevent false liveness.
 - **10-Platform Zero-Dependency Webhook Hub**: Pure Python stdlib notifications for **Telegram, Discord, Bark, ServerChan, PushPlus, Feishu/Lark, DingTalk, WeCom, ntfy, and Generic JSON**, alongside AstrBot OpenAPI, desktop toasts, and SMTP email—each individually testable in the Web UI.
@@ -172,7 +172,7 @@ docker compose ps
 | `astrbot-deadman arm` / `disarm` | Arm live handover or return to Drill mode |
 | `astrbot-deadman unlock-trigger` | Explicitly unlock post-trigger `trigger_locked` read-only state |
 | `astrbot-deadman decrypt <file.enc>` | Decrypt an `ADME1` encrypted archive interactively |
-| `astrbot-deadman tasks install\|uninstall\|status` | Manage native OS scheduled tasks |
+| `astrbot-deadman tasks {install\|uninstall\|status} [--scope guardian\|web\|all]` | Manage native OS scheduled tasks (`guardian` tick+backup, `web` silent console autostart, or `all`) |
 
 ---
 

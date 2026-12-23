@@ -123,6 +123,79 @@ def ensure_within_root(candidate: Path, root: Path) -> Path:
     return candidate_resolved
 
 
+def _is_plausible_utf16_sample(data: bytes, encoding: str) -> bool:
+    """Return True if an even-length byte sample decodes cleanly as printable text."""
+    even_len = len(data) & ~1
+    if even_len < 4:
+        return False
+    try:
+        decoded = data[:even_len].decode(encoding, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    if not decoded:
+        return False
+    printable = sum(
+        1
+        for ch in decoded
+        if ch in ("\t", "\n", "\r") or (ord(ch) >= 32 and ch.isprintable())
+    )
+    return (printable / len(decoded)) >= 0.85
+
+
+def detect_text_encoding(sample: bytes) -> Optional[str]:
+    """Detect UTF-8, UTF-16LE/BE, or UTF-32LE/BE text encoding from a header sample.
+
+    Recognizes UTF-16/UTF-32 BOMs as well as BOM-less alternating-NUL UTF-16LE/BE
+    text so UTF-16 files can never silently bypass secret or PII scanning. Returns
+    ``None`` for SQLite headers and arbitrary binary blobs containing NUL bytes.
+    """
+    if not sample:
+        return "utf-8"
+    if sample.startswith(SQLITE_MAGIC):
+        return None
+    if sample.startswith(b"\xff\xfe\x00\x00"):
+        return "utf-32-le"
+    if sample.startswith(b"\x00\x00\xfe\xff"):
+        return "utf-32-be"
+    if sample.startswith(b"\xff\xfe"):
+        return "utf-16-le"
+    if sample.startswith(b"\xfe\xff"):
+        return "utf-16-be"
+    if b"\x00" not in sample:
+        return "utf-8"
+
+    probe = sample[:4096]
+    even_len = len(probe) & ~1
+    if even_len < 4:
+        return None
+    pairs = even_len // 2
+    even_bytes = probe[0:even_len:2]
+    odd_bytes = probe[1:even_len:2]
+
+    le_ascii = 0
+    be_ascii = 0
+    zero_zero = 0
+    for eb, ob in zip(even_bytes, odd_bytes, strict=True):
+        if eb == 0 and ob == 0:
+            zero_zero += 1
+        elif ob == 0 and (eb in (9, 10, 13) or 32 <= eb <= 126):
+            le_ascii += 1
+        elif eb == 0 and (ob in (9, 10, 13) or 32 <= ob <= 126):
+            be_ascii += 1
+
+    if (zero_zero / pairs) >= 0.05:
+        return None
+
+    min_hits = 2 if pairs <= 4 else 3
+    if le_ascii >= min_hits and le_ascii > be_ascii * 2:
+        if (le_ascii / pairs) >= 0.25 or _is_plausible_utf16_sample(probe, "utf-16-le"):
+            return "utf-16-le"
+    if be_ascii >= min_hits and be_ascii > le_ascii * 2:
+        if (be_ascii / pairs) >= 0.25 or _is_plausible_utf16_sample(probe, "utf-16-be"):
+            return "utf-16-be"
+    return None
+
+
 def is_sqlite_file(path: Path) -> bool:
     """Return True if ``path`` is a regular file beginning with the SQLite 3 magic header."""
     target = Path(path)
@@ -434,7 +507,7 @@ def parse_checksums_file(checksums_path: Path) -> Dict[str, str]:
     """Parse a ``SHA256SUMS.txt`` file into ``{filename: sha256_lower}``."""
     target = Path(checksums_path)
     mapping: Dict[str, str] = {}
-    for raw_line in target.read_text(encoding="utf-8").splitlines():
+    for raw_line in target.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -851,6 +924,7 @@ __all__ = [
     "SecurityPathError",
     "check_free_disk_space",
     "compute_file_sha256",
+    "detect_text_encoding",
     "ensure_within_root",
     "get_adapter",
     "is_sqlite_file",

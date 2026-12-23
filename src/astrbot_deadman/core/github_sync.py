@@ -89,6 +89,15 @@ _ARCHIVE_ASSET_NAME_RE = re.compile(
     r"(?:\.zip|\.tar\.gz|\.tgz|\.7z|\.enc|\.part\d+)$",
     re.IGNORECASE,
 )
+_CANONICAL_METADATA_NAMES: frozenset[str] = frozenset(
+    {
+        "standalone_decrypt.py",
+        "decrypt_archive.py",
+        "sha256sums.txt",
+        "restore-guide.md",
+        "audit-report.json",
+    }
+)
 
 # Thread-safe cache of (repo_lower, sha256(token)[:16]) pairs known to receive HTTP 403
 # on /actions/secrets so narrow Fine-Grained PATs skip redundant failing REST calls.
@@ -1063,6 +1072,8 @@ def _guess_content_type(filename: str) -> str:
         return "text/markdown; charset=utf-8"
     if lower.endswith(".json"):
         return "application/json"
+    if lower.endswith(".py"):
+        return "text/x-python; charset=utf-8"
     return "application/octet-stream"
 
 
@@ -1963,12 +1974,15 @@ class GitHubSyncClient:
         new_name: str,
     ) -> Tuple[bool, int, str]:
         url = f"{self.settings.api_base}/repos/{repo}/releases/assets/{asset_id}"
-        status, body, _headers = self._request_with_headers(
-            "PATCH",
-            url,
-            token=token,
-            json_body={"name": new_name},
-        )
+        try:
+            status, body, _headers = self._request_with_headers(
+                "PATCH",
+                url,
+                token=token,
+                json_body={"name": new_name},
+            )
+        except Exception as exc:
+            return (False, 0, _scrub_sensitive(str(exc), token))
         if status == 200:
             return (True, 200, "ok")
         return (False, status, _scrub_sensitive(_extract_api_error_detail(status, body), token))
@@ -1983,6 +1997,7 @@ class GitHubSyncClient:
         *,
         tag: Optional[str] = None,
         release_name: Optional[str] = None,
+        extra_metadata_paths: Optional[Sequence[Path]] = None,
         progress_cb: Optional[Callable[[str, int, int], None]] = None,
     ) -> ReleaseSyncResult:
         """Atomically upload new release assets and prune old ones ONLY after 100% success.
@@ -1993,6 +2008,9 @@ class GitHubSyncClient:
           2. Streams archive files from disk in constant low memory.
           3. On mid-upload failure, cleans up only partial newly-uploaded assets from
              the failed attempt while leaving all pre-existing verified assets intact.
+          4. Companion metadata assets (e.g. standalone_decrypt.py, SHA256SUMS.txt,
+             RESTORE-GUIDE.md, audit-report.json) preserve canonical filenames via
+             staging rename rather than timestamped archive names.
         """
         effective_tag = (tag or self.settings.release_tag).strip() or "latest-backup"
         effective_name = (release_name or self.settings.release_name).strip() or effective_tag
@@ -2007,21 +2025,47 @@ class GitHubSyncClient:
                 ok=False, tag=effective_tag, detail="No archive artifacts provided"
             )
 
-        artifact_paths = [Path(p) for p in artifacts]
         checksum_file = Path(checksums_path)
         optional_meta: List[Path] = []
-        if restore_guide_path is not None:
-            optional_meta.append(Path(restore_guide_path))
-        if audit_report_path is not None:
-            optional_meta.append(Path(audit_report_path))
+        seen_meta_names: Set[str] = {checksum_file.name.lower()}
 
-        for path in [*artifact_paths, checksum_file, *optional_meta]:
+        def _add_optional_meta(p: Path) -> None:
+            key = p.name.lower()
+            if key not in seen_meta_names:
+                seen_meta_names.add(key)
+                optional_meta.append(p)
+
+        if restore_guide_path is not None:
+            _add_optional_meta(Path(restore_guide_path))
+        if audit_report_path is not None:
+            _add_optional_meta(Path(audit_report_path))
+        if extra_metadata_paths:
+            for meta_p in extra_metadata_paths:
+                _add_optional_meta(Path(meta_p))
+
+        # Partition archive payloads vs canonical-name companion files (e.g. standalone_decrypt.py)
+        # so companion scripts/metadata are NEVER timestamp-mangled or uploaded twice.
+        archive_paths: List[Path] = []
+        for raw_art in artifacts:
+            art_path = Path(raw_art)
+            art_name_low = art_path.name.lower()
+            if art_name_low in seen_meta_names or art_name_low in _CANONICAL_METADATA_NAMES:
+                _add_optional_meta(art_path)
+            else:
+                archive_paths.append(art_path)
+
+        for path in [*archive_paths, checksum_file, *optional_meta]:
             if not path.is_file():
                 return ReleaseSyncResult(
                     ok=False,
                     tag=effective_tag,
                     detail=f"Missing required upload artifact: {path.name}",
                 )
+
+        if not archive_paths:
+            return ReleaseSyncResult(
+                ok=False, tag=effective_tag, detail="No archive artifacts provided"
+            )
 
         token, _source = self.resolve_token()
         if not token:
@@ -2031,7 +2075,7 @@ class GitHubSyncClient:
                 detail="No GitHub authentication token available",
             )
 
-        archive_sha256 = _sha256_file(artifact_paths[0])
+        archive_sha256 = _sha256_file(archive_paths[0])
 
         try:
             release_data, rel_status, rel_detail = self._ensure_release(
@@ -2081,7 +2125,7 @@ class GitHubSyncClient:
         archive_upload_plan: List[Tuple[Path, str]] = []
         archive_name_map: Dict[str, str] = {}
         archive_stems: Set[str] = set()
-        for local_path in artifact_paths:
+        for local_path in archive_paths:
             remote_name = _versioned_archive_name(
                 local_path.name, timestamp_tag, reserved_names
             )
@@ -2214,25 +2258,72 @@ class GitHubSyncClient:
         deleted_old_assets: List[str] = []
         deleted_ids: Set[int] = set()
         new_id_set = set(newly_uploaded_ids)
+        rename_errors: List[str] = []
+        rename_http_status: Optional[int] = None
 
         for new_asset_id, canonical_name, old_meta_asset in staged_renames:
             old_id = int(old_meta_asset["id"])
-            ok_del, _del_status = self._delete_release_asset(repo, token, old_id)
+            ok_del, del_status = self._delete_release_asset(repo, token, old_id)
             if ok_del:
                 deleted_ids.add(old_id)
                 deleted_old_assets.append(str(old_meta_asset["name"]))
-                self._rename_release_asset(repo, token, new_asset_id, canonical_name)
+                try:
+                    ok_ren, ren_status, ren_detail = self._rename_release_asset(
+                        repo, token, new_asset_id, canonical_name
+                    )
+                except Exception as exc:
+                    ok_ren, ren_status, ren_detail = (
+                        False,
+                        0,
+                        _scrub_sensitive(str(exc), token),
+                    )
+                if not ok_ren:
+                    rename_errors.append(f"{canonical_name}: {ren_detail}")
+                    if ren_status:
+                        rename_http_status = ren_status
+            else:
+                rename_errors.append(
+                    f"{canonical_name}: failed deleting superseded asset (HTTP {del_status})"
+                )
+                if del_status:
+                    rename_http_status = del_status
 
+        canonical_meta_lower = {
+            canonical_name.lower() for canonical_name, *_rest in meta_upload_plan
+        }
         for old_asset in existing_assets:
             old_id = int(old_asset["id"])
             old_name = str(old_asset["name"])
             if old_id in new_id_set or old_id in deleted_ids:
                 continue
-            if _is_superseded_archive_asset(old_name, archive_stems):
+            is_legacy_mangled_meta = any(
+                old_name.lower().startswith(f"{meta_low}-")
+                and _TIMESTAMP_TAG_RE.search(old_name[len(meta_low) + 1 :]) is not None
+                for meta_low in canonical_meta_lower
+            )
+            if is_legacy_mangled_meta or _is_superseded_archive_asset(old_name, archive_stems):
                 ok_del, _del_status = self._delete_release_asset(repo, token, old_id)
                 if ok_del:
                     deleted_ids.add(old_id)
                     deleted_old_assets.append(old_name)
+
+        if rename_errors:
+            return ReleaseSyncResult(
+                ok=False,
+                tag=effective_tag,
+                release_id=release_id,
+                release_url=release_url,
+                uploaded_assets=uploaded_final_names,
+                deleted_old_assets=deleted_old_assets,
+                archive_sha256=archive_sha256,
+                total_bytes=total_bytes,
+                detail=(
+                    "Uploaded release assets, but failed finalizing canonical metadata names: "
+                    + "; ".join(rename_errors)
+                ),
+                http_status=rename_http_status or last_http_status,
+                pat_expiry=self.last_pat_expiry,
+            )
 
         # Phase 3: Update release description if provided on an existing release.
         if release_body and rel_detail == "existing":

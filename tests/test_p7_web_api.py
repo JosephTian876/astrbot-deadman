@@ -22,6 +22,7 @@ import re
 import sqlite3
 import sys
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -29,7 +30,13 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import pytest
 
 from astrbot_deadman.core.config import DeadmanConfig, load_config, save_config
-from astrbot_deadman.core.interfaces import SchedulerProvider, SecretStore
+from astrbot_deadman.core.controller import DeadmanController
+from astrbot_deadman.core.interfaces import ActivityProvider, SchedulerProvider, SecretStore
+from astrbot_deadman.core.models import (
+    ActivitySignal,
+    LocalRuntimeState,
+    format_utc_datetime,
+)
 from astrbot_deadman.web.server import (
     SESSION_COOKIE_NAME,
     DeadmanWebServer,
@@ -676,7 +683,8 @@ def test_demo_backend_enriched_discovery_audit_and_config_replace(tmp_path: Path
         gate3_0 = next(
             g for g in boot0["audit"]["gates"] if g["gate_id"] == "gate_owner_and_private_identity"
         )
-        assert "strip_all" in gate3_0["detail"]
+        assert "清除全部私聊" in gate3_0["detail"]
+        assert "strip_all" not in gate3_0["detail"]
 
         # Demo GET /api/discover without include_private -> rich metadata + 0 private_chats list
         st_d0, _, raw_d0 = _http(srv.port, "GET", "/api/discover?adapter=astrbot", cookie=cookie)
@@ -775,7 +783,8 @@ def test_demo_backend_enriched_discovery_audit_and_config_replace(tmp_path: Path
         gate3_1 = next(
             g for g in audit1["gates"] if g["gate_id"] == "gate_owner_and_private_identity"
         )
-        assert "whitelist_only" in gate3_1["detail"] and "1" in gate3_1["detail"]
+        assert "白名单私聊" in gate3_1["detail"] and "1" in gate3_1["detail"]
+        assert "whitelist_only" not in gate3_1["detail"]
 
         # Switch to keep_all + English -> retained=3, Gate 3 detail English-only
         st_c2, _, _ = _http(
@@ -819,3 +828,170 @@ def test_pyproject_includes_modular_ui_package_data() -> None:
         '"web/ui/js/views/*"',
     ):
         assert pattern in text, f"Missing {pattern} in pyproject.toml package-data"
+
+
+# ---------------------------------------------------------------------------
+# 6. Live Activity Clock Sync in get_status() & GET /api/bootstrap
+# ---------------------------------------------------------------------------
+
+
+class _FakeActivityProvider(ActivityProvider):
+    """Deterministic activity provider tracking probe invocations."""
+
+    def __init__(
+        self,
+        winner: ActivitySignal,
+        signals: Optional[List[ActivitySignal]] = None,
+    ) -> None:
+        self.winner = winner
+        self.signals = list(signals) if signals is not None else [winner]
+        self.probe_calls = 0
+
+    @property
+    def name(self) -> str:
+        return self.winner.source or "fake_activity"
+
+    def probe(self) -> ActivitySignal:
+        self.probe_calls += 1
+        return self.winner
+
+    def probe_with_breakdown(self) -> Tuple[ActivitySignal, List[ActivitySignal]]:
+        self.probe_calls += 1
+        return self.winner, list(self.signals)
+
+
+def test_bootstrap_and_get_status_live_activity_sync_and_guards(tmp_path: Path) -> None:
+    fixed_now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
+    ten_min_ago = fixed_now - timedelta(minutes=10)
+    ten_min_ago_iso = format_utc_datetime(ten_min_ago)
+    now_iso = format_utc_datetime(fixed_now)
+
+    cfg, cfg_path = _make_cfg(tmp_path)
+    cfg.timing.warning_hours = 48.0
+    cfg.timing.trigger_hours = 72.0
+    save_config(cfg, cfg_path)
+
+    os_idle_sig = ActivitySignal(
+        source="os_idle",
+        last_alive_utc=fixed_now,
+        idle_seconds=0.0,
+        healthy=True,
+        detail="win32_idle=0.0s",
+    )
+    chat_sig = ActivitySignal(
+        source="astrbot_chat",
+        last_alive_utc=fixed_now - timedelta(minutes=30),
+        idle_seconds=1800.0,
+        healthy=True,
+        detail="owner_dm_idle=1800.0s",
+    )
+    activity = _FakeActivityProvider(winner=os_idle_sig, signals=[os_idle_sig, chat_sig])
+
+    ctrl = DeadmanController(
+        cfg,
+        config_path=cfg_path,
+        secret_store=_MemorySecretStore(),
+        activity_provider=activity,
+        clock=lambda: fixed_now,
+    )
+    ctrl.state_store.save(
+        LocalRuntimeState(
+            last_alive_utc=ten_min_ago_iso,
+            last_alive_source="scheduled_tick",
+        )
+    )
+
+    # 1. Default get_status(include_live_activity=False) stays 100% deterministic (zero probe!)
+    raw_default = ctrl.get_status(include_remote=False)
+    assert activity.probe_calls == 0
+    assert "activity_signals" not in raw_default
+    assert raw_default["last_alive_utc"] == ten_min_ago_iso
+    assert raw_default["last_alive_source"] == "scheduled_tick"
+    assert raw_default["idle_hours"] == pytest.approx(10.0 / 60.0, abs=1e-4)
+
+    # 2. GET /api/bootstrap probes ONCE, aligns big clock with live os_idle=0, zero disk mutation
+    with DeadmanWebServer(
+        cfg,
+        config_path=cfg_path,
+        port=0,
+        controller=ctrl,
+        scheduler_provider=_FakeScheduler(),
+        write_meta_file=False,
+    ) as srv:
+        cookie, _csrf, boot = _bootstrap_session(srv.port)
+        assert activity.probe_calls == 1
+        st = boot["status"]
+        assert st["idle_hours"] == 0.0
+        assert st["remaining_to_warning_hours"] == 48.0
+        assert st["remaining_to_trigger_hours"] == 72.0
+        assert st["last_alive_utc"] == now_iso
+        assert st["last_alive_source"] == "os_idle"
+        assert st["stage"] == "active"
+        assert len(st["activity_signals"]) == 2
+        assert st["activity_signals"][0]["source"] == "os_idle"
+        assert st["activity_signals"][0]["idle_seconds"] == 0.0
+
+        # Persisted local_state.json remains completely untouched (pure read-only!)
+        persisted = ctrl.state_store.load()
+        assert persisted.last_alive_utc == ten_min_ago_iso
+        assert persisted.last_alive_source == "scheduled_tick"
+
+        # 3. Fallback when winner.last_alive_utc is None (uses idle_seconds clamped <= now)
+        # Also proves a stale warning-stage state recovers to active when os_idle=0
+        ctrl.state_store.save(
+            LocalRuntimeState(
+                last_alive_utc=format_utc_datetime(fixed_now - timedelta(hours=50)),
+                last_alive_source="scheduled_tick",
+            )
+        )
+        activity.winner = ActivitySignal(
+            source="os_idle",
+            last_alive_utc=None,
+            idle_seconds=0.0,
+            healthy=True,
+            detail="idle_only_signal",
+        )
+        activity.signals = [activity.winner]
+        st_b2, _, raw_b2 = _http(srv.port, "GET", "/api/bootstrap", cookie=cookie)
+        assert st_b2 == 200
+        s2 = json.loads(raw_b2)["status"]
+        assert s2["stage"] == "active"
+        assert s2["idle_hours"] == 0.0
+        assert s2["remaining_to_trigger_hours"] == 72.0
+        assert s2["last_alive_source"] == "os_idle"
+
+        # 4. Paused state MUST NOT be overridden by live activity
+        ctrl.state_store.save(
+            LocalRuntimeState(
+                last_alive_utc=ten_min_ago_iso,
+                last_alive_source="scheduled_tick",
+            )
+        )
+        cfg.paused = True
+        st_p, _, raw_p = _http(srv.port, "GET", "/api/bootstrap", cookie=cookie)
+        assert st_p == 200
+        sp = json.loads(raw_p)["status"]
+        assert sp["stage"] == "paused"
+        assert sp["paused"] is True
+        assert sp["last_alive_utc"] == ten_min_ago_iso
+        assert sp["last_alive_source"] == "scheduled_tick"
+        assert sp["idle_hours"] == pytest.approx(10.0 / 60.0, abs=1e-4)
+
+        # 5. trigger_locked state MUST NOT be overridden by live activity
+        cfg.paused = False
+        ctrl.state_store.save(
+            LocalRuntimeState(
+                last_alive_utc=ten_min_ago_iso,
+                last_alive_source="scheduled_tick",
+                trigger_locked=True,
+                triggered_public_utc=format_utc_datetime(fixed_now - timedelta(minutes=2)),
+            )
+        )
+        st_l, _, raw_l = _http(srv.port, "GET", "/api/bootstrap", cookie=cookie)
+        assert st_l == 200
+        sl = json.loads(raw_l)["status"]
+        assert sl["stage"] == "trigger_locked"
+        assert sl["trigger_locked"] is True
+        assert sl["last_alive_utc"] == ten_min_ago_iso
+        assert sl["last_alive_source"] == "scheduled_tick"
+        assert sl["idle_hours"] == pytest.approx(10.0 / 60.0, abs=1e-4)

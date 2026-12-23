@@ -3,13 +3,14 @@
 Implements PopupProvider across:
 - WindowsWpfPopupProvider (invokes templates/popup_confirm.ps1 via VBS or PowerShell)
 - MacOSPopupProvider (osascript dialog with `giving up after`)
-- LinuxPopupProvider (zenity or kdialog with `--timeout`)
+- LinuxPopupProvider (zenity with `--timeout` or kdialog wrapped with GNU `timeout`)
 - GraceWaitPopupProvider (headless/Docker interruptible grace window + trigger_pending alert)
 - create_popup_provider() auto-selection factory
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from astrbot_deadman.core.interfaces import PopupProvider
 from astrbot_deadman.core.models import NotifyEvent, PopupOutcome
 from astrbot_deadman.core.runtime import bundle_asset_path, is_frozen
+
+logger = logging.getLogger(__name__)
 
 RunFn = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -113,6 +116,62 @@ class WindowsWpfPopupProvider(PopupProvider):
             *ps_args,
         ]
 
+    @staticmethod
+    def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+        """Terminate the popup launcher and any spawned child WPF PowerShell process."""
+        if sys.platform.startswith("win") and getattr(proc, "pid", None):
+            try:
+                tk_kwargs: Dict[str, Any] = {
+                    "capture_output": True,
+                    "timeout": 5,
+                    "check": False,
+                }
+                create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if create_no_window:
+                    tk_kwargs["creationflags"] = create_no_window
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    **tk_kwargs,
+                )
+            except Exception as exc:
+                logger.debug("taskkill tree cleanup failed for pid=%s: %s", proc.pid, exc)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    def _run_with_tree_kill(
+        self,
+        cmd: List[str],
+        hard_timeout: int,
+        creationflags: int,
+    ) -> subprocess.CompletedProcess[str]:
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if creationflags:
+            popen_kwargs["creationflags"] = creationflags
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            stdout, stderr = proc.communicate(timeout=hard_timeout)
+        except subprocess.TimeoutExpired:
+            self._kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            raise
+        return subprocess.CompletedProcess(
+            cmd,
+            int(proc.returncode if proc.returncode is not None else 1),
+            stdout=stdout or "",
+            stderr=stderr or "",
+        )
+
     def show_confirm(
         self,
         seconds: int,
@@ -126,17 +185,23 @@ class WindowsWpfPopupProvider(PopupProvider):
 
         cmd = self.build_command(seconds, title, subtitle, dry_run, lang)
         hard_timeout = max(int(seconds) + 30, 45)
-        kwargs: Dict[str, Any] = {
-            "capture_output": True,
-            "text": True,
-            "timeout": hard_timeout,
-        }
         create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        if create_no_window and sys.platform.startswith("win"):
-            kwargs["creationflags"] = create_no_window
+        eff_flags = create_no_window if (create_no_window and sys.platform.startswith("win")) else 0
 
         try:
-            proc = self._run(cmd, **kwargs)
+            if self._run is subprocess.run:
+                proc = self._run_with_tree_kill(cmd, hard_timeout, eff_flags)
+            else:
+                kwargs: Dict[str, Any] = {
+                    "capture_output": True,
+                    "text": True,
+                    "encoding": "utf-8",
+                    "errors": "replace",
+                    "timeout": hard_timeout,
+                }
+                if eff_flags:
+                    kwargs["creationflags"] = eff_flags
+                proc = self._run(cmd, **kwargs)
         except subprocess.TimeoutExpired:
             return "error", "popup_process_timeout"
         except Exception as exc:
@@ -222,6 +287,8 @@ class MacOSPopupProvider(PopupProvider):
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=max(int(seconds) + 20, 30),
             )
         except subprocess.TimeoutExpired:
@@ -250,7 +317,18 @@ class MacOSPopupProvider(PopupProvider):
 
 
 class LinuxPopupProvider(PopupProvider):
-    """Linux desktop confirmation dialog using `zenity` or `kdialog` with `--timeout`."""
+    """Linux desktop confirmation dialog using `zenity` or GNU-`timeout`-wrapped `kdialog`."""
+
+    _KDIALOG_CLI_ERROR_MARKERS: Tuple[str, ...] = (
+        "unknown option",
+        "invalid option",
+        "unrecognized option",
+        "could not connect",
+        "cannot connect",
+        "qt.qpa",
+        "failed to",
+        "kdialog:",
+    )
 
     def __init__(
         self,
@@ -315,7 +393,15 @@ class LinuxPopupProvider(PopupProvider):
                 "460",
             ]
         else:
+            # KDE `kdialog --yesnocancel` does NOT support `--timeout` (passing it
+            # causes immediate exit 1). Wrap with GNU `timeout` (exit 124 on expiry)
+            # and fail closed if the `timeout` utility is unavailable.
+            timeout_bin = self._which("timeout")
+            if not timeout_bin:
+                return "error", "kdialog_timeout_helper_missing"
             cmd = [
+                timeout_bin,
+                str(secs),
                 binary,
                 "--title",
                 title,
@@ -325,8 +411,6 @@ class LinuxPopupProvider(PopupProvider):
                 cancel_btn,
                 "--no-label",
                 snooze_btn,
-                "--timeout",
-                str(secs),
             ]
 
         try:
@@ -334,6 +418,8 @@ class LinuxPopupProvider(PopupProvider):
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=secs + 20,
             )
         except subprocess.TimeoutExpired:
@@ -342,6 +428,7 @@ class LinuxPopupProvider(PopupProvider):
             return "error", f"{tool}_error: {type(exc).__name__}: {exc}"
 
         stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
         if tool == "zenity":
             if proc.returncode == 0:
                 return "cancel", "user_cancelled"
@@ -356,12 +443,15 @@ class LinuxPopupProvider(PopupProvider):
                 return "cancel", "user_closed_dialog"
             return "error", f"zenity_exit_{proc.returncode}"
 
-        # kdialog exit codes: 0=Yes(cancel), 1=No(snooze), 2=Cancel/Close(cancel), 5/124=timeout
+        # kdialog exit codes: 0=Yes(cancel), 1=No(snooze), 2=Cancel/Close(cancel), 124=timeout
         if proc.returncode in (0, 2):
             return "cancel", "user_cancelled"
         if proc.returncode == 1:
+            stderr_low = stderr.lower()
+            if any(marker in stderr_low for marker in self._KDIALOG_CLI_ERROR_MARKERS):
+                return "error", f"kdialog_cli_error: {stderr[:200]}"
             return "snooze", "user_snoozed_24h"
-        if proc.returncode in (5, 124):
+        if proc.returncode == 124:
             return ("dry_run", "dry_run_countdown_expired") if dry_run else (
                 "timeout",
                 "countdown_expired",
@@ -432,8 +522,8 @@ class GraceWaitPopupProvider(PopupProvider):
             )
             try:
                 self._notify_cb(event)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("GraceWaitPopupProvider notify_cb failed: %s", exc)
 
         # 2. Immediate cancellation check before sleeping.
         if self._poll_cancelled():
@@ -507,7 +597,9 @@ def create_popup_provider(
 
     # Linux / POSIX desktop
     has_display = bool(resolved_env.get("DISPLAY") or resolved_env.get("WAYLAND_DISPLAY"))
-    if has_display and (which_fn("zenity") or which_fn("kdialog")):
+    has_zenity = bool(which_fn("zenity"))
+    has_kdialog_timed = bool(which_fn("kdialog") and which_fn("timeout"))
+    if has_display and (has_zenity or has_kdialog_timed):
         return LinuxPopupProvider(which_fn=which_fn)
     return _grace_provider()
 

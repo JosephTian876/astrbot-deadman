@@ -45,7 +45,7 @@
 - **智能插件识别与 4 档处置策略**：零依赖自动解析插件中文名与简介（`metadata.yaml` + `.astrbot-plugin/i18n/`）、自动识别 **`已卸载残留`** 孤儿数据目录，并提供一键预设、批量管理、可展开 `plugin_data/` 文件抽屉与悬浮说明提示；未知第三方插件默认 **`仅留插件·不含数据`（`holdback`）**。
 - **独立 7/7 零泄漏审计门禁 & ~3.6× 高速 SQLite 清洗引擎**：归档构建后在独立黑盒校验器中依次跑完 7 道硬拦截门禁（清单 SHA-256、禁用路径与运行时 DB、主人与私聊策略核验、密钥与中转站、SQLite `secure_delete` / `VACUUM` 残影与 FTS5 完整性、OS 用户路径与自定义敏感词、主库关系链与安全表不变量），配合优化后的 SQLite 批量清洗管线（大型数据库处理提速约 **3.6×**）；**只要任意一门命中 ≥ 1 条，立即销毁本地产物并中止上传**。
 - **通用目录适配器（`folder`）**：不局限于 AstrBot，可打包任意目录；支持 `.deadmanignore`、严格反符号链接/NTFS 联接逃逸检查、活态 WAL SQLite 只读安全快照、`scan_only` / `scrub_and_audit` 双模式与 ZIP64 自动分卷。
-- **可选 AEAD 加密归档模式（v1.0 默认关闭）**：默认公开脱敏归档以实现社区零门槛恢复；若移交对象仅限持有口令的亲友，可一键开启 `ADME1` 流式认证加密（`AES-256-GCM` + `scrypt`），发布时自动附带零依赖离线解密脚本 `decrypt_archive.py`。
+- **可选 AEAD 加密归档模式（默认关闭）**：默认公开脱敏归档以实现社区零门槛恢复；若移交对象仅限持有口令的亲友，可一键开启 `ADME1` 流式认证加密（`AES-256-GCM` + `scrypt`），发布时自动附带零依赖离线解密脚本 `decrypt_archive.py`。
 - **云端 48h 离线预警 + 公开后亲友通知**：即使本机已关机断网，云端 Actions 满 48h 仍会通过预设通道向你发出离线预警；超时公开后自动向 `Trusted Contacts`（Webhook / SMTP）发送仓库链接与双语 `RESTORE-GUIDE.md` 指引。
 - **AstrBot 主人聊天自动保活**：无头服务器没有键鼠操作也没关系——以只读模式（`mode=ro`）监测主人在 AstrBot 的真实发言（`turn.started` 且 `trigger.kind IN ('agent', 'im_wake')`），**严格过滤机器人定时任务 `cron` 与 `subagent` 防止假活跃**。
 - **10 平台零依赖 Webhook 通知中心**：纯 Python 标准库实现，内置 **Telegram、Discord、Bark、Server酱、PushPlus、飞书、钉钉、企业微信、ntfy、Generic JSON**，并支持 AstrBot OpenAPI、桌面通知与 SMTP 邮件，可在控制台逐条在线测试。
@@ -172,7 +172,7 @@ docker compose ps
 | `astrbot-deadman arm` / `disarm` | 正式上膛或退回演练模式 |
 | `astrbot-deadman unlock-trigger` | 触发公开后显式解除 `trigger_locked` 只读锁 |
 | `astrbot-deadman decrypt <file.enc>` | 使用口令解密 `ADME1` 加密归档 |
-| `astrbot-deadman tasks install\|uninstall\|status` | 安装、卸载或查看系统定时任务 |
+| `astrbot-deadman tasks {install\|uninstall\|status} [--scope guardian\|web\|all]` | 安装、卸载或查看系统定时任务（`guardian` 守护任务 / `web` 控制台静默自启 / `all` 全部） |
 
 ---
 

@@ -27,11 +27,43 @@ VERSION_TUPLE = tuple(_ver_parts[:4])
 OUTPUT_NAME = os.environ.get("ASTRBOT_DEADMAN_EXE_NAME", "astrbot-deadman-windows-x64").strip()
 ICON_PATH = SPEC_DIR / "icon.ico"
 
+def _collect_static_datas(
+    src_root: Path,
+    dest_root: str,
+    *,
+    allowed_py_names: frozenset[str] = frozenset(),
+) -> list[tuple[str, str]]:
+    """Collect runtime static files recursively, excluding __pycache__, *.pyc, and *.py."""
+    collected: list[tuple[str, str]] = []
+    for path in sorted(src_root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(src_root)
+        if "__pycache__" in rel.parts:
+            continue
+        suffix = path.suffix.lower()
+        if suffix in {".pyc", ".pyo"}:
+            continue
+        if suffix == ".py" and path.name not in allowed_py_names:
+            continue
+        rel_parent = rel.parent.as_posix()
+        dest_dir = dest_root if rel_parent == "." else f"{dest_root}/{rel_parent}"
+        collected.append((str(path), dest_dir))
+    return collected
+
+
 # Bundle static runtime assets into top-level _MEIPASS paths matching bundle_asset_path().
 datas = [
-    (str(PKG_DIR / "web" / "ui"), "web/ui"),
-    (str(PKG_DIR / "templates"), "templates"),
-    (str(PKG_DIR / "adapters" / "astrbot" / "plugin_rules" / "*.json"), "adapters/astrbot/plugin_rules"),
+    *_collect_static_datas(PKG_DIR / "web" / "ui", "web/ui"),
+    *_collect_static_datas(
+        PKG_DIR / "templates",
+        "templates",
+        allowed_py_names=frozenset({"standalone_decrypt.py"}),
+    ),
+    (
+        str(PKG_DIR / "adapters" / "astrbot" / "plugin_rules" / "*.json"),
+        "adapters/astrbot/plugin_rules",
+    ),
     (str(PKG_DIR / "crypto" / "standalone_decrypt.py"), "crypto"),
 ]
 for _notice_name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):

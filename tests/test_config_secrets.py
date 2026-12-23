@@ -537,14 +537,24 @@ def test_macos_keychain_store_with_mock_runner() -> None:
     vault: Dict[str, str] = {}
 
     def fake_runner(
-        args: List[str], **_kwargs: Any
+        args: List[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
+        import shlex
+
         cmd = args[1]
-        account = args[args.index("-a") + 1]
-        if cmd == "add-generic-password":
-            val = args[args.index("-w") + 1]
+        if cmd == "-i":
+            # Secret MUST be fed via stdin, NEVER via process argv.
+            stdin_line = str(kwargs.get("input", "")).strip()
+            parts = shlex.split(stdin_line)
+            assert parts[0] == "add-generic-password"
+            account = parts[parts.index("-a") + 1]
+            if "-w" in parts:
+                val = parts[parts.index("-w") + 1]
+            else:
+                val = bytes.fromhex(parts[parts.index("-X") + 1]).decode("utf-8")
             vault[account] = val
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        account = args[args.index("-a") + 1]
         if cmd == "find-generic-password":
             if account in vault:
                 return subprocess.CompletedProcess(args, 0, stdout=vault[account] + "\n", stderr="")

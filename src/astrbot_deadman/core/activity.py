@@ -68,6 +68,8 @@ def _default_command_runner(args: Sequence[str], timeout: float) -> CommandResul
         list(args),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -722,9 +724,13 @@ class AstrBotChatActivityProvider(ActivityProvider):
     def _open_readonly(self, db_path: Path) -> sqlite3.Connection:
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=self._timeout_seconds)
-        busy_ms = max(1, int(self._timeout_seconds * 1000))
-        conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
-        conn.execute("PRAGMA query_only = ON")
+        try:
+            busy_ms = max(1, int(self._timeout_seconds * 1000))
+            conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+            conn.execute("PRAGMA query_only = ON")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     @staticmethod

@@ -6,6 +6,7 @@ archive adapters, cloud watchdog workflows, and Web UI / CLI layers.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,11 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+_ISO_FRACTION_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\.(\d+)([+-]\d{2}:\d{2}(?::\d{2})?)?$"
+)
+
+
 def parse_utc_datetime(value: Optional[Union[str, datetime]]) -> Optional[datetime]:
     """Parse an ISO-8601 string or datetime into a timezone-aware UTC datetime."""
     if value is None:
@@ -57,6 +63,12 @@ def parse_utc_datetime(value: Optional[Union[str, datetime]]) -> Optional[dateti
         if not raw:
             return None
         normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        # Normalize non-3/6-digit fractional seconds for Python 3.10 fromisoformat compatibility.
+        frac_match = _ISO_FRACTION_RE.match(normalized)
+        if frac_match:
+            base, frac, tz_part = frac_match.groups()
+            frac_6 = (frac + "000000")[:6]
+            normalized = f"{base}.{frac_6}{tz_part or ''}"
         parsed = datetime.fromisoformat(normalized)
         if parsed.tzinfo is None:
             return parsed.replace(tzinfo=timezone.utc)

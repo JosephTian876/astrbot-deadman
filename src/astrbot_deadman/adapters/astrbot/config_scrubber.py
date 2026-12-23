@@ -25,6 +25,7 @@ import ast
 import copy
 import functools
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -60,6 +61,8 @@ from astrbot_deadman.core.models import (
     PrivateChatPolicy,
     RedactionEntry,
 )
+
+logger = logging.getLogger(__name__)
 
 # Built-in official public API / messaging / package hosts that are safe to preserve.
 DEFAULT_OFFICIAL_API_HOSTS: FrozenSet[str] = frozenset(
@@ -338,14 +341,14 @@ _VALUE_SECRET_FAST_HINTS: Mapping[str, Tuple[str, ...]] = {
     "google_api_key": ("AI" + "za",),
     "github_token": ("_",),
     "github_fine_pat": ("github_" + "pat_",),
-    "slack_token": ("xo" + "x",),
+    "slack_token": ("xo" + "x", "-"),
     "slack_app_token": ("xa" + "pp-",),
     "telegram_bot_token": (":",),
     "discord_bot_token": (".",),
     "aws_access_key": ("AK" + "IA",),
     "lark_app_id": ("cli_",),
     "huggingface_token": ("hf" + "_",),
-    "jwt_token": ("eyJ",),
+    "jwt_token": ("eyJ", ".eyJ"),
     "pem_private_key": ("-----BEGIN ",),
     "credentialed_url": ("://", "@"),
     "discord_webhook": ("/api/webhooks/",),
@@ -355,6 +358,219 @@ _VALUE_SECRET_FAST_HINTS: Mapping[str, Tuple[str, ...]] = {
     "wecom_webhook": ("qyapi.weixin.qq.com/cgi-bin/",),
     "cookie_sessdata": ("=",),
 }
+
+# Sound any-of literal prefix pre-checks for multi-prefix rules.
+_VALUE_SECRET_ANY_HINTS: Mapping[str, Tuple[str, ...]] = {
+    "github_token": (
+        "gh" + "p_",
+        "gh" + "o_",
+        "gh" + "u_",
+        "gh" + "s_",
+        "gh" + "r_",
+    ),
+    "slack_token": (
+        "xo" + "xb-",
+        "xo" + "xa-",
+        "xo" + "xp-",
+        "xo" + "xr-",
+        "xo" + "xs-",
+    ),
+}
+
+# Anchor metadata for lossless local-window scanning on large (> 4 KiB) payloads:
+# rule_name -> (anchors, lookback_chars, lookahead_chars, extend_to_token_boundary)
+_LOCAL_SLICE_SECRET_SPECS: Mapping[str, Tuple[Tuple[str, ...], int, int, bool]] = {
+    "api_key_sk": (("sk" + "-",), 16, 512, True),
+    "google_api_key": (("AI" + "za",), 16, 64, False),
+    "github_token": (
+        ("gh" + "p_", "gh" + "o_", "gh" + "u_", "gh" + "s_", "gh" + "r_"),
+        16,
+        512,
+        True,
+    ),
+    "github_fine_pat": (("github_" + "pat_",), 16, 512, True),
+    "slack_token": (
+        ("xo" + "xb-", "xo" + "xa-", "xo" + "xp-", "xo" + "xr-", "xo" + "xs-"),
+        16,
+        512,
+        True,
+    ),
+    "slack_app_token": (("xa" + "pp-",), 16, 512, True),
+    "telegram_bot_token": ((":",), 16, 64, False),
+    "discord_bot_token": ((".",), 32, 512, True),
+    "aws_access_key": (("AK" + "IA",), 16, 32, False),
+    "lark_app_id": (("cli_",), 16, 128, True),
+    "huggingface_token": (("hf" + "_",), 16, 256, True),
+    "credentialed_url": (("://",), 16, 1024, True),
+    "discord_webhook": (("/api/webhooks/",), 32, 512, True),
+    "slack_webhook": (("hooks.slack.com/services/",), 16, 512, True),
+    "feishu_webhook": (("open.feishu.cn/open-apis/",), 16, 512, True),
+    "dingtalk_webhook": (("oapi.dingtalk.com/robot/",), 16, 512, True),
+    "wecom_webhook": (("qyapi.weixin.qq.com/cgi-bin/",), 16, 512, True),
+}
+
+_LOCAL_SLICE_THRESHOLD = 4096
+_LOCAL_SLICE_STOP_RE: re.Pattern[str] = re.compile(r'[\s"\'<>`,;()\[\]{}\\]')
+_TG_ANCHOR_RE: re.Pattern[str] = re.compile(r"\d{8,10}:")
+_DISCORD_ANCHOR_RE: re.Pattern[str] = re.compile(
+    r"[MN][A-Za-z0-9]{23,28}\.[A-Za-z0-9_-]{6}\."
+)
+_SESSDATA_HINT_RE: re.Pattern[str] = re.compile(r"(?i)sessdata=")
+_MAX_LOCAL_ANCHOR_PROBES = 64
+_MAX_LOCAL_WINDOWS = 512
+
+
+def _has_sessdata_cookie(text: str) -> bool:
+    """Fast zero-allocation check for case-insensitive ``sessdata=`` (handles 22 MB base64)."""
+    if "=" not in text:
+        return False
+    if "SESSDATA=" in text or "sessdata=" in text:
+        return True
+    if len(text) <= _LOCAL_SLICE_THRESHOLD:
+        return "sessdata=" in text.lower()
+    # Scan only occurrences of 'a=' or 'A=' (1-2 hits max at base64 padding end!) instead of
+    # allocating a 22 MB .lower() copy or running an unanchored (?i) regex over 22 MB.
+    for tail in ("a=", "A="):
+        probes = 0
+        pos = text.find(tail)
+        while pos != -1:
+            probes += 1
+            if probes > _MAX_LOCAL_ANCHOR_PROBES:
+                return _SESSDATA_HINT_RE.search(text, max(0, pos - 7)) is not None
+            if pos >= 7 and text[pos - 7 : pos + 2].lower() == "sessdata=":
+                return True
+            pos = text.find(tail, pos + 2)
+    return False
+
+
+def _scrub_secret_pattern_local_windows(
+    current: str,
+    rule_name: str,
+    pattern: re.Pattern[str],
+    spec: Tuple[Tuple[str, ...], int, int, bool],
+    harvested_secrets_sink: Optional[Set[str]],
+) -> Tuple[str, bool]:
+    """Scan local anchor windows on strings > 4 KiB (100% lossless & strict O(N))."""
+    anchors, back, fwd, extend_right = spec
+    text_len = len(current)
+    raw_windows: List[Tuple[int, int]] = []
+    fallback_full = False
+
+    def _run_full_scan() -> Tuple[str, bool]:
+        matches = list(pattern.finditer(current))
+        if not matches:
+            return current, False
+        if harvested_secrets_sink is not None:
+            for m in matches:
+                if is_harvestable_secret(m.group(0)):
+                    harvested_secrets_sink.add(m.group(0))
+        return pattern.sub("<REDACTED_SECRET>", current), True
+
+    if rule_name == "telegram_bot_token":
+        # Fast path for sparse-colon blobs (e.g. 22 MB data:audio/wav;base64,... with 1 colon);
+        # switch to C-speed _TG_ANCHOR_RE after 64 probes to stay O(N) on ":" * 200_000!
+        pos = current.find(":")
+        probes = 0
+        while pos != -1:
+            probes += 1
+            if probes > _MAX_LOCAL_ANCHOR_PROBES:
+                scan_from = pos - 10 if pos > 10 else 0
+                for m in _TG_ANCHOR_RE.finditer(current, scan_from):
+                    ws = m.start() - 2 if m.start() > 2 else 0
+                    we = m.end() + fwd if (m.end() + fwd) < text_len else text_len
+                    raw_windows.append((ws, we))
+                    if len(raw_windows) > _MAX_LOCAL_WINDOWS:
+                        fallback_full = True
+                        break
+                break
+            if (
+                pos >= 8
+                and current[pos - 1].isdigit()
+                and current[pos - 8 : pos].isdigit()
+            ):
+                ws = pos - back if pos > back else 0
+                we = pos + fwd if (pos + fwd) < text_len else text_len
+                raw_windows.append((ws, we))
+            pos = current.find(":", pos + 1)
+    elif rule_name == "discord_bot_token":
+        # C-speed anchor regex eliminates O(N^2) on repeated '.' while preserving 100% recall.
+        for m in _DISCORD_ANCHOR_RE.finditer(current):
+            ws = m.start() - 2 if m.start() > 2 else 0
+            we = m.end() + fwd if (m.end() + fwd) < text_len else text_len
+            if we < text_len:
+                stop_m = _LOCAL_SLICE_STOP_RE.search(current, we)
+                we = (stop_m.start() + 1) if stop_m is not None else text_len
+            raw_windows.append((ws, we))
+            if len(raw_windows) > _MAX_LOCAL_WINDOWS:
+                fallback_full = True
+                break
+    else:
+        for anchor in anchors:
+            alen = len(anchor)
+            pos = current.find(anchor)
+            while pos != -1:
+                win_start = pos - back if pos > back else 0
+                win_end = pos + fwd if (pos + fwd) < text_len else text_len
+                if extend_right and win_end < text_len:
+                    stop_m = _LOCAL_SLICE_STOP_RE.search(current, win_end)
+                    win_end = (stop_m.start() + 1) if stop_m is not None else text_len
+                raw_windows.append((win_start, win_end))
+                if len(raw_windows) > _MAX_LOCAL_WINDOWS:
+                    fallback_full = True
+                    break
+                # For extend_right rules, win_end ends right after a stop/whitespace char so no
+                # match can straddle win_end — advancing past win_end guarantees strict O(N)!
+                next_pos = win_end if (extend_right and win_end > pos + alen) else (pos + alen)
+                pos = current.find(anchor, next_pos)
+            if fallback_full:
+                break
+
+    if fallback_full:
+        return _run_full_scan()
+
+    if not raw_windows:
+        return current, False
+
+    if len(raw_windows) > 1:
+        raw_windows.sort()
+    merged: List[Tuple[int, int]] = []
+    total_win_chars = 0
+    for ws, we in raw_windows:
+        if merged and ws <= merged[-1][1]:
+            if we > merged[-1][1]:
+                total_win_chars += we - merged[-1][1]
+                merged[-1] = (merged[-1][0], we)
+        else:
+            merged.append((ws, we))
+            total_win_chars += we - ws
+
+    if total_win_chars * 2 >= text_len:
+        return _run_full_scan()
+
+    match_spans: List[Tuple[int, int]] = []
+    for ws, we in merged:
+        scan_end = we + 1 if we < text_len else we
+        for m in pattern.finditer(current, ws, scan_end):
+            ms, me = m.start(), m.end()
+            if match_spans and ms < match_spans[-1][1]:
+                continue
+            match_spans.append((ms, me))
+
+    if not match_spans:
+        return current, False
+
+    out_parts: List[str] = []
+    cursor = 0
+    for ms, me in match_spans:
+        if harvested_secrets_sink is not None:
+            matched_str = current[ms:me]
+            if is_harvestable_secret(matched_str):
+                harvested_secrets_sink.add(matched_str)
+        out_parts.append(current[cursor:ms])
+        out_parts.append("<REDACTED_SECRET>")
+        cursor = me
+    out_parts.append(current[cursor:])
+    return "".join(out_parts), True
 
 _WINDOWS_HOME_RE = re.compile(
     r"(?i)[A-Za-z]:(?:\\+|/)Users(?:\\+|/)([A-Za-z0-9._-]+)(?:(?:\\+|/)[^\s\"'`,;)]*)?"
@@ -1075,8 +1291,25 @@ class CompiledTextScrubber:
                 hints = _VALUE_SECRET_FAST_HINTS.get(rule_name)
                 if hints and not all(h in current for h in hints):
                     continue
-                if rule_name == "cookie_sessdata" and "sessdata=" not in current.lower():
+                any_hints = _VALUE_SECRET_ANY_HINTS.get(rule_name)
+                if any_hints and not any(h in current for h in any_hints):
                     continue
+                if rule_name == "cookie_sessdata" and not _has_sessdata_cookie(current):
+                    continue
+                if len(current) > _LOCAL_SLICE_THRESHOLD:
+                    spec = _LOCAL_SLICE_SECRET_SPECS.get(rule_name)
+                    if spec is not None:
+                        updated, matched = _scrub_secret_pattern_local_windows(
+                            current,
+                            rule_name,
+                            pattern,
+                            spec,
+                            harvested_secrets_sink,
+                        )
+                        if matched:
+                            current = updated
+                            reasons.append(f"value_token:{rule_name}")
+                        continue
                 matches = list(pattern.finditer(current))
                 if matches:
                     if harvested_secrets_sink is not None:
@@ -2474,10 +2707,22 @@ def scrub_config_file(
     private_chat_policy: PrivateChatPolicy = "strip_all",
     private_whitelist: Collection[str] = (),
     retained_private_umos: Collection[str] = (),
+    strict_json: bool = False,
 ) -> ConfigScrubResult:
     """Read, scrub, and write a JSON configuration file cleanly."""
     raw_text = src_path.read_text(encoding="utf-8-sig")
-    parsed = json.loads(raw_text) if raw_text.strip() else {}
+    try:
+        parsed = json.loads(raw_text) if raw_text.strip() else {}
+    except json.JSONDecodeError as exc:
+        if strict_json or src_path.name == "cmd_config.json":
+            raise
+        logger.warning(
+            "Skipping corrupt optional JSON config '%s' (%s): %s",
+            src_path,
+            archive_rel_path,
+            exc,
+        )
+        return ConfigScrubResult(data={})
     if not isinstance(parsed, dict):
         parsed = {}
 

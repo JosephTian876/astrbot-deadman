@@ -19,6 +19,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import os
 import shutil
 import smtplib
@@ -55,6 +56,8 @@ from astrbot_deadman.core.models import (
     format_utc_datetime,
     utc_now,
 )
+
+logger = logging.getLogger(__name__)
 
 HttpTransport = Callable[
     [str, str, Dict[str, str], bytes, float, bool, Optional[str]],
@@ -856,7 +859,7 @@ class DesktopNotifyChannel(NotifyChannel):
             "$n.BalloonTipTitle = $env:DEADMAN_NOTIFY_TITLE; "
             "$n.BalloonTipText = $env:DEADMAN_NOTIFY_BODY; "
             "$n.ShowBalloonTip(5000); "
-            "Start-Sleep -Milliseconds 300; "
+            "Start-Sleep -Milliseconds 4500; "
             "$n.Dispose()"
         )
         run_env = dict(self._env)
@@ -864,9 +867,48 @@ class DesktopNotifyChannel(NotifyChannel):
         run_env["DEADMAN_NOTIFY_BODY"] = (event.body or event.title)[:255]
         run_env["DEADMAN_NOTIFY_ICON"] = icon_map.get(event.severity, "Info")
 
+        cmd = [
+            ps,
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ]
+
+        if self._run is subprocess.run:
+            # Launch detached background PS process so the NotifyIcon stays alive
+            # for 4.5s without stalling NotificationHub.dispatch().
+            popen_kwargs: Dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "env": run_env,
+            }
+            if sys.platform.startswith("win"):
+                flags = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+                if flags:
+                    popen_kwargs["creationflags"] = flags
+            try:
+                subprocess.Popen(cmd, **popen_kwargs)
+                return ChannelResult(channel=self.name, ok=True, detail="windows_balloon_sent")
+            except Exception as exc:
+                return ChannelResult(
+                    channel=self.name,
+                    ok=False,
+                    detail=f"windows_notify_error: {type(exc).__name__}: {exc}",
+                )
+
         kwargs: Dict[str, Any] = {
             "capture_output": True,
             "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
             "timeout": self.timeout_seconds,
             "env": run_env,
         }
@@ -875,18 +917,7 @@ class DesktopNotifyChannel(NotifyChannel):
             kwargs["creationflags"] = create_no_window
 
         try:
-            proc = self._run(
-                [
-                    ps,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    ps_script,
-                ],
-                **kwargs,
-            )
+            proc = self._run(cmd, **kwargs)
             if proc.returncode == 0:
                 return ChannelResult(channel=self.name, ok=True, detail="windows_balloon_sent")
             err = (proc.stderr or proc.stdout or "").strip()[:200]
@@ -923,6 +954,8 @@ class DesktopNotifyChannel(NotifyChannel):
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout_seconds,
                 env=self._env,
             )
@@ -963,6 +996,8 @@ class DesktopNotifyChannel(NotifyChannel):
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout_seconds,
                 env=self._env,
             )
@@ -1170,21 +1205,29 @@ class UniversalWebhookChannel(NotifyChannel):
         return _channel_accepts_event(self.events, event)
 
     def _resolve_url(self) -> str:
+        if self._url_provider is not None:
+            try:
+                val = self._url_provider()
+            except Exception as exc:
+                logger.warning("Webhook '%s' url_provider lookup failed: %s", self._name, exc)
+                val = None
+            if val and str(val).strip():
+                return str(val).strip()
         if self._url:
             return self._url.strip()
-        if self._url_provider is not None:
-            val = self._url_provider()
-            if val:
-                return val.strip()
         return ""
 
     def _resolve_secret(self) -> str:
+        if self._secret_provider is not None:
+            try:
+                val = self._secret_provider()
+            except Exception as exc:
+                logger.warning("Webhook '%s' secret_provider lookup failed: %s", self._name, exc)
+                val = None
+            if val and str(val).strip():
+                return str(val).strip()
         if self._secret:
             return self._secret.strip()
-        if self._secret_provider is not None:
-            val = self._secret_provider()
-            if val:
-                return val.strip()
         return ""
 
     def format_request(self, event: NotifyEvent) -> FormattedWebhookRequest:

@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -48,6 +49,8 @@ DEFAULT_KEY_ENV_MAP: Mapping[str, Tuple[str, ...]] = {
 _ALG_AES_GCM = "aes-256-gcm"
 _ALG_STDLIB_FALLBACK = "pbkdf2-hmac-sha256-xor-fallback"
 _DEFAULT_PBKDF2_ITERATIONS = 200_000
+_MAX_PBKDF2_ITERATIONS = 2_000_000
+_MASTER_KEY_LOCK = threading.Lock()
 
 
 class SecretStoreError(RuntimeError):
@@ -606,15 +609,27 @@ class MacOSKeychainSecretStore(SecretStore):
         validated = _validate_key(key)
         return f"{self._account_prefix}{validated}"
 
-    def _run(self, args: List[str]) -> subprocess.CompletedProcess[str]:
+    @staticmethod
+    def _escape_interactive_arg(value: str) -> str:
+        """Escape an argument for macOS `security -i` interactive stdin commands."""
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+
+    def _run(
+        self, args: List[str], *, input_text: Optional[str] = None
+    ) -> subprocess.CompletedProcess[str]:
         runner = self._runner or subprocess.run
-        return runner(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        kwargs: Dict[str, object] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 10,
+            "check": False,
+        }
+        if input_text is not None:
+            kwargs["input"] = input_text
+        return runner(args, **kwargs)
 
     def get(self, key: str) -> Optional[str]:
         account = self._account_for(key)
@@ -639,25 +654,29 @@ class MacOSKeychainSecretStore(SecretStore):
     def set(self, key: str, value: str) -> None:
         validated_value = _validate_secret_value(value)
         account = self._account_for(key)
+        if any(ch in self._service for ch in ("\r", "\n", "\x00")):
+            raise ValueError("macOS Keychain service name must not contain CR, LF, or NUL.")
         if not self.available():
             raise SecretStoreError("macOS Keychain secret store is not available on this platform.")
         binary = self._resolve_binary()
         assert binary is not None
-        proc = self._run(
-            [
-                binary,
-                "add-generic-password",
-                "-U",
-                "-s",
-                self._service,
-                "-a",
-                account,
-                "-w",
-                validated_value,
-            ]
+        # Feed `add-generic-password` over `security -i` stdin so the secret never
+        # appears in process argv (`ps`). Use hex `-X` if the secret contains CR/LF/NUL.
+        hex_value: Optional[str] = None
+        if any(ch in validated_value for ch in ("\r", "\n", "\x00")):
+            hex_value = validated_value.encode("utf-8").hex()
+            pw_clause = f"-X {hex_value}"
+        else:
+            pw_clause = f"-w {self._escape_interactive_arg(validated_value)}"
+        stdin_cmd = (
+            "add-generic-password -U "
+            f"-s {self._escape_interactive_arg(self._service)} "
+            f"-a {self._escape_interactive_arg(account)} "
+            f"{pw_clause}\n"
         )
+        proc = self._run([binary, "-i"], input_text=stdin_cmd)
         if proc.returncode != 0:
-            safe_err = scrub_secret((proc.stderr or "").strip(), validated_value)
+            safe_err = scrub_secret((proc.stderr or "").strip(), validated_value, hex_value)
             raise SecretStoreError(
                 f"macOS Keychain write failed for '{key}' (exit={proc.returncode}): {safe_err}"
             )
@@ -709,7 +728,7 @@ class EncryptedFileSecretStore(SecretStore):
         self._master_key = master_key
         self._master_key_env = master_key_env
         self._environ = environ
-        self._iterations = max(10_000, int(iterations))
+        self._iterations = min(_MAX_PBKDF2_ITERATIONS, max(10_000, int(iterations)))
         self._prefer_cryptography = prefer_cryptography
         self._warned_fallback = False
 
@@ -740,7 +759,19 @@ class EncryptedFileSecretStore(SecretStore):
         return self._secrets_dir / ".master.key"
 
     @staticmethod
-    def _machine_fingerprint() -> bytes:
+    def _is_container_env(environ: Optional[Mapping[str, str]] = None) -> bool:
+        env = environ if environ is not None else os.environ
+        if str(env.get("CONTAINER", "") or "").strip():
+            return True
+        try:
+            return Path("/.dockerenv").exists()
+        except OSError:
+            return False
+
+    @classmethod
+    def _machine_fingerprint(
+        cls, *, environ: Optional[Mapping[str, str]] = None
+    ) -> bytes:
         parts: List[str] = []
         for candidate in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
             try:
@@ -751,13 +782,33 @@ class EncryptedFileSecretStore(SecretStore):
                         break
             except OSError:
                 continue
-        parts.append(f"node:{platform_mod.node() or socket.gethostname()}")
+        if not cls._is_container_env(environ):
+            parts.append(f"node:{platform_mod.node() or socket.gethostname()}")
         try:
             parts.append(f"user:{getpass.getuser()}")
         except Exception:
             parts.append(f"uid:{getattr(os, 'getuid', lambda: 0)()}")
         parts.append(f"sys:{sys.platform}")
         return hashlib.sha256("|".join(parts).encode("utf-8")).digest()
+
+    @staticmethod
+    def _read_keyfile_bytes(keyfile: Path) -> bytes:
+        last_exc: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                raw_hex = keyfile.read_text(encoding="utf-8").strip()
+                if not raw_hex and attempt < 3:
+                    time.sleep(0.02)
+                    continue
+                key_bytes = bytes.fromhex(raw_hex)
+                if not key_bytes:
+                    raise ValueError("empty master keyfile")
+                return key_bytes
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(0.02)
+        raise SecretStoreError(f"Corrupted local master keyfile: {last_exc}") from last_exc
 
     def _load_or_create_master_material(self, create_keyfile: bool) -> Optional[bytes]:
         if self._master_key:
@@ -770,19 +821,38 @@ class EncryptedFileSecretStore(SecretStore):
                 return b"env:" + env_val.strip().encode("utf-8")
 
         keyfile = self._keyfile_path()
-        if keyfile.is_file():
-            try:
-                raw_hex = keyfile.read_text(encoding="utf-8").strip()
-                key_bytes = bytes.fromhex(raw_hex)
-            except Exception as exc:
-                raise SecretStoreError(f"Corrupted local master keyfile: {exc}") from exc
-        elif create_keyfile:
-            key_bytes = os.urandom(32)
-            _atomic_write_text(keyfile, key_bytes.hex() + "\n", owner_only=True)
-        else:
-            return None
+        with _MASTER_KEY_LOCK:
+            if keyfile.is_file():
+                key_bytes = self._read_keyfile_bytes(keyfile)
+            elif create_keyfile:
+                keyfile.parent.mkdir(parents=True, exist_ok=True)
+                _chmod_owner_only(keyfile.parent, is_dir=True)
+                new_key_bytes = os.urandom(32)
+                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                if hasattr(os, "O_BINARY"):
+                    flags |= os.O_BINARY
+                try:
+                    fd = os.open(str(keyfile), flags, 0o600)
+                except FileExistsError:
+                    key_bytes = self._read_keyfile_bytes(keyfile)
+                else:
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write((new_key_bytes.hex() + "\n").encode("ascii"))
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        _chmod_owner_only(keyfile, is_dir=False)
+                        key_bytes = new_key_bytes
+                    except BaseException:
+                        try:
+                            keyfile.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+            else:
+                return None
 
-        return b"local:" + key_bytes + b":" + self._machine_fingerprint()
+        return b"local:" + key_bytes + b":" + self._machine_fingerprint(environ=self._environ)
 
     @staticmethod
     def _xor_keystream(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
@@ -873,9 +943,15 @@ class EncryptedFileSecretStore(SecretStore):
         master_material: bytes,
     ) -> bytes:
         alg = str(payload.get("alg", ""))
-        iterations = int(payload.get("iterations", self._iterations))  # type: ignore[arg-type]
-        if iterations < 1:
+        raw_iterations = payload.get("iterations", self._iterations)
+        if isinstance(raw_iterations, bool):
             raise SecretStoreError("Invalid KDF iteration count in secret file.")
+        iterations = int(raw_iterations)  # type: ignore[arg-type]
+        if iterations < 1 or iterations > _MAX_PBKDF2_ITERATIONS:
+            raise SecretStoreError(
+                f"Invalid KDF iteration count in secret file "
+                f"({iterations}; allowed 1..{_MAX_PBKDF2_ITERATIONS})."
+            )
         salt = base64.b64decode(str(payload["salt"]).encode("ascii"), validate=True)
         nonce = base64.b64decode(str(payload["nonce"]).encode("ascii"), validate=True)
         ct = base64.b64decode(str(payload["ciphertext"]).encode("ascii"), validate=True)

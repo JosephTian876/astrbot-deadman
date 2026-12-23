@@ -24,6 +24,7 @@ import importlib
 import importlib.metadata
 import json
 import logging
+import re
 import shutil
 import socket
 import tempfile
@@ -88,6 +89,10 @@ logger = logging.getLogger(__name__)
 
 UNLOCK_CONFIRM_PHRASE: str = "UNLOCK-POST-TRIGGER"
 STANDALONE_DECRYPT_FILENAME: str = "standalone_decrypt.py"
+_ENCRYPTED_ARTIFACT_RE = re.compile(r"\.enc(?:\.part\d+)?$", re.IGNORECASE)
+_EXCLUDED_DECRYPTOR_NAMES: frozenset[str] = frozenset(
+    {STANDALONE_DECRYPT_FILENAME.lower(), "decrypt_archive.py"}
+)
 
 PAT_ALERT_STAGES: frozenset[str] = frozenset({"30d", "7d", "1d", "expired"})
 PAT_STAGE_SEVERITY: Dict[str, int] = {
@@ -262,6 +267,16 @@ def _write_text_atomic(path: Path, text: str) -> None:
                 pass
 
 
+def _path_key(path: Optional[Path]) -> Optional[str]:
+    if path is None:
+        return None
+    path_obj = Path(path)
+    try:
+        return str(path_obj.resolve())
+    except OSError:
+        return str(path_obj)
+
+
 def _unique_paths(paths: Iterable[Optional[Path]]) -> List[Path]:
     result: List[Path] = []
     seen: set[str] = set()
@@ -269,14 +284,21 @@ def _unique_paths(paths: Iterable[Optional[Path]]) -> List[Path]:
         if p is None:
             continue
         path_obj = Path(p)
-        try:
-            key = str(path_obj.resolve())
-        except OSError:
-            key = str(path_obj)
+        key = _path_key(path_obj)
+        assert key is not None
         if key not in seen:
             seen.add(key)
             result.append(path_obj)
     return result
+
+
+def _is_encrypted_artifact(path: Path) -> bool:
+    """Return True if path has an encrypted suffix (.enc / .enc.partNNN) or ADME1 header."""
+    if _ENCRYPTED_ARTIFACT_RE.search(path.name):
+        return True
+    from astrbot_deadman.crypto.aead import is_encrypted_envelope
+
+    return is_encrypted_envelope(path)
 
 
 def _delete_files_fail_closed(paths: Iterable[Path]) -> List[Path]:
@@ -482,6 +504,7 @@ class DeadmanController:
         self._hostname: str = (hostname or socket.gethostname() or "local").strip() or "local"
 
         self._state_lock = threading.RLock()
+        self._tick_lock = threading.Lock()
         self._backup_lock = threading.Lock()
         self._active_confirm_cycle: Optional[str] = None
         self._latest_audit_report: Optional[AuditReport] = None
@@ -725,53 +748,70 @@ class DeadmanController:
             updated_at_utc=now_iso,
         )
 
-    def _handle_pat_expiry(
+    def _process_pat_expiry(
         self,
-        state: LocalRuntimeState,
         pat_info: Optional[PatExpiryInfo],
     ) -> Tuple[bool, List[ChannelResult]]:
-        """Evaluate PAT expiration stage transitions and emit deduplicated alerts."""
+        """Evaluate PAT expiration stage transitions and dispatch alerts outside `_state_lock`."""
         if pat_info is None or pat_info.stage == "unknown":
             return (False, [])
 
         observed_stage: PatExpiryStage = pat_info.stage
         observed_exp_iso = format_utc_datetime(pat_info.expires_at_utc)
-        prev_stage = state.pat_alert_stage or "ok"
-        prev_exp_iso = state.pat_expires_at_utc
+        event: Optional[NotifyEvent] = None
+        prev_exp_iso: Optional[str] = None
 
-        # PAT rotated to a healthy token -> reset stage automatically.
-        if observed_stage == "ok":
-            if prev_stage != "ok" or (observed_exp_iso and observed_exp_iso != prev_exp_iso):
-                state.pat_alert_stage = "ok"
+        with self._state_lock:
+            state = self.state_store.load()
+            prev_stage = state.pat_alert_stage or "ok"
+            prev_exp_iso = state.pat_expires_at_utc
+
+            # PAT rotated to a healthy token -> reset stage automatically.
+            if observed_stage == "ok":
+                if prev_stage != "ok" or (observed_exp_iso and observed_exp_iso != prev_exp_iso):
+                    state.pat_alert_stage = "ok"
+                    state.pat_expires_at_utc = observed_exp_iso
+                    self.state_store.save(state)
+                return (False, [])
+
+            if observed_stage not in PAT_ALERT_STAGES:
+                return (False, [])
+
+            # Detect token rotation to a different (newer) short-lived PAT so alerts re-arm.
+            rotated_to_different_expiring = False
+            if observed_exp_iso and prev_exp_iso and observed_exp_iso != prev_exp_iso:
+                obs_dt = _truncate_seconds(parse_utc_datetime(observed_exp_iso))
+                prev_dt = _truncate_seconds(parse_utc_datetime(prev_exp_iso))
+                if obs_dt is not None and prev_dt is not None and obs_dt > prev_dt:
+                    rotated_to_different_expiring = True
+
+            prev_sev = PAT_STAGE_SEVERITY.get(prev_stage, 0)
+            obs_sev = PAT_STAGE_SEVERITY.get(observed_stage, 0)
+            is_worse = obs_sev > prev_sev
+
+            changed = False
+            if observed_exp_iso and state.pat_expires_at_utc != observed_exp_iso:
                 state.pat_expires_at_utc = observed_exp_iso
-            return (False, [])
+                changed = True
 
-        if observed_stage not in PAT_ALERT_STAGES:
-            return (False, [])
+            if not is_worse and not rotated_to_different_expiring:
+                if changed:
+                    self.state_store.save(state)
+                return (False, [])
 
-        # Detect token rotation to a different (newer) short-lived PAT so alerts re-arm.
-        rotated_to_different_expiring = False
-        if observed_exp_iso and prev_exp_iso and observed_exp_iso != prev_exp_iso:
-            obs_dt = _truncate_seconds(parse_utc_datetime(observed_exp_iso))
-            prev_dt = _truncate_seconds(parse_utc_datetime(prev_exp_iso))
-            if obs_dt is not None and prev_dt is not None and obs_dt > prev_dt:
-                rotated_to_different_expiring = True
+            if changed:
+                self.state_store.save(state)
+            event = self._build_pat_expiry_event(pat_info, observed_exp_iso)
 
-        prev_sev = PAT_STAGE_SEVERITY.get(prev_stage, 0)
-        obs_sev = PAT_STAGE_SEVERITY.get(observed_stage, 0)
-        is_worse = obs_sev > prev_sev
-
-        if observed_exp_iso:
-            state.pat_expires_at_utc = observed_exp_iso
-
-        if not is_worse and not rotated_to_different_expiring:
-            return (False, [])
-
-        event = self._build_pat_expiry_event(pat_info, observed_exp_iso)
+        # Dispatch PAT expiry notification strictly OUTSIDE `_state_lock`.
+        assert event is not None
         results = self.notifier.dispatch(event)
         if (not results) or any(r.ok for r in results):
-            state.pat_alert_stage = observed_stage
-            state.pat_expires_at_utc = observed_exp_iso or prev_exp_iso
+            with self._state_lock:
+                state = self.state_store.load()
+                state.pat_alert_stage = observed_stage
+                state.pat_expires_at_utc = observed_exp_iso or prev_exp_iso
+                self.state_store.save(state)
             return (True, results)
         return (False, results)
 
@@ -1058,7 +1098,17 @@ class DeadmanController:
         *,
         force_push: bool = False,
     ) -> TickResult:
-        """Execute one 4-stage deadman evaluation tick."""
+        """Execute one serialized 4-stage deadman evaluation tick."""
+        with self._tick_lock:
+            return self._tick_serialized(dry_run=dry_run, force_push=force_push)
+
+    def _tick_serialized(
+        self,
+        dry_run: Optional[bool] = None,
+        *,
+        force_push: bool = False,
+    ) -> TickResult:
+        """Inner tick implementation guarded by `self._tick_lock`."""
         now = self._now()
         now_iso = format_utc_datetime(now)
         assert now_iso is not None
@@ -1090,8 +1140,14 @@ class DeadmanController:
                     pat_stage=state.pat_alert_stage,
                 )
 
-        # Fetch cloud heartbeat outside lock (network I/O).
+        # Fetch cloud heartbeat and dispatch PAT expiry alerts outside `_state_lock`.
         cloud_hb, fetched_pat, fetch_err = self._fetch_cloud_heartbeat_safe()
+        pat_sent, pat_results = self._process_pat_expiry(fetched_pat)
+        pat_alert_sent = pat_alert_sent or pat_sent
+        notifications.extend(pat_results)
+
+        paused_hb_to_push: Optional[HeartbeatState] = None
+        paused_short_circuit = False
 
         with self._state_lock:
             state = self.state_store.load()
@@ -1099,11 +1155,6 @@ class DeadmanController:
                 state.last_cloud_sync_utc = now_iso
             elif fetch_err:
                 state.last_error = f"cloud_fetch_failed: {fetch_err}"
-
-            # PAT expiration monitoring on every GitHub API response.
-            pat_sent, pat_results = self._handle_pat_expiry(state, fetched_pat)
-            pat_alert_sent = pat_alert_sent or pat_sent
-            notifications.extend(pat_results)
 
             # Stage 0b: Sync post-trigger read-only lock from cloud.
             if cloud_hb is not None and (cloud_hb.trigger_locked or cloud_hb.triggered_public_utc):
@@ -1160,88 +1211,98 @@ class DeadmanController:
                     state.last_backup_sha256 = cloud_hb.last_backup_sha256
                     state.last_backup_audit_passed = bool(cloud_hb.last_backup_audit_passed)
 
-            # Stage 0c: Paused short-circuit.
+            # Stage 0c: Paused short-circuit (prepare optional cloud push, execute outside lock).
             if self.cfg.paused:
+                paused_short_circuit = True
                 if pause_needs_push and self._has_github_remote():
-                    hb_to_push = self._build_heartbeat_state(
+                    paused_hb_to_push = self._build_heartbeat_state(
                         state, now_iso=now_iso, updated_by=self._local_actor("pause_sync")
                     )
-                    push_res = self._push_heartbeat_safe(
-                        hb_to_push, commit_message="chore(deadman): sync paused state [skip ci]"
-                    )
-                    if push_res is not None:
-                        pat_obs = push_res.pat_expiry or getattr(
-                            self.github_sync, "last_pat_expiry", None
-                        )
-                        p_sent, p_res = self._handle_pat_expiry(state, pat_obs)
-                        pat_alert_sent = pat_alert_sent or p_sent
-                        notifications.extend(p_res)
-                        if push_res.ok:
-                            state.last_cloud_push_utc = now_iso
-                            state.last_cloud_sync_utc = now_iso
-                            pushed_to_cloud = True
                 state.last_tick_utc = now_iso
                 self.state_store.save(state)
-                return TickResult(
-                    ok=True,
-                    stage="paused",
-                    action="paused",
-                    detail="Monitoring is paused.",
-                    now_utc=now_iso,
-                    last_alive_utc=state.last_alive_utc,
-                    last_alive_source=state.last_alive_source,
-                    armed=self.cfg.armed,
-                    paused=True,
-                    pushed_to_cloud=pushed_to_cloud,
-                    pat_stage=state.pat_alert_stage,
-                    pat_alert_sent=pat_alert_sent,
-                    notifications=notifications,
+            else:
+                # Stage 0d: Snoozed short-circuit.
+                if state.snooze_until_utc:
+                    snooze_dt = _truncate_seconds(parse_utc_datetime(state.snooze_until_utc))
+                    if snooze_dt is None:
+                        state.last_tick_utc = now_iso
+                        self.state_store.save(state)
+                        return TickResult(
+                            ok=True,
+                            stage="snoozed",
+                            action="snoozed_invalid_timestamp",
+                            detail="Snooze timestamp could not be parsed (fail-closed).",
+                            now_utc=now_iso,
+                            last_alive_utc=state.last_alive_utc,
+                            last_alive_source=state.last_alive_source,
+                            armed=self.cfg.armed,
+                            paused=False,
+                            snoozed=True,
+                            snooze_until_utc=state.snooze_until_utc,
+                            pat_stage=state.pat_alert_stage,
+                            pat_alert_sent=pat_alert_sent,
+                            notifications=notifications,
+                        )
+                    if now < snooze_dt:
+                        state.last_tick_utc = now_iso
+                        self.state_store.save(state)
+                        return TickResult(
+                            ok=True,
+                            stage="snoozed",
+                            action="snoozed",
+                            detail=f"Monitoring snoozed until {state.snooze_until_utc}.",
+                            now_utc=now_iso,
+                            last_alive_utc=state.last_alive_utc,
+                            last_alive_source=state.last_alive_source,
+                            armed=self.cfg.armed,
+                            paused=False,
+                            snoozed=True,
+                            snooze_until_utc=state.snooze_until_utc,
+                            pat_stage=state.pat_alert_stage,
+                            pat_alert_sent=pat_alert_sent,
+                            notifications=notifications,
+                        )
+                    state.snooze_until_utc = None
+
+                self.state_store.save(state)
+
+        if paused_short_circuit:
+            if paused_hb_to_push is not None:
+                push_res = self._push_heartbeat_safe(
+                    paused_hb_to_push,
+                    commit_message="chore(deadman): sync paused state [skip ci]",
                 )
-
-            # Stage 0d: Snoozed short-circuit.
-            if state.snooze_until_utc:
-                snooze_dt = _truncate_seconds(parse_utc_datetime(state.snooze_until_utc))
-                if snooze_dt is None:
-                    state.last_tick_utc = now_iso
-                    self.state_store.save(state)
-                    return TickResult(
-                        ok=True,
-                        stage="snoozed",
-                        action="snoozed_invalid_timestamp",
-                        detail="Snooze timestamp could not be parsed (fail-closed).",
-                        now_utc=now_iso,
-                        last_alive_utc=state.last_alive_utc,
-                        last_alive_source=state.last_alive_source,
-                        armed=self.cfg.armed,
-                        paused=False,
-                        snoozed=True,
-                        snooze_until_utc=state.snooze_until_utc,
-                        pat_stage=state.pat_alert_stage,
-                        pat_alert_sent=pat_alert_sent,
-                        notifications=notifications,
+                if push_res is not None:
+                    pat_obs = push_res.pat_expiry or getattr(
+                        self.github_sync, "last_pat_expiry", None
                     )
-                if now < snooze_dt:
-                    state.last_tick_utc = now_iso
-                    self.state_store.save(state)
-                    return TickResult(
-                        ok=True,
-                        stage="snoozed",
-                        action="snoozed",
-                        detail=f"Monitoring snoozed until {state.snooze_until_utc}.",
-                        now_utc=now_iso,
-                        last_alive_utc=state.last_alive_utc,
-                        last_alive_source=state.last_alive_source,
-                        armed=self.cfg.armed,
-                        paused=False,
-                        snoozed=True,
-                        snooze_until_utc=state.snooze_until_utc,
-                        pat_stage=state.pat_alert_stage,
-                        pat_alert_sent=pat_alert_sent,
-                        notifications=notifications,
-                    )
-                state.snooze_until_utc = None
-
-            self.state_store.save(state)
+                    p_sent, p_res = self._process_pat_expiry(pat_obs)
+                    pat_alert_sent = pat_alert_sent or p_sent
+                    notifications.extend(p_res)
+                    if push_res.ok:
+                        with self._state_lock:
+                            state = self.state_store.load()
+                            state.last_cloud_push_utc = now_iso
+                            state.last_cloud_sync_utc = now_iso
+                            self.state_store.save(state)
+                        pushed_to_cloud = True
+            with self._state_lock:
+                state = self.state_store.load()
+            return TickResult(
+                ok=True,
+                stage="paused",
+                action="paused",
+                detail="Monitoring is paused.",
+                now_utc=now_iso,
+                last_alive_utc=state.last_alive_utc,
+                last_alive_source=state.last_alive_source,
+                armed=self.cfg.armed,
+                paused=True,
+                pushed_to_cloud=pushed_to_cloud,
+                pat_stage=state.pat_alert_stage,
+                pat_alert_sent=pat_alert_sent,
+                notifications=notifications,
+            )
 
         # Stage 1: Probe activity providers outside state lock.
         probed_signal, all_signals = self._probe_activity()
@@ -1315,15 +1376,14 @@ class DeadmanController:
 
         if hb_to_push is not None:
             push_res = self._push_heartbeat_safe(hb_to_push)
-            with self._state_lock:
-                state = self.state_store.load()
-                if push_res is not None:
-                    p_sent, p_res = self._handle_pat_expiry(
-                        state,
-                        push_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
-                    pat_alert_sent = pat_alert_sent or p_sent
-                    notifications.extend(p_res)
+            if push_res is not None:
+                p_sent, p_res = self._process_pat_expiry(
+                    push_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                pat_alert_sent = pat_alert_sent or p_sent
+                notifications.extend(p_res)
+                with self._state_lock:
+                    state = self.state_store.load()
                     if push_res.ok:
                         state.last_cloud_push_utc = now_iso
                         state.last_cloud_sync_utc = now_iso
@@ -1331,9 +1391,14 @@ class DeadmanController:
                         pushed_to_cloud = True
                     else:
                         state.last_error = f"heartbeat_push_failed: {push_res.detail}"
-                self.state_store.save(state)
+                    self.state_store.save(state)
 
-        # Evaluate idle elapsed hours.
+        # Evaluate idle elapsed hours (never hold `_state_lock` during notification I/O).
+        warn_event: Optional[NotifyEvent] = None
+        already_warned = False
+        pending_event: Optional[NotifyEvent] = None
+        stage_branch = ""
+
         with self._state_lock:
             state = self.state_store.load()
             effective_alive_dt = _truncate_seconds(parse_utc_datetime(state.last_alive_utc))
@@ -1387,6 +1452,7 @@ class DeadmanController:
 
             # Stage 2: Warning (warning_hours <= idle_hours < trigger_hours).
             if idle_hours < trigger_hours:
+                stage_branch = "warning"
                 already_warned = state.warning_sent_for_cycle == cycle_key
                 if not already_warned:
                     warn_event = self._build_warning_event(
@@ -1394,51 +1460,66 @@ class DeadmanController:
                         remaining_hours=remaining_hours,
                         cycle_key=cycle_key,
                     )
-                    warn_results = self.notifier.dispatch(warn_event)
-                    notifications.extend(warn_results)
-                    if (not warn_results) or any(r.ok for r in warn_results):
-                        state.warning_sent_for_cycle = cycle_key
+            else:
+                # Stage 3: Confirm / Grace (idle_hours >= trigger_hours).
+                stage_branch = "confirm"
+                popup_dry_run = (
+                    bool(dry_run) or (not self.cfg.armed) or bool(self.cfg.profile.demo_mode)
+                )
+                if state.trigger_alert_sent_for_cycle != cycle_key:
+                    pending_event = self._build_trigger_pending_event(
+                        idle_hours=idle_hours,
+                        cycle_key=cycle_key,
+                        dry_run=popup_dry_run,
+                    )
+                self.state_store.save(state)
+                self._active_confirm_cycle = cycle_key
+
+        if stage_branch == "warning":
+            if warn_event is not None:
+                warn_results = self.notifier.dispatch(warn_event)
+                notifications.extend(warn_results)
+                mark_warned = (not warn_results) or any(r.ok for r in warn_results)
+            else:
+                mark_warned = False
+            with self._state_lock:
+                state = self.state_store.load()
+                if mark_warned:
+                    state.warning_sent_for_cycle = cycle_key
                 state.last_tick_utc = now_iso
                 self.state_store.save(state)
-                return TickResult(
-                    ok=True,
-                    stage="warning",
-                    action="warning_deduplicated" if already_warned else "warning_sent",
-                    detail=(
-                        f"Warning already dispatched for cycle {cycle_key}."
-                        if already_warned
-                        else f"Warning dispatched ({idle_hours:.2f}h idle)."
-                    ),
-                    now_utc=now_iso,
-                    last_alive_utc=state.last_alive_utc,
-                    last_alive_source=state.last_alive_source,
-                    idle_hours=idle_hours,
-                    remaining_hours=remaining_hours,
-                    armed=self.cfg.armed,
-                    paused=self.cfg.paused,
-                    pushed_to_cloud=pushed_to_cloud,
-                    pat_stage=state.pat_alert_stage,
-                    pat_alert_sent=pat_alert_sent,
-                    notifications=notifications,
-                    activity_signals=all_signals,
-                )
-
-            # Stage 3: Confirm / Grace (idle_hours >= trigger_hours).
-            popup_dry_run = (
-                bool(dry_run) or (not self.cfg.armed) or bool(self.cfg.profile.demo_mode)
+            return TickResult(
+                ok=True,
+                stage="warning",
+                action="warning_deduplicated" if already_warned else "warning_sent",
+                detail=(
+                    f"Warning already dispatched for cycle {cycle_key}."
+                    if already_warned
+                    else f"Warning dispatched ({idle_hours:.2f}h idle)."
+                ),
+                now_utc=now_iso,
+                last_alive_utc=state.last_alive_utc,
+                last_alive_source=state.last_alive_source,
+                idle_hours=idle_hours,
+                remaining_hours=remaining_hours,
+                armed=self.cfg.armed,
+                paused=self.cfg.paused,
+                pushed_to_cloud=pushed_to_cloud,
+                pat_stage=state.pat_alert_stage,
+                pat_alert_sent=pat_alert_sent,
+                notifications=notifications,
+                activity_signals=all_signals,
             )
-            if state.trigger_alert_sent_for_cycle != cycle_key:
-                pending_event = self._build_trigger_pending_event(
-                    idle_hours=idle_hours,
-                    cycle_key=cycle_key,
-                    dry_run=popup_dry_run,
-                )
-                pending_results = self.notifier.dispatch(pending_event)
-                notifications.extend(pending_results)
-                if (not pending_results) or any(r.ok for r in pending_results):
+
+        # Stage 3: Dispatch trigger_pending notification OUTSIDE `_state_lock`.
+        if pending_event is not None:
+            pending_results = self.notifier.dispatch(pending_event)
+            notifications.extend(pending_results)
+            if (not pending_results) or any(r.ok for r in pending_results):
+                with self._state_lock:
+                    state = self.state_store.load()
                     state.trigger_alert_sent_for_cycle = cycle_key
-            self.state_store.save(state)
-            self._active_confirm_cycle = cycle_key
+                    self.state_store.save(state)
 
         # Invoke interactive popup or headless grace window WITHOUT holding _state_lock.
         popup_title, popup_subtitle = self._build_popup_copy(
@@ -1512,21 +1593,22 @@ class DeadmanController:
             snooze_push = self._push_heartbeat_safe(
                 hb_snooze, commit_message="chore(deadman): snooze timer [skip ci]"
             )
-            with self._state_lock:
-                state = self.state_store.load()
-                if snooze_push is not None:
-                    p_sent, p_res = self._handle_pat_expiry(
-                        state,
-                        snooze_push.pat_expiry
-                        or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
-                    pat_alert_sent = pat_alert_sent or p_sent
-                    notifications.extend(p_res)
-                    if snooze_push.ok:
+            if snooze_push is not None:
+                p_sent, p_res = self._process_pat_expiry(
+                    snooze_push.pat_expiry
+                    or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                pat_alert_sent = pat_alert_sent or p_sent
+                notifications.extend(p_res)
+                if snooze_push.ok:
+                    with self._state_lock:
+                        state = self.state_store.load()
                         state.last_cloud_push_utc = post_popup_iso
                         state.last_cloud_sync_utc = post_popup_iso
-                        pushed_to_cloud = True
-                self.state_store.save(state)
+                        self.state_store.save(state)
+                    pushed_to_cloud = True
+            with self._state_lock:
+                state = self.state_store.load()
             return TickResult(
                 ok=True,
                 stage="confirm",
@@ -1783,11 +1865,11 @@ class DeadmanController:
         # Pre-fire cloud heartbeat re-fetch (prevents race if mobile keepalive/pause arrived
         # during the confirmation countdown!).
         prefire_hb, prefire_pat, prefire_err = self._fetch_cloud_heartbeat_safe()
+        p_sent, p_res = self._process_pat_expiry(prefire_pat)
+        pat_alert_sent = pat_alert_sent or p_sent
+        notifications.extend(p_res)
         with self._state_lock:
             state = self.state_store.load()
-            p_sent, p_res = self._handle_pat_expiry(state, prefire_pat)
-            pat_alert_sent = pat_alert_sent or p_sent
-            notifications.extend(p_res)
 
             if prefire_hb is None:
                 state.last_error = f"prefire_cloud_fetch_failed: {prefire_err or 'missing'}"
@@ -1952,14 +2034,13 @@ class DeadmanController:
             expected_repo=self.cfg.github.repo,
             dry_run=False,
         )
+        p_sent, p_res = self._process_pat_expiry(
+            pub_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+        )
+        pat_alert_sent = pat_alert_sent or p_sent
+        notifications.extend(p_res)
         with self._state_lock:
             state = self.state_store.load()
-            p_sent, p_res = self._handle_pat_expiry(
-                state,
-                pub_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-            )
-            pat_alert_sent = pat_alert_sent or p_sent
-            notifications.extend(p_res)
 
             if not pub_res.ok:
                 state.last_error = f"make_repo_public_failed: {pub_res.detail}"
@@ -2000,21 +2081,22 @@ class DeadmanController:
             hb_released,
             commit_message="chore(deadman): triggered public release [skip ci]",
         )
-        with self._state_lock:
-            state = self.state_store.load()
-            if push_released is not None:
-                p_sent, p_res = self._handle_pat_expiry(
-                    state,
-                    push_released.pat_expiry
-                    or getattr(self.github_sync, "last_pat_expiry", None),
-                )
-                pat_alert_sent = pat_alert_sent or p_sent
-                notifications.extend(p_res)
-                if push_released.ok:
+        if push_released is not None:
+            p_sent, p_res = self._process_pat_expiry(
+                push_released.pat_expiry
+                or getattr(self.github_sync, "last_pat_expiry", None),
+            )
+            pat_alert_sent = pat_alert_sent or p_sent
+            notifications.extend(p_res)
+            if push_released.ok:
+                with self._state_lock:
+                    state = self.state_store.load()
                     state.last_cloud_push_utc = released_iso
                     state.last_cloud_sync_utc = released_iso
-                    pushed_to_cloud = True
-            self.state_store.save(state)
+                    self.state_store.save(state)
+                pushed_to_cloud = True
+        with self._state_lock:
+            state = self.state_store.load()
 
         # Dispatch post-release notices to trusted contacts and owner channels.
         release_event = self._build_post_release_event(released_iso)
@@ -2118,6 +2200,8 @@ class DeadmanController:
         with self._state_lock:
             state = self.state_store.load()
             state.last_error = f"backup_failed:{stage}:{reason}"
+            if stage == "audit":
+                state.last_backup_audit_passed = False
             self.state_store.save(state)
         return BackupSyncResult(
             ok=False,
@@ -2222,9 +2306,24 @@ class DeadmanController:
                         adapter_id=adapter_id,
                     )
 
-                built_artifacts = _unique_paths(
-                    [*build_result.artifacts, build_result.primary_archive]
-                )
+                # Defense-in-depth: exclude plaintext metadata & decryptor helpers from
+                # built_artifacts so they are NEVER encrypted or deleted on audit failure.
+                excluded_meta_keys = {
+                    key
+                    for key in (
+                        _path_key(build_result.checksums_path),
+                        _path_key(build_result.audit_report_path),
+                        _path_key(build_result.restore_guide_path),
+                        _path_key(self._resolve_audit_report_path()),
+                    )
+                    if key is not None
+                }
+                built_artifacts = [
+                    p
+                    for p in _unique_paths([*build_result.artifacts, build_result.primary_archive])
+                    if _path_key(p) not in excluded_meta_keys
+                    and p.name.lower() not in _EXCLUDED_DECRYPTOR_NAMES
+                ]
                 if not built_artifacts:
                     return self._fail_backup(
                         stage="build",
@@ -2296,11 +2395,8 @@ class DeadmanController:
                 if encryption_enabled:
                     assert passphrase is not None
                     try:
-                        from astrbot_deadman.crypto.aead import is_encrypted_envelope
-
-                        already_encrypted = bool(build_result.encrypted) and all(
-                            p.name.endswith(".enc") or is_encrypted_envelope(p)
-                            for p in built_artifacts
+                        already_encrypted = bool(build_result.encrypted) or all(
+                            _is_encrypted_artifact(p) for p in built_artifacts
                         )
                         files_with_hashes: List[Tuple[Path, str]] = []
                         if already_encrypted:
@@ -2381,12 +2477,63 @@ class DeadmanController:
                 self._latest_audit_report = audit_report
 
                 # Step 5: Atomic GitHub Release upload (if configured).
+                # Re-check BOTH local and remote trigger_locked right before upload so a
+                # concurrent public release never gets overwritten by a stale backup build!
+                with self._state_lock:
+                    cur_state = self.state_store.load()
+                    if cur_state.trigger_locked or cur_state.triggered_public_utc:
+                        cur_state.trigger_locked = True
+                        self.state_store.save(cur_state)
+                        return BackupSyncResult(
+                            ok=False,
+                            skipped=True,
+                            stage="upload",
+                            reason="trigger_locked",
+                            detail=(
+                                "Backup upload aborted: local post-trigger read-only lock "
+                                "is active."
+                            ),
+                            adapter_id=adapter_id,
+                            encrypted=encryption_enabled,
+                            uploaded=False,
+                            audit_report=audit_report,
+                            verify_result=verify_result,
+                        )
+
                 release_sync: Optional[ReleaseSyncResult] = None
                 heartbeat_sync: Optional[SyncResult] = None
                 uploaded = False
 
                 if self._has_github_remote():
                     assert self.github_sync is not None
+                    pre_upload_hb, pre_upload_pat, _pre_err = self._fetch_cloud_heartbeat_safe()
+                    self._process_pat_expiry(pre_upload_pat)
+                    if pre_upload_hb is not None and (
+                        pre_upload_hb.trigger_locked or pre_upload_hb.triggered_public_utc
+                    ):
+                        with self._state_lock:
+                            cur_state = self.state_store.load()
+                            cur_state.triggered_public_utc = (
+                                pre_upload_hb.triggered_public_utc or now_iso
+                            )
+                            cur_state.trigger_locked = True
+                            self.state_store.save(cur_state)
+                        return BackupSyncResult(
+                            ok=False,
+                            skipped=True,
+                            stage="upload",
+                            reason="trigger_locked",
+                            detail=(
+                                "Backup upload aborted: cloud post-trigger read-only lock "
+                                "is active."
+                            ),
+                            adapter_id=adapter_id,
+                            encrypted=encryption_enabled,
+                            uploaded=False,
+                            audit_report=audit_report,
+                            verify_result=verify_result,
+                        )
+
                     release_body = (
                         f"Sanitized continuity archive built at `{now_iso}` "
                         f"via adapter `{adapter_id}` "
@@ -2404,14 +2551,10 @@ class DeadmanController:
                         release_body=release_body,
                         progress_cb=progress_cb,
                     )
-                    with self._state_lock:
-                        state = self.state_store.load()
-                        self._handle_pat_expiry(
-                            state,
-                            release_sync.pat_expiry
-                            or getattr(self.github_sync, "last_pat_expiry", None),
-                        )
-                        self.state_store.save(state)
+                    self._process_pat_expiry(
+                        release_sync.pat_expiry
+                        or getattr(self.github_sync, "last_pat_expiry", None),
+                    )
 
                     if not release_sync.ok:
                         return self._fail_backup(
@@ -2426,11 +2569,42 @@ class DeadmanController:
                     if release_sync.archive_sha256:
                         primary_sha256 = release_sync.archive_sha256
 
-                # Step 6: Update local state and push updated heartbeat.json.
+                # Step 6: Re-check local & cloud trigger_locked, then update state & push heartbeat.
                 cloud_hb, fetched_pat, _err = self._fetch_cloud_heartbeat_safe()
+                self._process_pat_expiry(fetched_pat)
                 with self._state_lock:
                     state = self.state_store.load()
-                    self._handle_pat_expiry(state, fetched_pat)
+                    local_locked = bool(state.trigger_locked or state.triggered_public_utc)
+                    cloud_locked = bool(
+                        cloud_hb is not None
+                        and (cloud_hb.trigger_locked or cloud_hb.triggered_public_utc)
+                    )
+                    if local_locked or cloud_locked:
+                        state.trigger_locked = True
+                        if cloud_locked and cloud_hb is not None and not state.triggered_public_utc:
+                            state.triggered_public_utc = (
+                                cloud_hb.triggered_public_utc or now_iso
+                            )
+                        self.state_store.save(state)
+                        return BackupSyncResult(
+                            ok=False,
+                            skipped=True,
+                            stage="heartbeat_sync",
+                            reason="trigger_locked",
+                            detail=(
+                                "Backup heartbeat push aborted: post-trigger read-only lock "
+                                "is active."
+                            ),
+                            adapter_id=adapter_id,
+                            encrypted=encryption_enabled,
+                            uploaded=uploaded,
+                            archive_sha256=primary_sha256,
+                            artifacts=upload_artifacts,
+                            audit_report=audit_report,
+                            verify_result=verify_result,
+                            release_sync=release_sync,
+                        )
+
                     if cloud_hb is not None:
                         self._arbitrate_paused(state, cloud_hb)
                         cloud_alive = _truncate_seconds(parse_utc_datetime(cloud_hb.last_alive_utc))
@@ -2457,18 +2631,17 @@ class DeadmanController:
                         hb_after_backup,
                         commit_message="chore(deadman): update backup metadata [skip ci]",
                     )
-                    with self._state_lock:
-                        state = self.state_store.load()
-                        if heartbeat_sync is not None:
-                            self._handle_pat_expiry(
-                                state,
-                                heartbeat_sync.pat_expiry
-                                or getattr(self.github_sync, "last_pat_expiry", None),
-                            )
-                            if heartbeat_sync.ok:
+                    if heartbeat_sync is not None:
+                        self._process_pat_expiry(
+                            heartbeat_sync.pat_expiry
+                            or getattr(self.github_sync, "last_pat_expiry", None),
+                        )
+                        if heartbeat_sync.ok:
+                            with self._state_lock:
+                                state = self.state_store.load()
                                 state.last_cloud_push_utc = now_iso
                                 state.last_cloud_sync_utc = now_iso
-                        self.state_store.save(state)
+                                self.state_store.save(state)
 
                 return BackupSyncResult(
                     ok=True,
@@ -2550,20 +2723,19 @@ class DeadmanController:
             sync_res = self._push_heartbeat_safe(
                 hb_payload, commit_message="chore(deadman): keepalive [skip ci]"
             )
-            with self._state_lock:
-                state = self.state_store.load()
-                if sync_res is not None:
-                    self._handle_pat_expiry(
-                        state,
-                        sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
+            if sync_res is not None:
+                self._process_pat_expiry(
+                    sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                with self._state_lock:
+                    state = self.state_store.load()
                     if sync_res.ok:
                         state.last_cloud_push_utc = now_iso
                         state.last_cloud_sync_utc = now_iso
                         pushed = True
                     else:
                         state.last_error = f"keepalive_push_failed: {sync_res.detail}"
-                self.state_store.save(state)
+                    self.state_store.save(state)
 
         return ControlResult(
             ok=True,
@@ -2636,18 +2808,17 @@ class DeadmanController:
                 else "chore(deadman): resume watch [skip ci]"
             )
             sync_res = self._push_heartbeat_safe(hb_payload, commit_message=msg)
-            with self._state_lock:
-                state = self.state_store.load()
-                if sync_res is not None:
-                    self._handle_pat_expiry(
-                        state,
-                        sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
-                    if sync_res.ok:
+            if sync_res is not None:
+                self._process_pat_expiry(
+                    sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                if sync_res.ok:
+                    with self._state_lock:
+                        state = self.state_store.load()
                         state.last_cloud_push_utc = now_iso
                         state.last_cloud_sync_utc = now_iso
-                        pushed = True
-                self.state_store.save(state)
+                        self.state_store.save(state)
+                    pushed = True
 
         return ControlResult(
             ok=True,
@@ -2723,13 +2894,12 @@ class DeadmanController:
             sync_res = self._push_heartbeat_safe(
                 candidate_hb, commit_message="chore(deadman): arm switch [skip ci]"
             )
+            if sync_res is not None:
+                self._process_pat_expiry(
+                    sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+                )
             with self._state_lock:
                 state = self.state_store.load()
-                if sync_res is not None:
-                    self._handle_pat_expiry(
-                        state,
-                        sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
                 if sync_res is None or not sync_res.ok:
                     self.state_store.save(state)
                     return ControlResult(
@@ -2795,18 +2965,17 @@ class DeadmanController:
             sync_res = self._push_heartbeat_safe(
                 hb_disarm, commit_message="chore(deadman): disarm switch [skip ci]"
             )
-            with self._state_lock:
-                state = self.state_store.load()
-                if sync_res is not None:
-                    self._handle_pat_expiry(
-                        state,
-                        sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
-                    if sync_res.ok:
+            if sync_res is not None:
+                self._process_pat_expiry(
+                    sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                if sync_res.ok:
+                    with self._state_lock:
+                        state = self.state_store.load()
                         state.last_cloud_push_utc = now_iso
                         state.last_cloud_sync_utc = now_iso
-                        pushed = True
-                self.state_store.save(state)
+                        self.state_store.save(state)
+                    pushed = True
 
         return ControlResult(
             ok=True,
@@ -2891,18 +3060,17 @@ class DeadmanController:
             sync_res = self._push_heartbeat_safe(
                 hb_unlocked, commit_message="chore(deadman): unlock post-trigger state [skip ci]"
             )
-            with self._state_lock:
-                state = self.state_store.load()
-                if sync_res is not None:
-                    self._handle_pat_expiry(
-                        state,
-                        sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
-                    )
-                    if sync_res.ok:
+            if sync_res is not None:
+                self._process_pat_expiry(
+                    sync_res.pat_expiry or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                if sync_res.ok:
+                    with self._state_lock:
+                        state = self.state_store.load()
                         state.last_cloud_push_utc = now_iso
                         state.last_cloud_sync_utc = now_iso
-                        pushed = True
-                self.state_store.save(state)
+                        self.state_store.save(state)
+                    pushed = True
 
         return ControlResult(
             ok=True,
@@ -2918,10 +3086,34 @@ class DeadmanController:
             sync_result=sync_res,
         )
 
-    def get_status(self, *, include_remote: bool = False) -> Dict[str, Any]:
+    def get_status(
+        self,
+        *,
+        include_remote: bool = False,
+        include_live_activity: bool = False,
+    ) -> Dict[str, Any]:
         """Return a JSON-serializable operational status snapshot without mutating state."""
         now = self._now()
         now_iso = format_utc_datetime(now)
+
+        live_winner: Optional[ActivitySignal] = None
+        live_signals: Optional[List[Dict[str, Any]]] = None
+        if include_live_activity:
+            try:
+                live_winner, raw_signals = self._probe_activity()
+                live_signals = [
+                    {
+                        "source": s.source,
+                        "healthy": s.healthy,
+                        "idle_seconds": s.idle_seconds,
+                        "detail": s.detail,
+                    }
+                    for s in raw_signals
+                ]
+            except Exception as exc:
+                logger.debug("Live activity probe skipped during get_status(): %s", exc)
+                live_winner = None
+                live_signals = []
 
         with self._state_lock:
             state = self.state_store.load()
@@ -2933,9 +3125,33 @@ class DeadmanController:
                 snoozed = snooze_dt is None or now < snooze_dt
 
             alive_dt = _truncate_seconds(parse_utc_datetime(state.last_alive_utc))
+            effective_alive_dt = alive_dt
+            effective_alive_utc = state.last_alive_utc
+            effective_source = state.last_alive_source
+
+            if (
+                not locked
+                and not self.cfg.paused
+                and live_winner is not None
+                and live_winner.healthy
+            ):
+                winner_dt: Optional[datetime] = None
+                if live_winner.last_alive_utc is not None:
+                    winner_dt = _truncate_seconds(parse_utc_datetime(live_winner.last_alive_utc))
+                elif live_winner.idle_seconds is not None:
+                    winner_dt = _truncate_seconds(
+                        now - timedelta(seconds=max(0.0, float(live_winner.idle_seconds)))
+                    )
+                if winner_dt is not None and winner_dt > now:
+                    winner_dt = now
+                if winner_dt is not None and (alive_dt is None or winner_dt > alive_dt):
+                    effective_alive_dt = winner_dt
+                    effective_alive_utc = format_utc_datetime(winner_dt)
+                    effective_source = live_winner.source
+
             idle_hours: Optional[float] = (
-                max(0.0, (now - alive_dt).total_seconds() / 3600.0)
-                if alive_dt is not None
+                max(0.0, (now - effective_alive_dt).total_seconds() / 3600.0)
+                if effective_alive_dt is not None
                 else None
             )
             warn_h = float(self.cfg.timing.warning_hours)
@@ -2969,8 +3185,8 @@ class DeadmanController:
                 "triggered_public_utc": state.triggered_public_utc,
                 "snoozed": snoozed,
                 "snooze_until_utc": state.snooze_until_utc,
-                "last_alive_utc": state.last_alive_utc,
-                "last_alive_source": state.last_alive_source,
+                "last_alive_utc": effective_alive_utc,
+                "last_alive_source": effective_source,
                 "idle_hours": round(idle_hours, 4) if idle_hours is not None else None,
                 "remaining_to_warning_hours": (
                     round(max(0.0, warn_h - idle_hours), 4) if idle_hours is not None else None
@@ -3002,6 +3218,8 @@ class DeadmanController:
                 "last_error": state.last_error,
                 "remote": None,
             }
+            if live_signals is not None:
+                snapshot["activity_signals"] = live_signals
 
         if include_remote and self._has_github_remote():
             assert self.github_sync is not None

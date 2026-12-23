@@ -114,7 +114,7 @@ Before opening any Pull Request, run the exact same three verification gates enf
 pytest -n auto
 
 # 2. Ruff lint check (line-length=100, target py310)
-ruff check src/ scripts/ tests/
+ruff check src/ scripts/ tests/ packaging/
 
 # 3. Repository personal-leak & credential scanner (must report 0 findings)
 python scripts/check_no_personal_leaks.py
@@ -137,5 +137,5 @@ python scripts/check_no_personal_leaks.py
 - [ ] Focused scope (one rule, bug fix, or clearly scoped enhancement per PR).
 - [ ] Unit/regression tests added for new code paths or plugin rules.
 - [ ] `pytest -n auto` passes with 0 failures.
-- [ ] `ruff check src/ scripts/ tests/` passes with 0 errors.
+- [ ] `ruff check src/ scripts/ tests/ packaging/` passes with 0 errors.
 - [ ] `python scripts/check_no_personal_leaks.py` passes with 0 findings.

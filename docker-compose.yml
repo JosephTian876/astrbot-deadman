@@ -27,7 +27,7 @@ services:
       context: .
       dockerfile: Dockerfile
     # Or pin a pre-built image once published:
-    # image: ghcr.io/josephtian876/astrbot-deadman:1.0.0
+    # image: ghcr.io/josephtian876/astrbot-deadman:1.1.0
     container_name: astrbot-deadman
     restart: unless-stopped
     security_opt:

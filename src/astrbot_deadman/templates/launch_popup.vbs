@@ -42,9 +42,19 @@ End Function
 
 cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File " & QuoteArg(psScript)
 
+Dim expectValue, lowerArg
+expectValue = False
+
 For i = 0 To WScript.Arguments.Count - 1
     arg = WScript.Arguments(i)
-    If Left(arg, 1) = "-" And InStr(arg, " ") = 0 And InStr(arg, """") = 0 Then
+    lowerArg = LCase(arg)
+    If expectValue Then
+        cmd = cmd & " " & QuoteArg(arg)
+        expectValue = False
+    ElseIf lowerArg = "-title" Or lowerArg = "-subtitle" Or lowerArg = "-seconds" Or lowerArg = "-lang" Then
+        cmd = cmd & " " & arg
+        expectValue = True
+    ElseIf lowerArg = "-dryrun" Then
         cmd = cmd & " " & arg
     Else
         cmd = cmd & " " & QuoteArg(arg)

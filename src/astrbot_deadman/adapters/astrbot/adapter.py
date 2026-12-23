@@ -209,6 +209,8 @@ class _InMemoryAuditHarvest:
     retained_private_umos: Set[str] = field(default_factory=set)
     retained_private_session_ids: Set[str] = field(default_factory=set)
     retained_webchat_cids: Set[str] = field(default_factory=set)
+    retained_private_pairs: Set[Tuple[str, str]] = field(default_factory=set)
+    explicit_bare_retained_sids: Set[str] = field(default_factory=set)
 
 
 def _expand_retained_webchat_thread_ids(
@@ -265,8 +267,10 @@ def _compute_retained_private_sets(
     Set[str],
     Set[str],
     List[DiscoveredPrivateChat],
+    Set[Tuple[str, str]],
+    Set[str],
 ]:
-    """Compute canonical private retention policy, whitelist, and retained identity sets."""
+    """Compute canonical private retention policy, whitelist, and platform-scoped retained sets."""
     raw_policy = str(
         getattr(cfg.archive.astrbot, "private_chat_policy", "strip_all") or "strip_all"
     )
@@ -282,6 +286,8 @@ def _compute_retained_private_sets(
     retained_sids: Set[str] = set()
     retained_webchat_cids: Set[str] = set()
     retained_chats: List[DiscoveredPrivateChat] = []
+    retained_pairs: Set[Tuple[str, str]] = set()
+    explicit_bare_retained_sids: Set[str] = set()
 
     if policy == "strip_all":
         return (
@@ -291,6 +297,8 @@ def _compute_retained_private_sets(
             retained_sids,
             retained_webchat_cids,
             retained_chats,
+            retained_pairs,
+            explicit_bare_retained_sids,
         )
 
     def _record_umo(raw_u: str) -> None:
@@ -301,22 +309,27 @@ def _compute_retained_private_sets(
         if parsed is not None:
             retained_umos.add(parsed.canonical)
             retained_sids.add(parsed.session_id)
+            retained_pairs.add((parsed.platform_id, parsed.session_id))
             if parsed.is_webchat:
                 cid = extract_webchat_cid(parsed)
                 if cid:
                     retained_webchat_cids.add(cid)
                     retained_sids.add(cid)
+                    retained_pairs.add(("webchat", cid))
             else:
                 sender = extract_sender_id_from_umo(parsed, platform_types=ctx.platform_types)
                 if sender:
                     retained_sids.add(sender)
+                    retained_pairs.add((parsed.platform_id, sender))
         elif cleaned.startswith("webchat!"):
             retained_sids.add(cleaned)
             retained_umos.add(f"webchat:FriendMessage:{cleaned}")
+            retained_pairs.add(("webchat", cleaned))
             cid = extract_webchat_cid(cleaned)
             if cid:
                 retained_webchat_cids.add(cid)
                 retained_sids.add(cid)
+                retained_pairs.add(("webchat", cid))
 
     ctx_private_chats = list(getattr(ctx, "private_chats", ()))
     ctx_webchat_cids = set(getattr(ctx, "webchat_cids", ()))
@@ -328,10 +341,13 @@ def _compute_retained_private_sets(
                 _record_umo(chat.umo)
             if chat.session_id:
                 retained_sids.add(chat.session_id)
+                if chat.platform_id:
+                    retained_pairs.add((chat.platform_id, chat.session_id))
                 if chat.is_webchat:
                     cid = extract_webchat_cid(chat.session_id) or chat.session_id
                     retained_webchat_cids.add(cid)
                     retained_sids.add(cid)
+                    retained_pairs.add(("webchat", cid))
         for u in ctx.private_umos:
             _record_umo(u)
         retained_webchat_cids.update(ctx_webchat_cids)
@@ -346,6 +362,8 @@ def _compute_retained_private_sets(
             retained_sids,
             retained_webchat_cids,
             retained_chats,
+            retained_pairs,
+            explicit_bare_retained_sids,
         )
 
     # policy == "whitelist_only"
@@ -363,10 +381,13 @@ def _compute_retained_private_sets(
             _record_umo(chat.umo)
             if chat.session_id:
                 retained_sids.add(chat.session_id)
+                if chat.platform_id:
+                    retained_pairs.add((chat.platform_id, chat.session_id))
                 if chat.is_webchat:
                     cid = extract_webchat_cid(chat.session_id) or chat.session_id
                     retained_webchat_cids.add(cid)
                     retained_sids.add(cid)
+                    retained_pairs.add(("webchat", cid))
 
     for raw_u in ctx.private_umos:
         if is_private_whitelisted(raw_u, private_whitelist, platform_types=ctx.platform_types):
@@ -378,6 +399,7 @@ def _compute_retained_private_sets(
         ):
             retained_webchat_cids.add(cid)
             retained_sids.add(cid)
+            retained_pairs.add(("webchat", cid))
 
     # Also register explicit whitelist entries directly (covers plugin-only DM sessions).
     for wl in private_whitelist:
@@ -391,19 +413,27 @@ def _compute_retained_private_sets(
             continue
         if ":" in wl and not wl.startswith("@"):
             wl_pid, wl_rest = wl.split(":", 1)
+            wl_pid = wl_pid.strip()
             wl_rest = wl_rest.strip()
             if wl_rest:
                 retained_sids.add(wl_rest)
-                if wl_pid.strip().lower() == "webchat" or wl_rest.startswith("webchat!"):
+                if wl_pid:
+                    retained_pairs.add((wl_pid, wl_rest))
+                if wl_pid.lower() == "webchat" or wl_rest.startswith("webchat!"):
                     cid = extract_webchat_cid(wl_rest) or wl_rest
                     retained_webchat_cids.add(cid)
                     retained_sids.add(cid)
+                    retained_pairs.add(("webchat", cid))
             continue
         retained_sids.add(wl)
+        explicit_bare_retained_sids.add(wl)
         if wl in ctx_webchat_cids:
             retained_webchat_cids.add(wl)
+            retained_pairs.add(("webchat", wl))
 
     _expand_retained_webchat_thread_ids(ctx.main_db_path, retained_webchat_cids, retained_sids)
+    for wc_cid in retained_webchat_cids:
+        retained_pairs.add(("webchat", wc_cid))
 
     return (
         policy,
@@ -412,6 +442,8 @@ def _compute_retained_private_sets(
         retained_sids,
         retained_webchat_cids,
         retained_chats,
+        retained_pairs,
+        explicit_bare_retained_sids,
     )
 
 
@@ -833,6 +865,14 @@ def _finalize_main_db_tables(
     return tables
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if ``path`` is a symlink or Windows NTFS directory junction."""
+    try:
+        return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+    except OSError:
+        return False
+
+
 def _compute_included_dir_bytes(target_dir: Path, root_dir: Path) -> int:
     """Safely sum byte sizes of files inside ``target_dir`` without escaping ``root_dir``."""
     if not target_dir.is_dir():
@@ -850,11 +890,17 @@ def _compute_included_dir_bytes(target_dir: Path, root_dir: Path) -> int:
             if d.lower() in _IGNORED_EXTRA_DIRS:
                 continue
             sub = current / d
-            if sub.is_symlink():
+            if _is_symlink_or_junction(sub):
                 try:
-                    ensure_within_root(sub, root_dir)
+                    resolved_sub = ensure_within_root(sub, root_dir)
                 except SecurityPathError:
                     continue
+                if hasattr(sub, "is_junction") and sub.is_junction():
+                    try:
+                        current.resolve().relative_to(resolved_sub)
+                        continue
+                    except ValueError:
+                        pass
             kept.append(d)
         dirnames[:] = kept
 
@@ -862,7 +908,7 @@ def _compute_included_dir_bytes(target_dir: Path, root_dir: Path) -> int:
             if fname.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
                 continue
             fpath = current / fname
-            if fpath.is_symlink():
+            if _is_symlink_or_junction(fpath):
                 try:
                     ensure_within_root(fpath, root_dir)
                 except SecurityPathError:
@@ -1868,6 +1914,8 @@ class AstrBotAdapter(ArchiveAdapter):
             retained_sids,
             retained_webchat_cids,
             retained_chats,
+            retained_pairs,
+            explicit_bare_retained_sids,
         ) = _compute_retained_private_sets(ctx, cfg)
         salt = hashlib.sha256(
             f"astrbot-deadman:{cfg.profile.bot_name}:{ctx.astrbot_version}".encode("utf-8")
@@ -1896,6 +1944,8 @@ class AstrBotAdapter(ArchiveAdapter):
             )
         if hasattr(scrub_ctx, "webchat_cids"):
             scrub_ctx.webchat_cids.update(getattr(ctx, "webchat_cids", set()))
+        if hasattr(scrub_ctx, "invalidate_scrub_cache"):
+            scrub_ctx.invalidate_scrub_cache()
         forbidden_identities: Set[str] = (
             set(scrub_ctx.forbidden_identities())
             if hasattr(scrub_ctx, "forbidden_identities")
@@ -1965,6 +2015,7 @@ class AstrBotAdapter(ArchiveAdapter):
                         private_chat_policy=private_policy,
                         private_whitelist=private_whitelist,
                         retained_private_umos=scrub_ctx.retained_private_umos,
+                        strict_json=True,
                     )
                     staged_config_files.append(mcp_dst)
                     all_redactions.extend(mcp_res.redactions)
@@ -1973,6 +2024,8 @@ class AstrBotAdapter(ArchiveAdapter):
                     harvested_os_usernames.update(mcp_res.harvested_os_usernames)
                 except SecurityPathError:
                     logger.warning("Skipping mcp_server.json symlink escaping data_dir.")
+                except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+                    logger.warning("Skipping corrupt/unreadable mcp_server.json: %s", exc)
 
             _emit_progress(progress_cb, "plugin_configs", "Scrubbing profile and plugin configs")
             for ab_file in ctx.abconf_files:
@@ -1982,24 +2035,33 @@ class AstrBotAdapter(ArchiveAdapter):
                     continue
                 rel = f"directories/config/{ab_file.name}"
                 ab_dst = staging_dir / rel
-                ab_res = scrub_config_file(
-                    ab_file,
-                    ab_dst,
-                    archive_rel_path=rel,
-                    is_main_config=True,
-                    owner_ids=forbidden_identities,
-                    whitelist_groups=scrub_ctx.whitelist_groups,
-                    platform_types=scrub_ctx.platform_types,
-                    excluded_plugins=scrub_ctx.excluded_plugins,
-                    extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
-                    astrbot_schema_secret_keys=schema_keys,
-                    app_dir=ctx.app_dir,
-                    custom_denylist=scrub_ctx.custom_denylist,
-                    salt=scrub_ctx.salt,
-                    private_chat_policy=private_policy,
-                    private_whitelist=private_whitelist,
-                    retained_private_umos=scrub_ctx.retained_private_umos,
-                )
+                try:
+                    ab_res = scrub_config_file(
+                        ab_file,
+                        ab_dst,
+                        archive_rel_path=rel,
+                        is_main_config=True,
+                        owner_ids=forbidden_identities,
+                        whitelist_groups=scrub_ctx.whitelist_groups,
+                        platform_types=scrub_ctx.platform_types,
+                        excluded_plugins=scrub_ctx.excluded_plugins,
+                        extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
+                        astrbot_schema_secret_keys=schema_keys,
+                        app_dir=ctx.app_dir,
+                        custom_denylist=scrub_ctx.custom_denylist,
+                        salt=scrub_ctx.salt,
+                        private_chat_policy=private_policy,
+                        private_whitelist=private_whitelist,
+                        retained_private_umos=scrub_ctx.retained_private_umos,
+                        strict_json=True,
+                    )
+                except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+                    logger.warning(
+                        "Skipping corrupt/unreadable profile config %s: %s",
+                        ab_file.name,
+                        exc,
+                    )
+                    continue
                 staged_config_files.append(ab_dst)
                 all_redactions.extend(ab_res.redactions)
                 harvested_secrets.update(ab_res.harvested_secrets)
@@ -2016,23 +2078,32 @@ class AstrBotAdapter(ArchiveAdapter):
                         continue
                     rel = f"directories/config/{cfg_file.name}"
                     p_dst = staging_dir / rel
-                    p_res = scrub_config_file(
-                        cfg_file,
-                        p_dst,
-                        archive_rel_path=rel,
-                        is_main_config=False,
-                        plugin_dir=ctx.plugin_code_dirs.get(plugin.plugin_id),
-                        plugin_rule=ctx.matched_rules.get(plugin.plugin_id),
-                        owner_ids=forbidden_identities,
-                        whitelist_groups=scrub_ctx.whitelist_groups,
-                        platform_types=scrub_ctx.platform_types,
-                        extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
-                        custom_denylist=scrub_ctx.custom_denylist,
-                        salt=scrub_ctx.salt,
-                        private_chat_policy=private_policy,
-                        private_whitelist=private_whitelist,
-                        retained_private_umos=scrub_ctx.retained_private_umos,
-                    )
+                    try:
+                        p_res = scrub_config_file(
+                            cfg_file,
+                            p_dst,
+                            archive_rel_path=rel,
+                            is_main_config=False,
+                            plugin_dir=ctx.plugin_code_dirs.get(plugin.plugin_id),
+                            plugin_rule=ctx.matched_rules.get(plugin.plugin_id),
+                            owner_ids=forbidden_identities,
+                            whitelist_groups=scrub_ctx.whitelist_groups,
+                            platform_types=scrub_ctx.platform_types,
+                            extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
+                            custom_denylist=scrub_ctx.custom_denylist,
+                            salt=scrub_ctx.salt,
+                            private_chat_policy=private_policy,
+                            private_whitelist=private_whitelist,
+                            retained_private_umos=scrub_ctx.retained_private_umos,
+                            strict_json=True,
+                        )
+                    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+                        logger.warning(
+                            "Skipping corrupt/unreadable plugin config %s: %s",
+                            cfg_file.name,
+                            exc,
+                        )
+                        continue
                     staged_config_files.append(p_dst)
                     all_redactions.extend(p_res.redactions)
                     harvested_secrets.update(p_res.harvested_secrets)
@@ -2056,6 +2127,8 @@ class AstrBotAdapter(ArchiveAdapter):
                 scrub_ctx.relay_hosts.update(filtered_relay_hosts)
             if hasattr(scrub_ctx, "harvested_relay_hosts"):
                 scrub_ctx.harvested_relay_hosts.update(filtered_relay_hosts)
+            if hasattr(scrub_ctx, "invalidate_scrub_cache"):
+                scrub_ctx.invalidate_scrub_cache()
 
             ordered_secrets = sorted(filtered_secrets, key=len, reverse=True)
             relay_patterns = _compile_relay_host_patterns(filtered_relay_hosts)
@@ -2133,6 +2206,8 @@ class AstrBotAdapter(ArchiveAdapter):
                         code_kwargs["relay_hosts"] = filtered_relay_hosts
                     if "owner_ids" in code_fn_params:
                         code_kwargs["owner_ids"] = scrub_ctx.forbidden_identities()
+                    if "allowed_root" in code_fn_params:
+                        code_kwargs["allowed_root"] = ctx.data_dir
                     if "ctx" in code_fn_params:
                         code_kwargs["ctx"] = scrub_ctx
                     code_rep = sanitize_plugin_code_dir(
@@ -2168,6 +2243,7 @@ class AstrBotAdapter(ArchiveAdapter):
                     dst_data,
                     ctx=scrub_ctx,
                     rule=ctx.matched_rules.get(pid),
+                    allowed_root=ctx.data_dir,
                 )
                 if dst_data.is_dir() and not any(dst_data.rglob("*")):
                     shutil.rmtree(dst_data, ignore_errors=True)
@@ -2404,6 +2480,8 @@ class AstrBotAdapter(ArchiveAdapter):
                 retained_private_umos=set(scrub_ctx.retained_private_umos),
                 retained_private_session_ids=set(scrub_ctx.retained_private_session_ids),
                 retained_webchat_cids=set(scrub_ctx.retained_webchat_cids),
+                retained_private_pairs=set(retained_pairs),
+                explicit_bare_retained_sids=set(explicit_bare_retained_sids),
             )
 
             stats: Dict[str, Any] = {
@@ -2456,13 +2534,16 @@ class AstrBotAdapter(ArchiveAdapter):
             private_policy,
             _private_wl,
             retained_umos,
-            retained_sids,
+            _retained_sids_all,
             retained_webchat_cids,
             _retained_chats,
+            retained_pairs,
+            explicit_bare_retained_sids,
         ) = _compute_retained_private_sets(ctx, cfg)
 
         primary_key = str(Path(result.primary_archive).resolve(strict=False))
-        cached = self._last_harvest_by_archive.get(primary_key)
+        # Pop cached ephemeral harvest so raw harvested secrets are never retained in RAM!
+        cached = self._last_harvest_by_archive.pop(primary_key, None)
 
         harvested_secrets = set(source_harvest.harvested_secrets)
         relay_hosts = set(source_harvest.relay_hosts)
@@ -2478,8 +2559,9 @@ class AstrBotAdapter(ArchiveAdapter):
             excluded_plugins.update(cached.excluded_plugins)
             if private_policy != "strip_all":
                 retained_umos.update(cached.retained_private_umos)
-                retained_sids.update(cached.retained_private_session_ids)
                 retained_webchat_cids.update(cached.retained_webchat_cids)
+                retained_pairs.update(cached.retained_private_pairs)
+                explicit_bare_retained_sids.update(cached.explicit_bare_retained_sids)
 
         webchat_cids = set(getattr(ctx, "webchat_cids", set()))
         raw_private_only = getattr(ctx, "private_only_session_ids", None)
@@ -2497,9 +2579,11 @@ class AstrBotAdapter(ArchiveAdapter):
             webchat_cids=webchat_cids,
             private_only_session_ids=private_only_sids,
             private_chat_policy=private_policy,
+            platform_types=dict(ctx.platform_types),
             retained_private_umos=retained_umos,
-            retained_private_session_ids=retained_sids,
+            retained_private_session_ids=set(explicit_bare_retained_sids),
             retained_webchat_cids=retained_webchat_cids,
+            retained_private_pairs=retained_pairs,
             harvested_secrets=_filter_harvested_secrets(harvested_secrets),
             relay_hosts=_filter_relay_hosts(
                 relay_hosts,

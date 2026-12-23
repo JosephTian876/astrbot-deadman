@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -341,14 +342,35 @@ def decrypt_file(src: Path, dst: Path, passphrase: str) -> Dict[str, Any]:
     return meta
 
 
+_WIN_ILLEGAL_NAME_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _sanitize_output_filename(raw_name: str) -> str:
+    """Sanitize a header-derived filename against traversal, NTFS ADS, and illegal chars."""
+    normalized = raw_name.replace("\\", "/")
+    base = normalized.rsplit("/", 1)[-1]
+    cleaned = _WIN_ILLEGAL_NAME_RE.sub("_", base).strip().rstrip(". ")
+    if not cleaned or cleaned in {".", ".."}:
+        return ""
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
 def _safe_default_output(src: Path, header: Dict[str, Any]) -> Path:
     """Derive a safe output path next to ``src`` without trusting directory paths in header."""
     if src.name.lower().endswith(".enc") and len(src.name) > 4:
         return src.with_name(src.name[:-4])
 
-    raw_orig = str(header.get("orig_name") or "").replace("\\", "/")
-    candidate = Path(raw_orig).name.strip()
-    if candidate and candidate not in {".", ".."} and candidate != src.name:
+    raw_orig = str(header.get("orig_name") or "")
+    candidate = _sanitize_output_filename(raw_orig)
+    if candidate and candidate != src.name:
         return src.with_name(candidate)
 
     return src.with_name(src.name + ".decrypted")

@@ -33,6 +33,7 @@ from astrbot_deadman.adapters.base import (
     SecurityPathError,
     check_free_disk_space,
     compute_file_sha256,
+    detect_text_encoding,
     ensure_within_root,
     is_sqlite_file,
     parse_checksums_file,
@@ -318,7 +319,9 @@ class _IgnoreMatcher:
             try:
                 ensure_within_root(ignore_file, source_root)
                 found_ignore_file = True
-                for line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                for line in ignore_file.read_text(
+                    encoding="utf-8-sig", errors="replace"
+                ).splitlines():
                     parsed = _IgnoreRule.parse(line)
                     if parsed is not None:
                         rules.append(parsed)
@@ -367,17 +370,72 @@ def _emit_progress(
             pass
 
 
-def _is_likely_text_file(path: Path) -> bool:
+_ENCODING_BOMS: Dict[str, bytes] = {
+    "utf-16-le": b"\xff\xfe",
+    "utf-16-be": b"\xfe\xff",
+    "utf-32-le": b"\xff\xfe\x00\x00",
+    "utf-32-be": b"\x00\x00\xfe\xff",
+}
+
+
+def _detect_file_text_encoding(path: Path) -> Optional[str]:
     if path.suffix.lower() in _BINARY_SKIP_EXTENSIONS:
-        return False
+        return None
     if is_sqlite_file(path):
-        return False
+        return None
     try:
         with path.open("rb") as fh:
             sample = fh.read(8192)
     except OSError:
-        return False
-    return b"\x00" not in sample
+        return None
+    return detect_text_encoding(sample)
+
+
+def _is_likely_text_file(path: Path) -> bool:
+    return _detect_file_text_encoding(path) is not None
+
+
+def _read_decoded_text(path: Path, encoding: str) -> Tuple[str, bool]:
+    """Read ``path`` using ``encoding``, stripping BOM and returning ``(text, had_bom)``."""
+    if encoding == "utf-8":
+        raw_bytes = path.read_bytes()
+        had_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        return raw_bytes.decode("utf-8-sig", errors="replace"), had_bom
+    raw_bytes = path.read_bytes()
+    bom = _ENCODING_BOMS.get(encoding, b"")
+    had_bom = bool(bom and raw_bytes.startswith(bom))
+    payload = raw_bytes[len(bom) :] if had_bom else raw_bytes
+    text = payload.decode(encoding, errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text, had_bom
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return target
 
 
 def _atomic_write_text(path: Path, content: str) -> Path:
@@ -522,7 +580,15 @@ def _scrub_text_file(
     custom_denylist: Sequence[str],
     redactions: List[RedactionEntry],
 ) -> bool:
-    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    encoding = _detect_file_text_encoding(path) or "utf-8"
+    raw, had_bom = _read_decoded_text(path, encoding)
+
+    def _write_back(content: str) -> None:
+        if encoding == "utf-8":
+            _atomic_write_text(path, content)
+            return
+        bom = _ENCODING_BOMS.get(encoding, b"") if had_bom else b""
+        _atomic_write_bytes(path, bom + content.encode(encoding, errors="replace"))
 
     if path.suffix.lower() == ".json":
         try:
@@ -534,10 +600,7 @@ def _scrub_text_file(
                 parsed, rel_posix, "", custom_denylist, redactions
             )
             if changed:
-                _atomic_write_text(
-                    path,
-                    json.dumps(scrubbed_obj, indent=2, ensure_ascii=False) + "\n",
-                )
+                _write_back(json.dumps(scrubbed_obj, indent=2, ensure_ascii=False) + "\n")
             return changed
 
     scrubbed, reasons = scrub_secret_patterns(
@@ -580,7 +643,7 @@ def _scrub_text_file(
                 )
             )
 
-    _atomic_write_text(path, scrubbed)
+    _write_back(scrubbed)
     return True
 
 
@@ -599,6 +662,7 @@ def _scrub_sqlite_file(
     recorded_entries: Set[Tuple[str, str, str]] = set()
     conn = sqlite3.connect(str(path))
     try:
+        conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
         conn.execute("PRAGMA secure_delete = ON")
         conn.execute("PRAGMA foreign_keys = OFF")
 
@@ -742,7 +806,16 @@ def _scrub_sqlite_file(
                 pass
 
         conn.commit()
-        # Always enforce secure_delete + VACUUM so deleted or updated pages are zeroed.
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        try:
+            conn.execute("PRAGMA journal_mode = DELETE")
+        except sqlite3.Error:
+            pass
+        # Always enforce secure_delete + VACUUM outside transactions so freed pages are zeroed.
+        conn.isolation_level = None
         conn.execute("PRAGMA secure_delete = ON")
         conn.execute("VACUUM")
     finally:
@@ -772,6 +845,7 @@ def _scan_sqlite_db(
     try:
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
         conn.execute("PRAGMA query_only = ON")
 
         ic_rows = conn.execute("PRAGMA integrity_check").fetchall()
@@ -826,23 +900,31 @@ def _scan_sqlite_db(
         if conn is not None:
             conn.close()
 
-    # Raw binary page scan to catch un-vacuumed freelist remnants!
+    # Raw binary page scan (UTF-8/latin-1 + UTF-16LE/BE) to catch un-vacuumed freelist remnants!
     try:
         file_size = db_path.stat().st_size
         if file_size <= _RAW_BINARY_SCAN_LIMIT_BYTES:
             raw_bytes = db_path.read_bytes()
-            raw_text = raw_bytes.decode("latin-1")
-            for rule_id, preview in scan_secret_patterns(
-                raw_text, custom_denylist=custom_denylist
-            ):
-                entry = f"{member_name}::<raw_sqlite_bytes>: [{rule_id}] {preview}"
-                if entry not in secret_hits:
-                    secret_hits.append(entry)
-            if check_os_paths:
-                for rule_id, preview in scan_os_home_paths(raw_text):
+            raw_views: List[str] = [raw_bytes.decode("latin-1")]
+            if b"\x00" in raw_bytes:
+                for offset in (0, 1):
+                    sliced = raw_bytes[offset:]
+                    even_len = len(sliced) & ~1
+                    if even_len >= 4:
+                        raw_views.append(sliced[:even_len].decode("utf-16-le", errors="ignore"))
+                        raw_views.append(sliced[:even_len].decode("utf-16-be", errors="ignore"))
+            for raw_text in raw_views:
+                for rule_id, preview in scan_secret_patterns(
+                    raw_text, custom_denylist=custom_denylist
+                ):
                     entry = f"{member_name}::<raw_sqlite_bytes>: [{rule_id}] {preview}"
-                    if entry not in os_path_hits:
-                        os_path_hits.append(entry)
+                    if entry not in secret_hits:
+                        secret_hits.append(entry)
+                if check_os_paths:
+                    for rule_id, preview in scan_os_home_paths(raw_text):
+                        entry = f"{member_name}::<raw_sqlite_bytes>: [{rule_id}] {preview}"
+                        if entry not in os_path_hits:
+                            os_path_hits.append(entry)
     except OSError:
         pass
 
@@ -1484,15 +1566,72 @@ class FolderAdapter(ArchiveAdapter):
                                 secret_hits.extend(db_secrets)
                                 if enforce_os_paths:
                                     os_path_hits.extend(db_paths)
-                            elif _is_likely_text_file(member_dst):
-                                text = member_dst.read_text(encoding="utf-8", errors="replace")
-                                for rule_id, preview in scan_secret_patterns(
-                                    text, custom_denylist=custom_denylist
-                                ):
-                                    secret_hits.append(f"{normalized}: [{rule_id}] {preview}")
-                                if enforce_os_paths:
-                                    for rule_id, preview in scan_os_home_paths(text):
-                                        os_path_hits.append(f"{normalized}: [{rule_id}] {preview}")
+                            else:
+                                text_enc = _detect_file_text_encoding(member_dst)
+                                if text_enc is not None:
+                                    text, _had_bom = _read_decoded_text(member_dst, text_enc)
+                                    for rule_id, preview in scan_secret_patterns(
+                                        text, custom_denylist=custom_denylist
+                                    ):
+                                        secret_hits.append(
+                                            f"{normalized}: [{rule_id}] {preview}"
+                                        )
+                                    if enforce_os_paths:
+                                        for rule_id, preview in scan_os_home_paths(text):
+                                            os_path_hits.append(
+                                                f"{normalized}: [{rule_id}] {preview}"
+                                            )
+                                elif member_dst.suffix.lower() not in _BINARY_SKIP_EXTENSIONS:
+                                    try:
+                                        blob_sz = member_dst.stat().st_size
+                                        if blob_sz <= _RAW_BINARY_SCAN_LIMIT_BYTES:
+                                            raw_blob = member_dst.read_bytes()
+                                            views: List[Tuple[str, str]] = [
+                                                ("utf-8", raw_blob.decode("utf-8", errors="ignore"))
+                                            ]
+                                            if b"\x00" in raw_blob:
+                                                for offset in (0, 1):
+                                                    sliced = raw_blob[offset:]
+                                                    even_len = len(sliced) & ~1
+                                                    if even_len >= 4:
+                                                        views.append(
+                                                            (
+                                                                "utf-16-le",
+                                                                sliced[:even_len].decode(
+                                                                    "utf-16-le", errors="ignore"
+                                                                ),
+                                                            )
+                                                        )
+                                                        views.append(
+                                                            (
+                                                                "utf-16-be",
+                                                                sliced[:even_len].decode(
+                                                                    "utf-16-be", errors="ignore"
+                                                                ),
+                                                            )
+                                                        )
+                                            for view_lbl, view_text in views:
+                                                for rule_id, preview in scan_secret_patterns(
+                                                    view_text, custom_denylist=custom_denylist
+                                                ):
+                                                    entry = (
+                                                        f"{normalized}::<raw_{view_lbl}>: "
+                                                        f"[{rule_id}] {preview}"
+                                                    )
+                                                    if entry not in secret_hits:
+                                                        secret_hits.append(entry)
+                                                if enforce_os_paths:
+                                                    for rule_id, preview in scan_os_home_paths(
+                                                        view_text
+                                                    ):
+                                                        entry = (
+                                                            f"{normalized}::<raw_{view_lbl}>: "
+                                                            f"[{rule_id}] {preview}"
+                                                        )
+                                                        if entry not in os_path_hits:
+                                                            os_path_hits.append(entry)
+                                    except OSError:
+                                        pass
                         finally:
                             try:
                                 member_dst.unlink(missing_ok=True)
@@ -1754,10 +1893,8 @@ class FolderAdapter(ArchiveAdapter):
                 json.dumps(initial_audit.to_dict(), indent=2, ensure_ascii=False) + "\n",
             )
 
+            encrypted_files: List[Path] = list(archive_files) if encrypted else []
             artifacts: List[Path] = list(archive_files)
-            if decrypt_script_path is not None:
-                artifacts.append(decrypt_script_path)
-            artifacts.extend([checksums_path, audit_report_path, restore_guide_path])
 
             stats: Dict[str, Any] = {
                 "file_count": len(planned),
@@ -1780,7 +1917,7 @@ class FolderAdapter(ArchiveAdapter):
                 artifacts=artifacts,
                 primary_archive=archive_files[0],
                 is_split=is_split,
-                encrypted=encrypted,
+                encrypted=bool(encrypted_files),
                 checksums_path=checksums_path,
                 audit_report_path=audit_report_path,
                 restore_guide_path=restore_guide_path,
@@ -1870,24 +2007,30 @@ class FolderAdapter(ArchiveAdapter):
                 checksum_all_ok = False
             materialized_archive = primary
 
-        # Verify any extra checksummed helper artifacts (e.g. decrypt_archive.py).
-        for artifact in result.artifacts:
-            art_path = Path(artifact)
-            if art_path.name not in expected_hashes:
+        # Verify any extra checksummed helper files (e.g. decrypt_archive.py) alongside checksums.
+        checked_names: Set[str] = set()
+        if result.is_split:
+            parts_for_names = _extract_archive_parts(result)
+            checked_names.update(p.name for p in parts_for_names)
+            if parts_for_names:
+                checked_names.add(_full_archive_name_for_result(result, parts_for_names))
+        elif result.primary_archive is not None:
+            checked_names.add(Path(result.primary_archive).name)
+
+        base_dir = result.checksums_path.parent
+        for fname, expected_digest in expected_hashes.items():
+            if fname in checked_names:
                 continue
-            if result.is_split and _PART_SUFFIX_RE.search(art_path.name):
-                continue
-            if not result.is_split and art_path.resolve(strict=False) == Path(
-                result.primary_archive
-            ).resolve(strict=False):
-                continue
-            if not art_path.is_file():
-                errors.append(f"Missing checksummed artifact: {art_path.name}")
+            if "/" in fname or "\\" in fname or Path(fname).name != fname:
+                errors.append(f"Unsafe checksummed helper filename: '{fname}'")
                 checksum_all_ok = False
-            elif not hmac.compare_digest(
-                compute_file_sha256(art_path), expected_hashes[art_path.name]
-            ):
-                errors.append(f"SHA-256 mismatch for artifact '{art_path.name}'.")
+                continue
+            helper_path = base_dir / fname
+            if not helper_path.is_file():
+                errors.append(f"Missing checksummed artifact: {fname}")
+                checksum_all_ok = False
+            elif not hmac.compare_digest(compute_file_sha256(helper_path), expected_digest):
+                errors.append(f"SHA-256 mismatch for artifact '{fname}'.")
                 checksum_all_ok = False
 
         checks["checksums_matched"] = checksum_all_ok and len(errors) == 0
