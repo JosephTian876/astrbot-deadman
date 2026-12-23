@@ -1421,6 +1421,13 @@ class _DeadmanHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, _DeadmanRequestHandler)
 
 
+_CLIENT_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+
+
 class _DeadmanRequestHandler(BaseHTTPRequestHandler):
     """HTTP request handler enforcing Host allowlist, auth, CSRF, and REST/SSE routes."""
 
@@ -1428,6 +1435,17 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         logger.debug("HTTP %s - %s", self.address_string(), format % args)
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        except _CLIENT_DISCONNECT_ERRORS:
+            for stream in (getattr(self, "wfile", None), getattr(self, "rfile", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     @property
     def app(self) -> DeadmanWebServer:
@@ -1455,15 +1473,19 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self._send_security_headers(is_static_or_html=False)
-        if extra_headers:
-            for k, v in extra_headers:
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self._send_security_headers(is_static_or_html=False)
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+        except _CLIENT_DISCONNECT_ERRORS as exc:
+            logger.debug("Client disconnected while writing JSON response: %s", exc)
+            self.close_connection = True
 
     def _send_bytes(
         self,
@@ -1474,15 +1496,19 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         is_static_or_html: bool = True,
         extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self._send_security_headers(is_static_or_html=is_static_or_html)
-        if extra_headers:
-            for k, v in extra_headers:
-                self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self._send_security_headers(is_static_or_html=is_static_or_html)
+            if extra_headers:
+                for k, v in extra_headers:
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except _CLIENT_DISCONNECT_ERRORS as exc:
+            logger.debug("Client disconnected while writing response bytes: %s", exc)
+            self.close_connection = True
 
     def _cookie_header_for_session(self, session: SessionRecord) -> Tuple[str, str]:
         parts = [
@@ -1672,16 +1698,16 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         if raw_last_id.isdigit():
             last_seq = int(raw_last_id)
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self._send_security_headers(is_static_or_html=False)
-        self.end_headers()
-        self.close_connection = True
-
         try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self._send_security_headers(is_static_or_html=False)
+            self.end_headers()
+            self.close_connection = True
+
             while True:
                 with job.condition:
                     pending = [ev for ev in job.events if ev["seq"] > last_seq]
@@ -1708,7 +1734,8 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
 
                 if done:
                     break
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (*_CLIENT_DISCONNECT_ERRORS, OSError):
+            self.close_connection = True
             return
 
     def do_GET(self) -> None:  # noqa: N802
@@ -1814,6 +1841,9 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._serve_static_asset(path)
+        except _CLIENT_DISCONNECT_ERRORS as exc:
+            logger.debug("Client disconnected during GET %s: %s", path, exc)
+            self.close_connection = True
         except Exception as exc:
             logger.exception("Unhandled GET error on %s", path)
             self._send_json(
@@ -1911,6 +1941,9 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
 
             status, payload = self.app.dispatch_api_post(path, body)
             self._send_json(status, payload)
+        except _CLIENT_DISCONNECT_ERRORS as exc:
+            logger.debug("Client disconnected during POST %s: %s", path, exc)
+            self.close_connection = True
         except Exception as exc:
             logger.exception("Unhandled POST error on %s", path)
             self._send_json(

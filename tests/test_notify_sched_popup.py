@@ -127,11 +127,13 @@ class FakeSmtpServer:
         self,
         host: str,
         port: int = 0,
+        local_hostname: Optional[str] = None,
         timeout: float = 0,
         context: Any = None,
     ) -> None:
         self.host = host
         self.port = port
+        self.local_hostname = local_hostname
         self.timeout = timeout
         self.context = context
         self.actions: List[Tuple[str, Any]] = []
@@ -632,6 +634,7 @@ def test_smtp_email_channel_ssl_starttls_utf8_and_error_scrubbing() -> None:
     assert res_ssl.ok is True
     srv = FakeSmtpServer.instances[-1]
     assert srv.port == 465
+    assert srv.local_hostname == "localhost"
     assert srv.timeout == 31.0
     assert srv.context is not None
     assert ("login", ("sender@example.invalid", "my-secret-smtp-password")) in srv.actions
@@ -654,6 +657,7 @@ def test_smtp_email_channel_ssl_starttls_utf8_and_error_scrubbing() -> None:
     assert res_tls.ok is True
     srv_tls = FakeSmtpServer.instances[-1]
     assert srv_tls.port == 587
+    assert srv_tls.local_hostname == "localhost"
     assert srv_tls.timeout == 27.0
     assert ("starttls", True) in srv_tls.actions
 

@@ -230,6 +230,56 @@ def test_ensure_within_root_and_symlink_escape(
             ensure_within_root(dangling, root)
 
 
+def test_ensure_within_root_windows_extended_readlink_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Elevated Windows runners return \\\\?\\ prefixes from os.readlink(); normalize safely."""
+    from astrbot_deadman.adapters.base import _strip_win_device_prefix
+
+    assert _strip_win_device_prefix(r"\\?\C:\Users\demo\ok.txt") == r"C:\Users\demo\ok.txt"
+    assert (
+        _strip_win_device_prefix(r"\\?\UNC\fileserver\share\ok.txt")
+        == r"\\fileserver\share\ok.txt"
+    )
+    assert _strip_win_device_prefix(r"\??\C:\Users\demo\ok.txt") == r"C:\Users\demo\ok.txt"
+    assert _strip_win_device_prefix("/var/tmp/plain.txt") == "/var/tmp/plain.txt"
+
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+
+    inside_file = root / "nested" / "ok.txt"
+    inside_file.parent.mkdir(parents=True)
+    inside_file.write_text("safe", encoding="utf-8")
+
+    outside_file = outside / "secret.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    internal_sim = root / "internal_sim.txt"
+    escape_sim = root / "escape_sim.txt"
+    orig_is_symlink = Path.is_symlink
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self in (internal_sim, escape_sim):
+            return True
+        return orig_is_symlink(self)
+
+    def _fake_readlink(path: object) -> str:
+        if Path(str(path)) == internal_sim:
+            return "\\\\?\\" + str(inside_file.resolve())
+        if Path(str(path)) == escape_sim:
+            return "\\\\?\\" + str(outside_file.resolve())
+        raise OSError("not a simulated symlink")
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    monkeypatch.setattr(os, "readlink", _fake_readlink)
+
+    assert ensure_within_root(internal_sim, root) == internal_sim.resolve(strict=False)
+    with pytest.raises(SecurityPathError):
+        ensure_within_root(escape_sim, root)
+
+
 def test_sqlite_detection_and_live_wal_snapshot(tmp_path: Path) -> None:
     non_db = tmp_path / "readme.txt"
     non_db.write_text("plain text file", encoding="utf-8")

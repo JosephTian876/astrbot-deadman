@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import re
+import socket
 import socketserver
 import subprocess
 import sys
@@ -1085,46 +1086,53 @@ def test_smtp_post_release_email_and_zero_password_leak(
     captured_data: List[str] = []
 
     class _MiniSmtpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        address_family = socket.AF_INET
         allow_reuse_address = True
         daemon_threads = True
 
     class _MiniSmtpHandler(socketserver.StreamRequestHandler):
         def handle(self) -> None:
-            self.wfile.write(b"220 mock-smtp ready\r\n")
-            self.wfile.flush()
-            in_data = False
-            buf: List[str] = []
-            while True:
-                raw_line = self.rfile.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace")
-                if in_data:
-                    if line.strip() == ".":
-                        captured_data.append("".join(buf))
-                        in_data = False
-                        self.wfile.write(b"250 OK\r\n")
-                    else:
-                        buf.append(line)
-                else:
-                    upper = line.strip().upper()
-                    if upper.startswith(("EHLO", "HELO")):
-                        self.wfile.write(b"250-mock-smtp\r\n250 OK\r\n")
-                    elif upper.startswith("MAIL FROM:"):
-                        self.wfile.write(b"250 OK\r\n")
-                    elif upper.startswith("RCPT TO:"):
-                        captured_rcpts.append(line.strip())
-                        self.wfile.write(b"250 OK\r\n")
-                    elif upper == "DATA":
-                        in_data = True
-                        self.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
-                    elif upper == "QUIT":
-                        self.wfile.write(b"221 Bye\r\n")
-                        self.wfile.flush()
-                        break
-                    else:
-                        self.wfile.write(b"250 OK\r\n")
+            self.request.settimeout(10.0)
+            try:
+                self.wfile.write(b"220 mock-smtp ready\r\n")
                 self.wfile.flush()
+                in_data = False
+                buf: List[str] = []
+                while True:
+                    raw_line = self.rfile.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace")
+                    if in_data:
+                        if line.strip() == ".":
+                            captured_data.append("".join(buf))
+                            in_data = False
+                            self.wfile.write(b"250 OK\r\n")
+                        else:
+                            buf.append(line)
+                    else:
+                        upper = line.strip().upper()
+                        if upper.startswith(("EHLO", "HELO")):
+                            self.wfile.write(b"250-mock-smtp\r\n250 OK\r\n")
+                        elif upper.startswith("AUTH"):
+                            self.wfile.write(b"235 Authentication successful\r\n")
+                        elif upper.startswith("MAIL FROM:"):
+                            self.wfile.write(b"250 OK\r\n")
+                        elif upper.startswith("RCPT TO:"):
+                            captured_rcpts.append(line.strip())
+                            self.wfile.write(b"250 OK\r\n")
+                        elif upper == "DATA":
+                            in_data = True
+                            self.wfile.write(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        elif upper == "QUIT":
+                            self.wfile.write(b"221 Bye\r\n")
+                            self.wfile.flush()
+                            break
+                        else:
+                            self.wfile.write(b"250 OK\r\n")
+                    self.wfile.flush()
+            except (TimeoutError, OSError):
+                return
 
     smtp_srv = _MiniSmtpServer(("127.0.0.1", 0), _MiniSmtpHandler)
     smtp_port = smtp_srv.server_address[1]
@@ -1166,6 +1174,7 @@ def test_smtp_post_release_email_and_zero_password_leak(
             }
         )
 
+        assert 'local_hostname="localhost"' in extracted_script_path.read_text(encoding="utf-8")
         proc, outputs, summary = _run_embedded_watchdog(
             extracted_script_path,
             workdir,

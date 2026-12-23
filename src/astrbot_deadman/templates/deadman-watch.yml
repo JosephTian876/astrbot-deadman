@@ -543,12 +543,23 @@ jobs:
               ctx = ssl.create_default_context()
               try:
                   if use_ssl:
-                      with smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx) as client:
+                      with smtplib.SMTP_SSL(
+                          host,
+                          port,
+                          local_hostname="localhost",
+                          timeout=timeout,
+                          context=ctx,
+                      ) as client:
                           if username and password:
                               client.login(username, password)
                           client.sendmail(from_addr, to_addrs, msg.as_string())
                   else:
-                      with smtplib.SMTP(host, port, timeout=timeout) as client:
+                      with smtplib.SMTP(
+                          host,
+                          port,
+                          local_hostname="localhost",
+                          timeout=timeout,
+                      ) as client:
                           client.ehlo()
                           if use_starttls:
                               client.starttls(context=ctx)

@@ -154,9 +154,10 @@ def _raw_http(
     headers: Optional[Mapping[str, str]] = None,
     json_body: Optional[Mapping[str, Any]] = None,
     cookie: Optional[str] = None,
+    timeout: float = 20.0,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Low-level HTTP/1.1 helper allowing arbitrary Host headers without proxy interference."""
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     req_headers: Dict[str, str] = {}
     if host_header is not None:
         req_headers["Host"] = host_header
@@ -234,6 +235,8 @@ def _make_nacl_public_key_b64() -> str:
 def _make_cfg(tmp_path: Path, **overrides: Any) -> Tuple[DeadmanConfig, Path]:
     cfg_path = tmp_path / "config.json"
     cfg = DeadmanConfig(base_dir=tmp_path)
+    # Never spawn real `gh` CLI subprocesses during isolated unit tests.
+    cfg.github.allow_gh_cli_fallback = False
     for k, v in overrides.items():
         setattr(cfg, k, v)
     save_config(cfg, cfg_path, validate=False)
@@ -1467,3 +1470,27 @@ def test_controller_unused_import_guard() -> None:
     assert callable(exported_launch)
     assert DeadmanController is not None
     assert HeartbeatState is not None
+
+
+def test_web_server_handles_abrupt_client_disconnect_gracefully(tmp_path: Path) -> None:
+    """Client disconnect mid-response never crashes or breaks subsequent requests."""
+    import socket
+
+    cfg, cfg_path = _make_cfg(tmp_path)
+    with DeadmanWebServer(
+        cfg,
+        config_path=cfg_path,
+        port=0,
+        secret_store=MemorySecretStore(),
+        scheduler_provider=FakeSchedulerProvider(),
+        write_meta_file=False,
+    ) as srv:
+        sock = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+        sock.sendall(
+            f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{srv.port}\r\n\r\n".encode("ascii")
+        )
+        sock.close()
+
+        st, _, raw = _raw_http(srv.port, "GET", "/health")
+        assert st == 200
+        assert json.loads(raw)["ok"] is True

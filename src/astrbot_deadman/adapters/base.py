@@ -40,6 +40,26 @@ class DiskSpaceError(OSError):
     """Raised when target storage lacks required free space for safe archive building."""
 
 
+def _strip_win_device_prefix(raw: str) -> str:
+    """Strip Windows extended-length (``\\\\?\\``) and NT (``\\??\\``) path prefixes."""
+    for prefix in ("\\\\?\\", "\\??\\"):
+        if raw.startswith(prefix):
+            rest = raw[len(prefix) :]
+            if rest[:4].upper() == "UNC\\":
+                return "\\\\" + rest[4:]
+            return rest
+    return raw
+
+
+def _resolve_normalized(path: Union[str, Path]) -> Path:
+    """Resolve ``path`` and strip any Windows extended-length prefix for safe comparison."""
+    cleaned = Path(_strip_win_device_prefix(str(path)))
+    resolved = cleaned.resolve(strict=False)
+    resolved_str = str(resolved)
+    stripped = _strip_win_device_prefix(resolved_str)
+    return Path(stripped) if stripped != resolved_str else resolved
+
+
 def _is_within_root(target: Path, root_resolved: Path) -> bool:
     try:
         target.relative_to(root_resolved)
@@ -54,14 +74,15 @@ def ensure_within_root(candidate: Path, root: Path) -> Path:
     Resolves all path segments and symlinks with ``resolve(strict=False)`` and verifies
     containment inside the canonicalized ``root``. Also inspects dangling symlink targets
     directly via ``os.readlink`` so broken symlinks pointing outside ``root`` cannot slip
-    past platform-specific ``resolve()`` behavior.
+    past platform-specific ``resolve()`` behavior. Normalizes Windows ``\\\\?\\`` and
+    ``\\\\?\\UNC\\`` extended path prefixes returned by elevated ``os.readlink()``.
 
     Raises:
         SecurityPathError: If ``candidate`` or any symlink along it points outside ``root``.
     """
-    root_resolved = Path(root).resolve(strict=False)
+    root_resolved = _resolve_normalized(root)
     cand_path = Path(candidate)
-    candidate_resolved = cand_path.resolve(strict=False)
+    candidate_resolved = _resolve_normalized(cand_path)
 
     if not _is_within_root(candidate_resolved, root_resolved):
         raise SecurityPathError(
@@ -73,7 +94,7 @@ def ensure_within_root(candidate: Path, root: Path) -> Path:
     check_nodes: List[Path] = [cand_path]
     for parent in cand_path.parents:
         check_nodes.append(parent)
-        if parent.resolve(strict=False) == root_resolved:
+        if _resolve_normalized(parent) == root_resolved:
             break
 
     for node in check_nodes:
@@ -84,16 +105,16 @@ def ensure_within_root(candidate: Path, root: Path) -> Path:
         if not is_link:
             continue
         try:
-            raw_target = Path(os.readlink(node))
+            raw_target = Path(_strip_win_device_prefix(os.readlink(node)))
         except OSError as exc:
             raise SecurityPathError(
                 f"Unable to read symlink target for '{node}': {exc}"
             ) from exc
         if raw_target.is_absolute():
-            link_resolved = raw_target.resolve(strict=False)
+            link_resolved = _resolve_normalized(raw_target)
         else:
-            parent_resolved = node.parent.resolve(strict=False)
-            link_resolved = (parent_resolved / raw_target).resolve(strict=False)
+            parent_resolved = _resolve_normalized(node.parent)
+            link_resolved = _resolve_normalized(parent_resolved / raw_target)
         if not _is_within_root(link_resolved, root_resolved):
             raise SecurityPathError(
                 f"Symlink '{node}' escapes root directory '{root_resolved}'."

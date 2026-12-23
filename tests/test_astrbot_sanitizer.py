@@ -1530,9 +1530,14 @@ def test_p0_4_rule_sqlite_defense_in_depth_unmatched_tables_and_binary_text(
     src_dir = tmp_path / "src_map"
     src_dir.mkdir()
     world_db = src_dir / "world.sqlite3"
+    fts_opts = (
+        "content='', contentless_delete=1"
+        if sqlite3.sqlite_version_info >= (3, 43, 0)
+        else "content=''"
+    )
     with closing(sqlite3.connect(str(world_db))) as conn:
         conn.executescript(
-            """
+            f"""
             CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT);
             INSERT INTO runtime_settings VALUES ('user_home_city', '"SecretHomeCity"');
 
@@ -1572,7 +1577,7 @@ def test_p0_4_rule_sqlite_defense_in_depth_unmatched_tables_and_binary_text(
             );
 
             CREATE VIRTUAL TABLE contentless_fts
-            USING fts5(search_text, content='', contentless_delete=1);
+            USING fts5(search_text, {fts_opts});
             INSERT INTO contentless_fts(rowid, search_text) VALUES (1, '10001 secret_fts_token');
             """
         )

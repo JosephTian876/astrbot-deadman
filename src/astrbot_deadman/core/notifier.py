@@ -1029,7 +1029,8 @@ class SmtpEmailChannel(NotifyChannel):
             msg["From"] = self.from_addr
         msg["To"] = ", ".join(self.to_addrs)
         msg["Date"] = formatdate(localtime=False)
-        msg["Message-ID"] = make_msgid()
+        msgid_domain = self.from_addr.split("@", 1)[1].strip() if "@" in self.from_addr else ""
+        msg["Message-ID"] = make_msgid(domain=msgid_domain or "localhost")
         return msg
 
     def send(self, event: NotifyEvent) -> ChannelResult:
@@ -1054,6 +1055,7 @@ class SmtpEmailChannel(NotifyChannel):
                 client = self._smtp_ssl_cls(
                     self.smtp_host,
                     self.smtp_port,
+                    local_hostname="localhost",
                     timeout=self.timeout_seconds,
                     context=ssl_context,
                 )
@@ -1061,6 +1063,7 @@ class SmtpEmailChannel(NotifyChannel):
                 client = self._smtp_cls(
                     self.smtp_host,
                     self.smtp_port,
+                    local_hostname="localhost",
                     timeout=self.timeout_seconds,
                 )
 
