@@ -758,8 +758,13 @@ export function setDiscoveryLoading(loading) {
   emit(['discovery']);
 }
 
+/** @type {AbortController | null} */
+let _discoverController = null;
+
 /**
  * Run discovery via api.js and publish result straight into the shared store.
+ * Aborts any superseded in-flight discovery call so stale responses never
+ * overwrite the active adapter or directory state.
  * @param {string} [adapter]
  * @param {{ path?: string, includePrivate?: boolean }} [options]
  */
@@ -776,12 +781,27 @@ export async function runDiscovery(adapter, { path = '', includePrivate = false 
     || (chosenAdapter === 'astrbot' && _state.draft.archive.astrbot.private_chat_policy === 'whitelist_only')
   );
 
+  if (_discoverController) {
+    try {
+      _discoverController.abort();
+    } catch (_err) {
+      // ignore abort errors
+    }
+  }
+  const controller = new AbortController();
+  _discoverController = controller;
+
   setDiscoveryLoading(true);
   try {
     const res = await api.discover(chosenAdapter, {
       path: effectivePath,
       includePrivate: wantPrivate,
+      signal: controller.signal,
     });
+    if (controller.signal.aborted || _discoverController !== controller) {
+      return { status: 0, ok: false, aborted: true, data: { ok: false, error: 'aborted' } };
+    }
+    _discoverController = null;
     if (!res.ok) {
       setDiscoveryLoading(false);
       return res;
@@ -806,6 +826,17 @@ export async function runDiscovery(adapter, { path = '', includePrivate = false 
     });
     return res;
   } catch (err) {
+    const isAborted = (err && err.name === 'AbortError')
+      || controller.signal.aborted
+      || _discoverController !== controller;
+    if (isAborted) {
+      if (_discoverController === controller) {
+        _discoverController = null;
+        setDiscoveryLoading(false);
+      }
+      return { status: 0, ok: false, aborted: true, data: { ok: false, error: 'aborted' } };
+    }
+    _discoverController = null;
     setDiscoveryLoading(false);
     return { status: 0, ok: false, data: { ok: false, detail: String(err) } };
   }
@@ -984,6 +1015,9 @@ export async function saveConfigPatch({
 
     // Update baseline for saved sections immediately so dirty state reflects saved truth
     if (res.data && res.data.config) {
+      if (_state.bootstrap && typeof _state.bootstrap === 'object') {
+        _state.bootstrap = { ..._state.bootstrap, config: res.data.config };
+      }
       const serverDraft = createDraftFromConfig(res.data.config);
       if (_state.discovered.data && Array.isArray(_state.discovered.data.plugins)) {
         serverDraft.archive.astrbot.plugin_policies = canonicalizePluginPolicyMap(
@@ -1022,10 +1056,17 @@ export async function saveConfigPatch({
     emit(['draft', 'dirty']);
 
     if (refreshBootstrap) {
-      const boot = await api.fetchBootstrap({ refresh: false });
-      if (boot.ok && boot.data && !boot.data.auth_required) {
-        hydrateFromBootstrap(boot.data, { forceSyncDraft: false });
-      }
+      // Fire background bootstrap sync non-blocking so Wizard "Save Only" / Rules
+      // save toast resolves immediately (<100ms) after POST /api/config succeeds.
+      api.fetchBootstrap({ refresh: false })
+        .then((boot) => {
+          if (boot && boot.ok && boot.data && !boot.data.auth_required) {
+            hydrateFromBootstrap(boot.data, { forceSyncDraft: false });
+          }
+        })
+        .catch(() => {
+          // Non-fatal background sync error; config is already saved on server.
+        });
     }
 
     return { ok: true, errorKey: '', detail: (res.data && res.data.cloud_detail) || '', data: res.data };

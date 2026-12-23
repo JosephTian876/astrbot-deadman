@@ -10,6 +10,8 @@
  * - Async `beforeClose` dirty-guard hook
  */
 
+import { hideTooltip } from './tooltip.js';
+
 const FOCUSABLE_SELECTOR = [
   'a[href]:not([aria-disabled="true"])',
   'button:not([disabled]):not([tabindex="-1"])',
@@ -120,8 +122,12 @@ function handleDocumentKeydown(ev) {
 function handleBackdropPointerDown(ev) {
   if (_stack.length === 0) return;
   const top = _stack[_stack.length - 1];
-  if (!top || !top.dismissable || !top.closeOnBackdrop) return;
+  if (!top) return;
   if (ev.target === top.el) {
+    if (!top.dismissable || !top.closeOnBackdrop) {
+      ev.preventDefault();
+      return;
+    }
     closeModal(top.el);
   }
 }
@@ -149,6 +155,7 @@ export function initModalManager() {
  */
 export function openModal(elOrId, options = {}) {
   initModalManager();
+  hideTooltip();
   const el = resolveEl(elOrId);
   if (!el) return null;
 
@@ -243,6 +250,7 @@ export async function closeModal(elOrId = null, { force = false } = {}) {
   }
 
   entry.closing = true;
+  hideTooltip();
   const currentIdx = _stack.indexOf(entry);
   if (currentIdx >= 0) _stack.splice(currentIdx, 1);
 
@@ -284,7 +292,10 @@ export async function closeModal(elOrId = null, { force = false } = {}) {
       } catch (_err) {
         // ignore unfocusable element
       }
+      hideTooltip();
     });
+  } else {
+    hideTooltip();
   }
   return true;
 }

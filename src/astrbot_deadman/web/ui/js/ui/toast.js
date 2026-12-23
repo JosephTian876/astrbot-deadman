@@ -14,6 +14,7 @@ import { createIcon } from '../icons.js';
 const MAX_VISIBLE = 5;
 const STACK_GAP_COLLAPSED = 10;
 const STACK_GAP_EXPANDED = 8;
+const COLLAPSE_DEBOUNCE_MS = 80;
 
 const TYPE_ICON = {
   ok: 'check-circle',
@@ -26,6 +27,7 @@ let _nextId = 1;
 let _expanded = false;
 let _deckEl = null;
 let _stackHost = null;
+let _collapseTimer = null;
 
 /**
  * @typedef {{
@@ -42,6 +44,21 @@ let _stackHost = null;
 
 /** @type {ToastItem[]} newest first (index 0 is front toast) */
 const _items = [];
+
+function cancelCollapse() {
+  if (_collapseTimer !== null) {
+    window.clearTimeout(_collapseTimer);
+    _collapseTimer = null;
+  }
+}
+
+function scheduleCollapse() {
+  cancelCollapse();
+  _collapseTimer = window.setTimeout(() => {
+    _collapseTimer = null;
+    setExpanded(false);
+  }, COLLAPSE_DEBOUNCE_MS);
+}
 
 function ensureDeck() {
   if (_deckEl && _deckEl.isConnected) return _deckEl;
@@ -67,17 +84,28 @@ function ensureDeck() {
 
   if (!host.dataset.toastBound) {
     host.dataset.toastBound = '1';
-    host.addEventListener('pointerenter', () => setExpanded(true));
-    host.addEventListener('pointerleave', () => setExpanded(false));
-    host.addEventListener('focusin', () => setExpanded(true));
+    host.addEventListener('pointerenter', () => {
+      cancelCollapse();
+      setExpanded(true);
+    });
+    host.addEventListener('pointerleave', () => {
+      scheduleCollapse();
+    });
+    host.addEventListener('focusin', () => {
+      cancelCollapse();
+      setExpanded(true);
+    });
     host.addEventListener('focusout', (ev) => {
-      if (!host.contains(ev.relatedTarget)) setExpanded(false);
+      if (!host.contains(ev.relatedTarget)) {
+        scheduleCollapse();
+      }
     });
   }
   return deck;
 }
 
 function setExpanded(expanded) {
+  if (expanded) cancelCollapse();
   if (_expanded === expanded) return;
   _expanded = expanded;
   if (_expanded) {
@@ -131,7 +159,16 @@ function startTimer(item) {
 
 function layoutDeck() {
   if (!_deckEl) return;
+  const hasItems = _items.length > 0;
   let expandedOffset = 0;
+  let visibleCount = 0;
+
+  if (_stackHost) {
+    _stackHost.classList.toggle('has-items', hasItems);
+    _stackHost.classList.toggle('is-expanded', hasItems && _expanded);
+  }
+  _deckEl.classList.toggle('has-items', hasItems);
+  _deckEl.classList.toggle('is-expanded', hasItems && _expanded);
 
   _items.forEach((item, index) => {
     const visible = index < MAX_VISIBLE;
@@ -141,7 +178,10 @@ function layoutDeck() {
       item.el.style.setProperty('--toast-y', `${-expandedOffset}px`);
       item.el.style.setProperty('--toast-scale', '1');
       item.el.style.setProperty('--toast-opacity', visible ? '1' : '0');
-      expandedOffset += h + STACK_GAP_EXPANDED;
+      if (visible) {
+        expandedOffset += h + STACK_GAP_EXPANDED;
+        visibleCount += 1;
+      }
     } else {
       const y = -index * STACK_GAP_COLLAPSED;
       const scale = Math.max(0.84, 1 - index * 0.045);
@@ -149,6 +189,7 @@ function layoutDeck() {
       item.el.style.setProperty('--toast-y', `${y}px`);
       item.el.style.setProperty('--toast-scale', scale.toFixed(3));
       item.el.style.setProperty('--toast-opacity', opacity.toFixed(2));
+      if (visible) visibleCount += 1;
     }
 
     item.el.style.setProperty('--toast-z', String(100 - index));
@@ -156,10 +197,14 @@ function layoutDeck() {
   });
 
   if (_stackHost) {
+    if (!hasItems) {
+      _deckEl.style.height = '0px';
+      return;
+    }
     const frontHeight = _items[0] ? (_items[0].el.offsetHeight || 48) : 0;
-    const totalHeight = _expanded
-      ? Math.max(frontHeight, expandedOffset)
-      : frontHeight + Math.min(_items.length - 1, MAX_VISIBLE - 1) * STACK_GAP_COLLAPSED;
+    const expandedTotal = visibleCount > 0 ? Math.max(frontHeight, expandedOffset - STACK_GAP_EXPANDED) : 0;
+    const collapsedTotal = frontHeight + Math.min(_items.length - 1, MAX_VISIBLE - 1) * STACK_GAP_COLLAPSED;
+    const totalHeight = _expanded ? expandedTotal : collapsedTotal;
     _deckEl.style.height = `${Math.max(0, totalHeight)}px`;
   }
 }
@@ -297,7 +342,10 @@ export function dismissToast(id) {
   layoutDeck();
   window.setTimeout(() => {
     item.el.remove();
-    if (_items.length === 0) _expanded = false;
+    if (_items.length === 0) {
+      cancelCollapse();
+      _expanded = false;
+    }
     layoutDeck();
   }, 240);
 }

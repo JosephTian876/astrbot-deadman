@@ -9,9 +9,10 @@
 
 import * as api from '../api.js';
 import * as store from '../store.js';
-import { t } from '../i18n.js';
+import { t, getLang } from '../i18n.js';
 import { mountIcon } from '../icons.js';
 import { setDrawerOpen } from '../ui/drawer.js';
+import { hideTooltip } from '../ui/tooltip.js';
 import { showToast } from '../ui/toast.js';
 import {
   clearEl,
@@ -44,6 +45,9 @@ const _ctx = {
   jobTargetLog: 'main',
   onWizardJobDone: null,
   lastStatusMsg: '',
+  rulerGeometryKey: '',
+  rulerContainerWidth: 0,
+  rulerResizeObserver: null,
 };
 
 function inferPipelineStage(stageRaw, msgRaw) {
@@ -138,6 +142,7 @@ export function setStatusLine(msg) {
 }
 
 export function setCoverOpen(open) {
+  hideTooltip();
   store.setCoverOpen(Boolean(open));
   const isOpen = store.getState().coverOpen;
   const cover = $('safety-cover');
@@ -168,6 +173,7 @@ function closeJobStream() {
     _ctx.jobStream = null;
   }
   _ctx.jobRunning = false;
+  _ctx.currentJobId = null;
 }
 
 export function isJobRunning() {
@@ -232,14 +238,18 @@ export function attachJobStream(jobId, target = 'main', handlers = {}) {
     }
   };
 
+  let settled = false;
+
   _ctx.jobStream = api.openJobStream(jobId, {
     onLog: handleLogLine,
     onProgress: handleLogLine,
     async onDone(payload) {
+      if (settled) return;
+      settled = true;
       closeJobStream();
-      const ok = Boolean(payload && payload.ok);
-      const detail = (payload && payload.result && payload.result.detail)
-        || (payload && payload.error)
+      const ok = Boolean(payload === true || (payload && typeof payload === 'object' && payload.ok));
+      const detail = (payload && typeof payload === 'object' && payload.result && payload.result.detail)
+        || (payload && typeof payload === 'object' && payload.error)
         || (ok ? t('log.done') : t('log.failed'));
 
       appendTerminalLine(primaryTerm, detail, ok ? 'ok' : 'error');
@@ -265,10 +275,20 @@ export function attachJobStream(jobId, target = 'main', handlers = {}) {
       showToast(detail, ok ? 'ok' : 'danger');
     },
     onError() {
-      if (!_ctx.jobRunning) return;
+      if (settled || !_ctx.jobRunning) return;
+      settled = true;
       closeJobStream();
       setLogStatus('idle');
+      if (target === 'wizard') {
+        updatePipelineStage(wizPipe, 'failed', activeStage);
+        updatePipelineStage(mainPipe, 'failed', activeStage);
+      } else {
+        updatePipelineStage(mainPipe, 'failed', activeStage);
+      }
       syncButtonsDisabled(false);
+      if (typeof handlers.onDone === 'function') {
+        handlers.onDone(false, { ok: false, error: 'sse_disconnected' });
+      }
       if (typeof _ctx.onRefresh === 'function') {
         _ctx.onRefresh(true, true);
       }
@@ -461,11 +481,14 @@ function computeLifelineGeometry(warnH, trigH, popupSec, graceMin) {
   };
 }
 
-function renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct) {
+function renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct, widthOverride = 0) {
   const svg = $('lifeline-scale-svg');
   if (!svg) return;
   const trackEl = $('lifeline-track');
-  const width = Math.max(240, Math.round((svg.clientWidth || (trackEl && trackEl.clientWidth) || 600)));
+  const rawWidth = widthOverride > 0
+    ? widthOverride
+    : (svg.clientWidth || (trackEl && trackEl.clientWidth) || 600);
+  const width = Math.max(240, Math.round(rawWidth));
   const height = 12;
   const cacheKey = `${width}|${warnH}|${trigH}|${warnPct.toFixed(2)}|${trigPct.toFixed(2)}`;
   if (svg.dataset.scaleKey === cacheKey) return;
@@ -475,9 +498,9 @@ function renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct) {
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
 
   const pctToX = (pct) => {
-    if (pct <= 0) return 0.5;
-    if (pct >= 100) return width - 0.5;
-    return clamp(Math.round((pct / 100) * (width - 1)) + 0.5, 0.5, width - 0.5);
+    if (pct <= 0) return 0;
+    if (pct >= 100) return width;
+    return clamp((pct / 100) * width, 0, width);
   };
 
   const addTick = (x, y2, cls, kind) => {
@@ -534,7 +557,7 @@ function renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct) {
   addTick(milestoneXs[3], 10.5, 'lifeline-tick lifeline-tick-major lifeline-tick-end', 'end');
 }
 
-export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
+export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct, widthOverride = 0) {
   const header = $('lifeline-header');
   const startLabel = $('ruler-start-label');
   const warnLabel = $('ruler-warn-label');
@@ -542,7 +565,7 @@ export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
   const endLabel = $('ruler-end-label');
 
   const popupShort = formatPopupShort(popupSec);
-  const containerW = header ? header.clientWidth : 0;
+  const containerW = widthOverride > 0 ? widthOverride : (header ? header.clientWidth : 0);
   const isNarrow = (containerW > 0 && containerW < 440) || (containerW === 0 && window.innerWidth <= 480);
 
   if (warnLabel) warnLabel.textContent = t('overview.ruler_warn', { h: warnH });
@@ -592,26 +615,32 @@ export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
   trigLabel.classList.toggle('is-shifted', trigShifted);
 }
 
-export function tickOverviewClock() {
-  const st = store.getState();
-  const b = st.bootstrap;
-  if (!b || !b.status) return;
-  const status = b.status;
+function syncLifelineStaticLayout(warnH, trigH, popupSec, graceMin, warnPct, trigPct, { force = false } = {}) {
+  if (store.getState().activeView !== 'overview') {
+    _ctx.rulerGeometryKey = '';
+    return;
+  }
 
-  const warnH = isFiniteNum(status.warning_hours) && status.warning_hours > 0 ? status.warning_hours : 48;
-  const trigH = isFiniteNum(status.trigger_hours) && status.trigger_hours > warnH ? status.trigger_hours : 72;
-  const popupSec = isFiniteNum(status.popup_seconds) ? status.popup_seconds : 300;
-  const graceMin = isFiniteNum(status.cloud_grace_minutes) ? status.cloud_grace_minutes : 15;
+  let containerW = _ctx.rulerContainerWidth;
+  if (force || containerW <= 0) {
+    const header = $('lifeline-header');
+    const measured = header ? Math.round(header.clientWidth) : 0;
+    if (measured > 0) {
+      containerW = measured;
+      _ctx.rulerContainerWidth = measured;
+    }
+  }
 
-  const { tailPct, mainSpanPct, warnPct, trigPct, graceH } = computeLifelineGeometry(
-    warnH,
-    trigH,
-    popupSec,
-    graceMin
-  );
+  const key = `${containerW}|${warnH}|${trigH}|${popupSec}|${graceMin}|${getLang()}`;
+  if (!force && containerW > 0 && key === _ctx.rulerGeometryKey) {
+    return;
+  }
+  if (containerW > 0) {
+    _ctx.rulerGeometryKey = key;
+  }
 
-  layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct);
-  renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct);
+  layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct, containerW);
+  renderLifelineScaleSvg(warnH, trigH, warnPct, trigPct, containerW);
 
   const safeZone = $('lifeline-zone-safe');
   const warnZone = $('ruler-warn-zone');
@@ -633,13 +662,37 @@ export function tickOverviewClock() {
   }
   if (pinWarn) pinWarn.style.left = `${warnPct.toFixed(3)}%`;
   if (pinTrig) pinTrig.style.left = `${trigPct.toFixed(3)}%`;
+}
+
+export function tickOverviewClock({ forceStaticLayout = false } = {}) {
+  const st = store.getState();
+  const b = st.bootstrap;
+  if (!b || !b.status) return;
+  const status = b.status;
+
+  const warnH = isFiniteNum(status.warning_hours) && status.warning_hours > 0 ? status.warning_hours : 48;
+  const trigH = isFiniteNum(status.trigger_hours) && status.trigger_hours > warnH ? status.trigger_hours : 72;
+  const popupSec = isFiniteNum(status.popup_seconds) ? status.popup_seconds : 300;
+  const graceMin = isFiniteNum(status.cloud_grace_minutes) ? status.cloud_grace_minutes : 15;
+
+  const { tailPct, mainSpanPct, warnPct, trigPct, graceH } = computeLifelineGeometry(
+    warnH,
+    trigH,
+    popupSec,
+    graceMin
+  );
+
+  syncLifelineStaticLayout(warnH, trigH, popupSec, graceMin, warnPct, trigPct, {
+    force: forceStaticLayout,
+  });
 
   const elapsedSecSinceSync = st.lastSyncLocalMs > 0 ? Math.max(0, (Date.now() - st.lastSyncLocalMs) / 1000) : 0;
   const baseIdleSec = isFiniteNum(status.idle_hours) ? status.idle_hours * 3600 : 0;
   const liveIdleSec = (status.paused || status.trigger_locked) ? baseIdleSec : baseIdleSec + elapsedSecSinceSync;
-  const liveIdleH = liveIdleSec / 3600;
-  const remTriggerSec = Math.max(0, trigH * 3600 - liveIdleSec);
-  const remWarnH = Math.max(0, warnH - liveIdleH);
+  const idleWholeSec = Math.max(0, Math.floor(liveIdleSec));
+  const liveIdleH = idleWholeSec / 3600;
+  const remTriggerSec = Math.max(0, Math.round(trigH * 3600) - idleWholeSec);
+  const remWarnH = Math.max(0, (Math.round(warnH * 3600) - idleWholeSec) / 3600);
   const remTrigH = remTriggerSec / 3600;
 
   // Breathing colon clock parts + semantic stage glow on #clock-well
@@ -695,7 +748,7 @@ export function tickOverviewClock() {
       clockSub.textContent = t('overview.clock_sub_paused', { last: lastAliveStr });
     } else {
       clockSub.textContent = t('overview.clock_sub_tpl', {
-        idle: formatIdleCompact(liveIdleSec),
+        idle: formatIdleCompact(idleWholeSec),
         last: lastAliveStr,
         source: srcStr,
       });
@@ -750,16 +803,65 @@ export function tickOverviewClock() {
       ? ' is-warn'
       : '';
 
+  const needlePct = clamp(fillPct, 0, 100);
   const scaleFill = $('scale-fill');
   const scaleNeedle = $('scale-needle');
+  const startLabel = $('ruler-start-label');
   if (scaleFill) {
-    scaleFill.style.width = `${fillPct.toFixed(2)}%`;
+    scaleFill.style.width = `${needlePct.toFixed(2)}%`;
     scaleFill.className = `lifeline-elapsed${zoneTone}`;
   }
   if (scaleNeedle) {
-    scaleNeedle.style.left = `${clamp(fillPct, 0.5, 99.5).toFixed(2)}%`;
+    scaleNeedle.style.left = `${needlePct.toFixed(2)}%`;
     scaleNeedle.className = `lifeline-needle${zoneTone}`;
   }
+  if (startLabel) {
+    startLabel.classList.toggle('is-needle-parked', needlePct < 1.5);
+  }
+}
+
+/**
+ * Reset in-memory live display anchor when the user interacts with the
+ * live local console while OS-idle monitoring is enabled (never mutates Demo,
+ * paused, snoozed, trigger-locked, or os_idle_enabled=false sessions).
+ */
+export function recordLocalOsActivity() {
+  const st = store.getState();
+  const b = st.bootstrap;
+  if (!b || !b.status || st.demoMode || b.demo_mode) return false;
+  const actCfg = (b.config && b.config.activity) || {};
+  if (actCfg.os_idle_enabled === false) return false;
+  const status = b.status;
+  if (status.paused || status.trigger_locked || status.snoozed) return false;
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const trigH = isFiniteNum(status.trigger_hours) && status.trigger_hours > 0 ? status.trigger_hours : 72;
+  const warnH = isFiniteNum(status.warning_hours) && status.warning_hours > 0 ? status.warning_hours : 48;
+
+  status.idle_hours = 0;
+  status.remaining_to_trigger_hours = trigH;
+  status.remaining_to_warning_hours = warnH;
+  status.last_alive_utc = nowIso;
+  status.last_alive_source = 'os_idle';
+
+  if (Array.isArray(status.activity_signals)) {
+    status.activity_signals.forEach((sig) => {
+      const src = String(sig.source || '').toLowerCase();
+      if (src.includes('os_idle') || src.includes('win32') || src.includes('darwin') || src.includes('linux')) {
+        sig.idle_seconds = 0;
+        sig.healthy = true;
+      }
+    });
+  }
+
+  st.lastSyncLocalMs = nowMs;
+
+  if (st.activeView === 'overview') {
+    renderLivenessSignals(status.activity_signals || [], actCfg);
+    tickOverviewClock();
+  }
+  return true;
 }
 
 function renderInterlock(b) {
@@ -892,9 +994,17 @@ function renderArchiveBay(b) {
   setSafeHref($('link-actions'), repoUrl ? `${repoUrl}/actions` : '');
 }
 
+function layoutInitialRuler({ force = false } = {}) {
+  const { warnPct, trigPct } = computeLifelineGeometry(48, 72, 300, 15);
+  syncLifelineStaticLayout(48, 72, 300, 15, warnPct, trigPct, { force });
+}
+
 export function renderOverview() {
   const b = store.getState().bootstrap;
-  if (!b) return;
+  if (!b) {
+    layoutInitialRuler();
+    return;
+  }
   const status = b.status || {};
   const cfg = b.config || {};
   const actCfg = cfg.activity || {};
@@ -1005,11 +1115,40 @@ export function initOverview(callbacks = {}) {
     updatePipelineStage($('log-pipeline'), 'reset');
   });
 
-  window.addEventListener('resize', () => {
-    if (store.getState().activeView === 'overview' && store.getState().bootstrap) {
-      tickOverviewClock();
-    }
-  });
+  const lifelineHeader = $('lifeline-header');
+  if (typeof ResizeObserver === 'function' && lifelineHeader) {
+    _ctx.rulerResizeObserver = new ResizeObserver((entries) => {
+      const w = entries && entries[0] && entries[0].contentRect
+        ? Math.round(entries[0].contentRect.width)
+        : 0;
+      if (w <= 0) {
+        _ctx.rulerContainerWidth = 0;
+        _ctx.rulerGeometryKey = '';
+        return;
+      }
+      if (w !== _ctx.rulerContainerWidth) {
+        _ctx.rulerContainerWidth = w;
+        _ctx.rulerGeometryKey = '';
+        if (store.getState().activeView === 'overview') {
+          if (store.getState().bootstrap) tickOverviewClock();
+          else layoutInitialRuler();
+        }
+      }
+    });
+    _ctx.rulerResizeObserver.observe(lifelineHeader);
+  } else {
+    window.addEventListener('resize', () => {
+      _ctx.rulerGeometryKey = '';
+      if (store.getState().activeView === 'overview') {
+        if (store.getState().bootstrap) tickOverviewClock({ forceStaticLayout: true });
+        else layoutInitialRuler({ force: true });
+      }
+    });
+  }
 
+  layoutInitialRuler({ force: true });
+  requestAnimationFrame(() => {
+    if (!store.getState().bootstrap) layoutInitialRuler({ force: true });
+  });
   renderLogStatusBadge();
 }

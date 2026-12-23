@@ -9,7 +9,7 @@
 
 import * as api from '../api.js';
 import * as store from '../store.js';
-import { t } from '../i18n.js';
+import { t, getLang } from '../i18n.js';
 import { showToast } from '../ui/toast.js';
 import {
   clearEl,
@@ -33,6 +33,33 @@ const DEFAULT_GATE_IDS = [
 
 let _onRerunAudit = null;
 
+function getLocalizedPolicyLabel(policy) {
+  const norm = String(policy || 'strip_all').trim().toLowerCase();
+  const key = `audit.policy_label.${norm}`;
+  const translated = t(key);
+  if (translated && translated !== key) return translated;
+  const fallbackKey = `private.mode.${norm}_short`;
+  const fb = t(fallbackKey);
+  return fb && fb !== fallbackKey ? fb : norm;
+}
+
+function formatGateDetail(detail) {
+  const raw = String(detail || '');
+  if (!raw) return '';
+  const isZh = getLang() !== 'en';
+  return raw.replace(
+    /\s*\(\s*(strip_all|whitelist_only|keep_all)\s*\)|\b(strip_all|whitelist_only|keep_all)\b/g,
+    (_match, parenPol, barePol) => {
+      const pol = parenPol || barePol;
+      const label = getLocalizedPolicyLabel(pol);
+      if (parenPol) {
+        return isZh ? `（${label}）` : ` (${label})`;
+      }
+      return label;
+    }
+  );
+}
+
 function buildGate3PolicyChip(audit, cfg) {
   const archAb = (cfg && cfg.archive && cfg.archive.astrbot) || {};
   const policy = audit.private_chat_policy || archAb.private_chat_policy || 'strip_all';
@@ -41,15 +68,17 @@ function buildGate3PolicyChip(audit, cfg) {
     : (policy === 'whitelist_only' && Array.isArray(archAb.private_whitelist) ? archAb.private_whitelist.length : 0);
 
   const chip = document.createElement('span');
+  const label = getLocalizedPolicyLabel(policy);
+  const prefix = getLang() === 'en' ? 'Policy: ' : '策略：';
   if (policy === 'whitelist_only') {
     chip.className = 'tag tag-info mono gate-policy-chip';
-    chip.textContent = t('audit.gate3_policy_whitelist', { n: retained });
+    chip.textContent = `${prefix}${label} (${retained})`;
   } else if (policy === 'keep_all') {
     chip.className = 'tag tag-warn mono gate-policy-chip';
-    chip.textContent = t('audit.gate3_policy_keep', { n: retained });
+    chip.textContent = `${prefix}${label} (${retained})`;
   } else {
     chip.className = 'tag tag-ok mono gate-policy-chip';
-    chip.textContent = t('audit.gate3_policy_strip');
+    chip.textContent = `${prefix}${label}`;
   }
   return chip;
 }
@@ -163,7 +192,7 @@ export function renderAuditView() {
       if (g.detail && resolvedDesc !== i18nDescKey) {
         const det = document.createElement('p');
         det.className = 'gate-detail mono';
-        det.textContent = g.detail;
+        det.textContent = formatGateDetail(g.detail);
         card.appendChild(det);
       }
 

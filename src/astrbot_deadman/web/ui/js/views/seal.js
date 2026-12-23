@@ -12,7 +12,8 @@
 
 import * as api from '../api.js';
 import * as store from '../store.js';
-import { t } from '../i18n.js';
+import { t, getLang } from '../i18n.js';
+import { setDrawerOpen, bindDrawerToggle } from '../ui/drawer.js';
 import { openModal, closeModal } from '../ui/modal.js';
 import { showToast } from '../ui/toast.js';
 import {
@@ -29,6 +30,39 @@ import {
 const $ = (id) => document.getElementById(id);
 
 const MOBILE_CHECKED_KEY = 'deadman_mobile_checked';
+
+function formatSecretBackend(rawBackend) {
+  const raw = String(rawBackend || '').trim();
+  const norm = raw.toLowerCase();
+  const candidates = [];
+  if (norm) {
+    candidates.push(norm);
+    if (norm === 'env' || norm.startsWith('env_')) candidates.push('env_var');
+    if (norm.includes('dpapi')) candidates.push('windows_dpapi');
+    if (norm.includes('keychain')) candidates.push('macos_keychain');
+    if (norm === 'keyring' || norm.includes('keyring')) candidates.push('linux_keyring');
+    if (norm.includes('file')) candidates.push('file_fallback');
+    if (norm.includes('demo')) candidates.push('demo_memory');
+  }
+  candidates.push('unknown');
+  for (const suffix of candidates) {
+    const key = `secret_backend.${suffix}`;
+    const translated = t(key);
+    if (translated && translated !== key) return translated;
+  }
+  return raw || t('common.unknown');
+}
+
+function formatRepoDetail(rawDetail) {
+  const str = String(rawDetail || '').trim();
+  if (!str) return '';
+  const key = 'seal.secrets_scope_unavailable';
+  const translated = t(key);
+  const localizedScope = translated && translated !== key
+    ? translated
+    : (getLang() === 'en' ? 'Secrets API scope unavailable' : '无权读取云端 Secrets（缺少仓库管理权限）');
+  return str.replace(/\bsecrets_scope_unavailable\b/g, localizedScope);
+}
 
 const _ctx = {
   onRefresh: null,
@@ -88,8 +122,7 @@ async function handleSaveMessage(pushToRepo) {
 
 export function jumpToPatCard() {
   if (typeof _ctx.onSwitchView === 'function') _ctx.onSwitchView('seal');
-  const guide = $('pat-guide-details');
-  if (guide) guide.open = true;
+  setDrawerOpen($('pat-guide-drawer'), true, $('pat-guide-btn'));
   const card = $('pat-config-card');
   if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
   window.setTimeout(() => {
@@ -399,9 +432,10 @@ export function renderSealView() {
 
   // PAT status badges
   const hasLocalPat = Boolean(cfg.has_github_pat || (repo.github_auth_source && repo.github_auth_source !== 'none'));
+  const backendLabel = formatSecretBackend(repo.github_auth_source);
   setTag(
     $('pat-store-badge'),
-    hasLocalPat ? t('seal.pat_store_ok', { src: repo.github_auth_source || 'store' }) : t('seal.pat_store_no'),
+    hasLocalPat ? t('seal.pat_store_ok', { src: backendLabel }) : t('seal.pat_store_no'),
     hasLocalPat ? 'tag-ok' : 'tag-warn'
   );
   setTag(
@@ -452,8 +486,9 @@ export function renderSealView() {
     repoOk ? 'tag-ok' : repo.is_private === false ? 'tag-danger' : 'tag-warn'
   );
   if ($('step-2-desc')) {
+    const detailTxt = formatRepoDetail(repo.detail);
     $('step-2-desc').textContent = repo.slug
-      ? `${repo.slug}${repo.detail ? ` (${repo.detail})` : ''}`
+      ? `${repo.slug}${detailTxt ? ` (${detailTxt})` : ''}`
       : t('err.empty_repo');
   }
   const btnStep2Fix = $('btn-step2-fix');
@@ -464,7 +499,7 @@ export function renderSealView() {
   setTag($('step-3-badge'), secretOk ? t('seal.badge.ready') : t('seal.badge.incomplete'), secretOk ? 'tag-ok' : 'tag-warn');
   if ($('step-3-desc')) {
     $('step-3-desc').textContent = secretOk
-      ? `${t('seal.pat_store_ok', { src: repo.github_auth_source || 'store' })} · ${t('seal.pat_secret_ok')}`
+      ? `${t('seal.pat_store_ok', { src: backendLabel })} · ${t('seal.pat_secret_ok')}`
       : (hasLocalPat ? t('seal.pat_secret_no') : t('seal.pat_store_no'));
   }
   const btnStep3Fix = $('btn-step3-fix');
@@ -517,6 +552,8 @@ export function initSeal(callbacks = {}) {
   _ctx.onOpenWizard = callbacks.onOpenWizard || null;
 
   wirePasswordToggle($('input-github-pat'), $('btn-toggle-pat-eye'));
+  setDrawerOpen($('pat-guide-drawer'), false, $('pat-guide-btn'));
+  bindDrawerToggle($('pat-guide-btn'), $('pat-guide-drawer'));
 
   const ta = $('message-textarea');
   if (ta) {

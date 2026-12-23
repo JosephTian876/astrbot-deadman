@@ -13,32 +13,38 @@
   gap: 13px;
 }
 
+html:has(body.has-dirty-bar),
+html.has-dirty-bar {
+  scroll-padding-bottom: 104px;
+}
+
 body.has-dirty-bar .shell {
-  padding-bottom: 92px;
+  padding-bottom: 104px;
 }
 
 /* ==========================================================================
    Clean 3-Zone Machined Topbar
    Zone 1: Brand + Mode + PAT  |  Zone 2: Sliding-Pill Nav  |  Zone 3: Dock
+   Single-row >= 1420px (<=68px), sleek 2-row <= 1419px (<=104px), mobile <=136px
    ========================================================================== */
 .topbar {
-  padding: 9px 14px;
+  padding: 8px 14px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(240px, 1fr) auto auto;
   align-items: center;
-  gap: 10px 14px;
+  gap: 8px 12px;
 }
 
 .topbar-brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
 }
 
 .brand-badge {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border: 1px solid var(--border-strong);
   background: var(--surface-inset);
   border-radius: var(--radius-xs);
@@ -46,7 +52,7 @@ body.has-dirty-bar .shell {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: -0.04em;
   color: var(--text-primary);
@@ -55,36 +61,72 @@ body.has-dirty-bar .shell {
 
 .brand-meta {
   min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .brand-line {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
 }
 
 .brand-title {
   margin: 0;
   font-size: var(--text-base);
   font-weight: 600;
+  line-height: 1.3;
   letter-spacing: 0.03em;
   color: var(--text-primary);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.topbar .mode-badge,
+.topbar .pat-pill {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  flex-shrink: 0;
 }
 
 .brand-sub {
-  margin-top: 2px;
+  margin-top: 0;
   font-size: 10.5px;
+  line-height: 1.35;
   color: var(--text-muted);
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.brand-sub > #topbar-repo-meta,
+.brand-sub > #topbar-platform {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+
+.brand-sub > span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sub-sep {
   opacity: 0.45;
+  flex-shrink: 0;
 }
 
 .pat-pill {
@@ -124,7 +166,7 @@ body.has-dirty-bar .shell {
   display: inline-flex;
   align-items: center;
   position: relative;
-  padding: 3px;
+  padding: 2px;
   background: var(--seg-track-bg);
   border: 1px solid var(--seg-track-border);
   border-radius: var(--radius-sm);
@@ -133,8 +175,8 @@ body.has-dirty-bar .shell {
 }
 
 .topnav .seg-pill {
-  top: 3px;
-  bottom: 3px;
+  top: 2px;
+  bottom: 2px;
 }
 
 .tab-btn {
@@ -144,7 +186,7 @@ body.has-dirty-bar .shell {
   background: transparent;
   border: none;
   border-radius: var(--radius-xs);
-  padding: 5px 11px;
+  padding: 4px 10px;
   font: inherit;
   font-size: var(--text-sm);
   font-weight: 500;
@@ -152,7 +194,7 @@ body.has-dirty-bar .shell {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
   transition: color var(--dur-fast) var(--ease-standard);
 }
@@ -178,14 +220,15 @@ body.has-dirty-bar .shell {
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .topbar-telemetry {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 9px;
+  gap: 7px;
+  padding: 3px 8px;
   border-radius: var(--radius-xs);
   background: var(--surface-dock);
   border: 1px solid var(--border-hairline);
@@ -203,8 +246,8 @@ body.has-dirty-bar .shell {
 .topbar-tools {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2px;
   border-radius: var(--radius-sm);
   background: var(--surface-dock);
   border: 1px solid var(--border-hairline);
@@ -219,6 +262,16 @@ body.has-dirty-bar .shell {
   background: transparent;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.topbar-tools .hw-btn-xs {
+  padding: 4px 8px;
+}
+
+.topbar-tools .hw-btn-icon {
+  width: 26px;
+  height: 26px;
+  padding: 0;
 }
 
 .topbar-tools .hw-btn:hover:not(:disabled) {
@@ -1169,6 +1222,48 @@ body.has-dirty-bar .shell {
   color: var(--text-secondary);
 }
 
+.hw-details-toggle,
+#pat-guide-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition: color var(--dur-fast) ease;
+}
+
+.hw-details-toggle:hover,
+#pat-guide-btn:hover {
+  color: var(--text-primary);
+}
+
+.hw-details-toggle:focus-visible,
+#pat-guide-btn:focus-visible {
+  outline: 2px solid var(--input-focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+.hw-details-toggle .chevron-svg,
+#pat-guide-btn .chevron-svg {
+  flex-shrink: 0;
+  transition: transform var(--dur-base) var(--ease-out-expo);
+}
+
+.hw-details-toggle[aria-expanded="true"] .chevron-svg,
+#pat-guide-btn[aria-expanded="true"] .chevron-svg {
+  transform: rotate(90deg);
+}
+
 .guide-list {
   margin: 10px 0 2px;
   padding-left: 18px;
@@ -1380,25 +1475,29 @@ body.has-dirty-bar .shell {
 /* ==========================================================================
    Responsive Breakpoints (360px – 1920px)
    ========================================================================== */
-@media (max-width: 1120px) {
+@media (max-width: 1419px) {
   .topbar {
     grid-template-columns: minmax(0, 1fr) auto;
-    row-gap: 8px;
+    padding: 7px 12px;
+    gap: 7px 12px;
   }
 
   .topnav {
     grid-column: 1 / -1;
     order: 3;
     justify-self: stretch;
-    justify-content: space-between;
+    display: flex;
+    justify-content: center;
     overflow-x: auto;
   }
 
   .topnav .tab-btn {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     justify-content: center;
   }
+}
 
+@media (max-width: 1120px) {
   .rules-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1458,12 +1557,23 @@ body.has-dirty-bar .shell {
 @media (max-width: 780px) {
   .topbar {
     grid-template-columns: minmax(0, 1fr);
-    padding: 10px 12px;
+    padding: 8px 11px;
+    gap: 6px;
+  }
+
+  .brand-line {
+    flex-wrap: wrap;
+    gap: 4px 5px;
+  }
+
+  .brand-title {
+    max-width: 100%;
   }
 
   .topbar-right {
     justify-content: space-between;
     flex-wrap: wrap;
+    gap: 6px;
   }
 
   .form-grid-2 {
@@ -1474,6 +1584,47 @@ body.has-dirty-bar .shell {
 @media (max-width: 520px) {
   .shell {
     padding: 10px 10px 20px;
+  }
+
+  .topbar {
+    padding: 6px 9px;
+    gap: 4px;
+  }
+
+  .topbar-brand {
+    gap: 7px;
+  }
+
+  .brand-badge {
+    width: 26px;
+    height: 26px;
+    font-size: 10px;
+  }
+
+  .brand-meta {
+    gap: 1px;
+  }
+
+  .brand-line {
+    gap: 3px 4px;
+  }
+
+  .brand-title {
+    font-size: 12px;
+    line-height: 1.25;
+  }
+
+  .topbar .mode-badge,
+  .topbar .pat-pill {
+    padding: 1px 5px;
+    font-size: 10px;
+    line-height: 1.25;
+  }
+
+  .brand-sub {
+    font-size: 10px;
+    line-height: 1.25;
+    gap: 4px;
   }
 
   .sec-card {
@@ -1494,7 +1645,7 @@ body.has-dirty-bar .shell {
 
   .topbar-tools {
     width: 100%;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: space-between;
     gap: 2px;
     padding: 2px;
@@ -1505,30 +1656,93 @@ body.has-dirty-bar .shell {
   }
 
   .topbar-tools .hw-btn-xs {
-    padding: 4px 6px;
+    padding: 3px 6px;
     font-size: 11px;
     gap: 3px;
   }
 
   .topbar-tools .hw-btn-icon {
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     padding: 0;
   }
 
+  .topnav {
+    padding: 2px;
+  }
+
   .tab-btn {
-    padding: 5px 7px;
-    font-size: 11.5px;
-    gap: 4px;
+    padding: 4px 5px;
+    font-size: 11px;
+    line-height: 1.25;
+    gap: 3px;
+  }
+
+  html:has(body.has-dirty-bar),
+  html.has-dirty-bar {
+    scroll-padding-bottom: 185px;
+  }
+
+  body.has-dirty-bar .shell {
+    padding-bottom: 185px;
+  }
+
+  .save-bar-dock {
+    bottom: 10px;
+    padding: 0 10px;
   }
 
   .save-bar {
     padding: 9px 11px;
+    gap: 8px 10px;
+  }
+
+  #save-bar .kbd-cap,
+  #save-bar .kbd {
+    display: none;
   }
 
   .save-bar-actions {
     width: 100%;
+    flex-wrap: nowrap;
     justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .save-bar-actions .hw-btn {
+    flex: 1 1 auto;
+    padding: 6px 9px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  #cloud-interval-mount .seg-control,
+  #wiz-interval-mount .seg-control {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    width: 100%;
+  }
+
+  #cloud-interval-mount .seg-pill,
+  #wiz-interval-mount .seg-pill {
+    display: none;
+  }
+
+  #cloud-interval-mount .seg-option,
+  #wiz-interval-mount .seg-option {
+    justify-content: center;
+    padding: 6px 6px;
+    font-size: 11.5px;
+    border: 1px solid transparent;
+  }
+
+  #cloud-interval-mount .seg-option.is-active,
+  #wiz-interval-mount .seg-option.is-active {
+    background: var(--seg-pill-bg);
+    border-color: var(--seg-pill-border);
+    box-shadow: var(--specular-top), var(--shadow-pill);
+    color: var(--seg-active);
   }
 
   .autostart-card {

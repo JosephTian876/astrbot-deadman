@@ -71,7 +71,7 @@
     radial-gradient(ellipse 68% 72% at 50% 48%, var(--clock-glow, var(--clock-glow-normal)), transparent 74%),
     var(--surface-well);
   box-shadow: var(--clock-bezel-shadow);
-  transition: border-color var(--dur-base) ease;
+  transition: none;
 }
 
 .clock-well[data-stage="warn"] {
@@ -124,7 +124,7 @@
   align-items: baseline;
   justify-content: center;
   gap: 0.08em;
-  transition: color var(--dur-base) ease;
+  transition: none;
 }
 
 .big-clock.is-warn {
@@ -229,8 +229,19 @@
 .lifeline-block {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   width: 100%;
+  min-width: 0;
+}
+
+/* Precision inner coordinate frame: gives 8px-wide caret 5px margin on both ends
+   so x = 0.0px (0%) and x = 100% align identically across header, track, and SVG */
+.lifeline-frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-inline: 5px;
   min-width: 0;
 }
 
@@ -267,6 +278,7 @@
   background: currentColor;
   opacity: 0.6;
   pointer-events: none;
+  transition: opacity var(--dur-fast) ease;
 }
 
 .lifeline-marker.is-shifted::after {
@@ -282,10 +294,16 @@
 
 .lifeline-marker-start::after,
 .lifeline-marker.is-start::after {
-  left: 2px;
-  transform: none;
+  left: 0;
+  transform: translateX(-50%);
   background: var(--lifeline-leader);
   opacity: 0.85;
+}
+
+.lifeline-marker-start.is-needle-parked::after,
+.lifeline-marker.is-start.is-needle-parked::after,
+.ruler-lbl-start.is-needle-parked::after {
+  opacity: 0;
 }
 
 .lifeline-marker-warn,
@@ -341,15 +359,17 @@
 .txt-coral { color: var(--coral-text); }
 .txt-danger { color: var(--danger-text); }
 
-/* Slim Machined Recessed Instrument Channel (15px) */
+/* Slim Machined Recessed Instrument Channel (15px)
+   Uses inset 1px hairline shadow instead of border so left: 0%..100% shares
+   the exact 0.00px horizontal origin & width of .lifeline-header and SVG */
 .lifeline-track {
   position: relative;
   height: 15px;
   width: 100%;
   border-radius: var(--radius-sm);
   background: var(--lifeline-well-bg);
-  border: 1px solid var(--lifeline-well-border);
-  box-shadow: var(--lifeline-well-shadow);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--lifeline-well-border), var(--lifeline-well-shadow);
   overflow: visible;
 }
 
@@ -465,7 +485,7 @@
   position: absolute;
   top: -2px;
   bottom: -2px;
-  left: 0.5%;
+  left: 0%;
   width: 2px;
   transform: translateX(-50%);
   background: var(--needle-color);
@@ -717,6 +737,7 @@
   margin: 0;
   border-radius: var(--radius-xs);
   background:
+    linear-gradient(180deg, var(--guard-base-tint) 0%, transparent 45%, var(--guard-base-tint) 100%),
     repeating-linear-gradient(
       -45deg,
       var(--guard-stripe-red),
@@ -725,7 +746,11 @@
       var(--guard-stripe-dark) 11px
     );
   border: 1px solid var(--guard-border);
-  box-shadow: inset 0 1px 0 var(--guard-highlight), var(--guard-shadow);
+  box-shadow:
+    inset 0 1px 0 var(--guard-highlight),
+    inset 0 0 0 1px var(--guard-rim),
+    inset 0 -1px 0 var(--guard-rim-bot),
+    var(--guard-shadow);
   transform-origin: top center;
   transform: rotateX(0deg);
   transition:
@@ -735,22 +760,33 @@
     box-shadow var(--dur-base) ease;
   cursor: pointer;
   z-index: 10;
-  backdrop-filter: blur(1.6px);
+  backdrop-filter: blur(1.4px);
   overflow: hidden;
   will-change: transform;
+}
+
+[data-theme="light"] .guard-cover {
+  backdrop-filter: blur(1px) saturate(1.25);
 }
 
 .guard-cover:hover:not(.is-open):not(:disabled) {
   transform: rotateX(19deg);
   border-color: var(--guard-border-hover);
-  box-shadow: inset 0 1px 0 var(--guard-highlight), var(--guard-shadow-hover);
+  box-shadow:
+    inset 0 1px 0 var(--guard-highlight),
+    inset 0 0 0 1px var(--guard-rim),
+    inset 0 -1px 0 var(--guard-rim-bot),
+    var(--guard-shadow-hover);
 }
 
 .guard-cover.is-open {
   transform: rotateX(97deg);
   pointer-events: none;
   opacity: 0.76;
-  box-shadow: inset 0 1px 0 var(--guard-highlight), var(--guard-shadow-open);
+  box-shadow:
+    inset 0 1px 0 var(--guard-highlight),
+    inset 0 0 0 1px var(--guard-rim),
+    var(--guard-shadow-open);
 }
 
 .guard-hinge {

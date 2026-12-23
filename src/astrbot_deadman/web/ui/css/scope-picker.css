@@ -562,8 +562,8 @@
 }
 
 .scope-picker.is-compact .plugin-list {
-  max-height: 350px;
-  overflow-y: auto;
+  max-height: none;
+  overflow-y: visible;
 }
 
 /* Zero-Clipping Responsive Plugin Row */
@@ -897,5 +897,24 @@
   .discovered-group-grid,
   .private-chat-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 520px) {
+  .scope-subtabs-bar .seg-option .icon-svg {
+    display: none;
+  }
+
+  .scope-subtabs-bar .seg-control.is-equal .seg-option,
+  .scope-subtabs-bar .seg-option {
+    flex: 1 1 auto;
+    padding: 5px 6px;
+    font-size: 11px;
+    gap: 3px;
+  }
+
+  .scope-subtabs-bar .seg-badge {
+    padding: 0 4px;
+    font-size: 9.5px;
   }
 }

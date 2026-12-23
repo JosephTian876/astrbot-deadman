@@ -39,6 +39,12 @@ const ARCH_SCENARIOS = {
   },
 };
 
+const EDGE_MARKER_MAP = {
+  'is-active': 'url(#arch-arrow-ok)',
+  'is-warn': 'url(#arch-arrow-warn)',
+  'is-danger': 'url(#arch-arrow-danger)',
+};
+
 let _currentScenario = 'daily';
 let _segWidget = null;
 
@@ -103,7 +109,9 @@ export function selectArchScenario(scenario) {
     const el = $(`arch-path-${e}`);
     if (!el) return;
     el.classList.remove('is-active', 'is-warn', 'is-danger');
-    if (cfg.edges[e]) el.classList.add(cfg.edges[e]);
+    const stateCls = cfg.edges[e];
+    if (stateCls) el.classList.add(stateCls);
+    el.setAttribute('marker-end', EDGE_MARKER_MAP[stateCls] || 'url(#arch-arrow-idle)');
   });
 
   const titleEl = $('arch-sc-title');

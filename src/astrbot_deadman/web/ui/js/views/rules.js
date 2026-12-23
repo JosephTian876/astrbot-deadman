@@ -381,8 +381,9 @@ function setupJumpRail() {
       syncRulesRail({ instant: true });
     });
     _ctx.railResizeObserver.observe(listEl);
+  } else {
+    window.addEventListener('resize', () => syncRulesRail({ instant: true }));
   }
-  window.addEventListener('resize', () => syncRulesRail({ instant: true }));
 
   // Initial instant snap once mounted
   setActiveRailSection(_ctx.activeRailSection, { instant: true });
@@ -535,12 +536,33 @@ function openWebhookModal(mode, index) {
     if (el) el.value = v;
   };
   setVal('wh-name', existing ? (existing.name || '') : '');
-  setVal('wh-url', existing ? (existing.url || '') : '');
+  // Never pre-fill a server-masked URL into the raw input; keep blank to preserve stored secret
+  setVal('wh-url', existing && existing.url ? existing.url : '');
   setVal('wh-chat-id', existing ? (existing.chat_id || '') : '');
   const pendingSec = existing && existing.secret_key && draft.pendingSecrets[existing.secret_key]
     ? draft.pendingSecrets[existing.secret_key]
     : '';
   setVal('wh-secret', pendingSec);
+
+  const savedHintEl = $('wh-url-saved-hint');
+  if (savedHintEl) {
+    const hasSavedUrl = Boolean(existing && (existing.has_url || existing.url_secret_key) && !existing.url);
+    if (hasSavedUrl) {
+      const hintKey = 'rules.wh_url_saved_hint';
+      const translated = t(hintKey);
+      const hintCopy = translated !== hintKey
+        ? translated
+        : (getLang() === 'en'
+          ? 'Encrypted URL saved (leave blank to keep existing, or enter a new URL to replace).'
+          : '已加密存储（留空则保持原地址，输入新地址将覆盖）');
+      const preview = existing.url_masked ? `${existing.url_masked} · ` : '';
+      savedHintEl.textContent = `${preview}${hintCopy}`;
+      savedHintEl.classList.remove('is-hidden');
+    } else {
+      savedHintEl.textContent = '';
+      savedHintEl.classList.add('is-hidden');
+    }
+  }
 
   const enEl = $('wh-enabled');
   if (enEl) enEl.checked = existing ? existing.enabled !== false : true;
@@ -568,6 +590,9 @@ function buildWebhookFromModal() {
     secretKey = `wh_${_ctx.whModalMode}_${provider}_${Date.now().toString(36)}`;
   }
 
+  const hasExistingSavedUrl = Boolean(existing && (existing.has_url || existing.url_secret_key));
+  const preservedMasked = existing && existing.url_masked ? existing.url_masked : '';
+
   return {
     configObj: {
       name,
@@ -575,6 +600,8 @@ function buildWebhookFromModal() {
       enabled,
       url,
       url_secret_key: existing && existing.url_secret_key ? existing.url_secret_key : '',
+      url_masked: url ? maskUrlDisplay(url) : preservedMasked,
+      has_url: Boolean(url) || hasExistingSavedUrl,
       secret_key: secretKey,
       chat_id: chatId,
       events: existing && Array.isArray(existing.events) ? existing.events : [],
@@ -645,7 +672,9 @@ function renderWebhookList(mode) {
 
     const urlEl = document.createElement('span');
     urlEl.className = 'channel-url mono';
-    urlEl.textContent = maskUrlDisplay(item.url);
+    urlEl.textContent = item.url
+      ? maskUrlDisplay(item.url)
+      : (item.url_masked || (item.has_url ? '••••••••' : '--'));
 
     info.appendChild(led);
     info.appendChild(badge);
@@ -1268,7 +1297,7 @@ export function renderRules({ rebuildSegmented = false } = {}) {
   validateRulesUI();
   updateRailDirtyDots();
   renderTasks();
-  if (_ctx.scopePicker && rebuildSegmented) _ctx.scopePicker.render();
+  if (_ctx.scopePicker && rebuildSegmented) _ctx.scopePicker.render({ forceRebuild: true });
   if (rebuildSegmented) {
     requestAnimationFrame(() => syncRulesRail({ instant: true }));
   }
@@ -1380,7 +1409,34 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   const btnReinstall = $('btn-tasks-reinstall');
   if (btnReinstall) btnReinstall.addEventListener('click', () => handleAutostartToggle('guardian', true));
 
-  bindDrawerToggle($('btn-toggle-tasks-details'), $('tasks-details-drawer'));
+  bindDrawerToggle($('btn-toggle-tasks-details'), $('tasks-details-drawer'), {
+    onChange(isOpen) {
+      if (!isOpen) return;
+      const secTasks = $('sec-tasks');
+      const drawer = $('tasks-details-drawer');
+      const scrollTarget = secTasks || drawer;
+      if (!scrollTarget) return;
+      setActiveRailSection('tasks', { instant: false });
+      engageRailClickLock('tasks');
+      let scrolled = false;
+      const scrollInto = () => {
+        if (scrolled) return;
+        scrolled = true;
+        engageRailClickLock('tasks');
+        scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      };
+      const onEnd = (ev) => {
+        if (ev.target !== drawer) return;
+        drawer.removeEventListener('transitionend', onEnd);
+        scrollInto();
+      };
+      if (drawer) drawer.addEventListener('transitionend', onEnd);
+      window.setTimeout(() => {
+        if (drawer) drawer.removeEventListener('transitionend', onEnd);
+        scrollInto();
+      }, 220);
+    },
+  });
 
   // Webhooks & Contacts Modal
   const btnAddWh = $('btn-add-webhook');
@@ -1396,7 +1452,7 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   if (btnWhTest) {
     btnWhTest.addEventListener('click', () => {
       const { configObj, rawSecret } = buildWebhookFromModal();
-      if (!configObj.url) {
+      if (!configObj.url && !configObj.has_url && !configObj.url_secret_key) {
         showToast(t('err.empty_webhook_url'), 'warn');
         return;
       }
@@ -1408,7 +1464,7 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   if (btnWhSave) {
     btnWhSave.addEventListener('click', () => {
       const { configObj, rawSecret } = buildWebhookFromModal();
-      if (!configObj.url) {
+      if (!configObj.url && !configObj.has_url && !configObj.url_secret_key) {
         showToast(t('err.empty_webhook_url'), 'warn');
         return;
       }
@@ -1432,6 +1488,9 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
   // Instant pill sync when switching into #view-rules (no swoop from y=0!)
   store.subscribe((st) => {
     if (st.activeView === 'rules') {
+      if (_ctx.scopePicker && typeof _ctx.scopePicker.syncIfVisible === 'function') {
+        _ctx.scopePicker.syncIfVisible();
+      }
       requestAnimationFrame(() => syncRulesRail({ instant: true }));
     }
   }, ['view']);

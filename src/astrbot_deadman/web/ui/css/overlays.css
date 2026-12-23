@@ -167,6 +167,20 @@
 
 .modal-box-lg {
   max-width: var(--modal-lg-w);
+  min-height: min(640px, calc(100vh - 68px));
+}
+
+.modal-box-lg .modal-body {
+  flex: 1 1 auto;
+  overscroll-behavior: contain;
+}
+
+#modal-wizard .modal-box-lg {
+  height: min(700px, calc(100vh - 48px));
+}
+
+#modal-wizard .modal-body {
+  scrollbar-gutter: stable;
 }
 
 .modal-head {
@@ -574,6 +588,7 @@
 
 .arch-explain {
   padding: 12px 14px;
+  min-height: 76px;
 }
 
 .arch-explain strong {
@@ -611,6 +626,12 @@ body.has-dirty-bar .toast-stack {
   position: relative;
   width: 100%;
   min-height: 1px;
+  pointer-events: none;
+}
+
+.toast-deck.has-items,
+.toast-stack.has-items .toast-deck {
+  pointer-events: auto;
 }
 
 .toast {
@@ -630,7 +651,7 @@ body.has-dirty-bar .toast-stack {
   box-shadow: var(--specular-top-strong), var(--shadow-modal);
   cursor: pointer;
   pointer-events: auto;
-  overflow: hidden;
+  overflow: visible;
   transform-origin: bottom center;
   transform: translate3d(0, var(--toast-y, 0px), 0) scale(var(--toast-scale, 1));
   opacity: var(--toast-opacity, 1);
@@ -640,6 +661,22 @@ body.has-dirty-bar .toast-stack {
     opacity var(--dur-base) var(--ease-out-expo),
     border-color var(--dur-fast) ease;
   will-change: transform, opacity;
+}
+
+/* Seamless invisible hover bridge covering the 8px gap between expanded cards */
+.toast-deck.is-expanded .toast::after,
+.toast-stack.is-expanded .toast::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -12px;
+  height: 12px;
+  pointer-events: auto;
+}
+
+.toast.is-leaving::after {
+  pointer-events: none;
 }
 
 .toast.is-entering {
@@ -715,6 +752,7 @@ body.has-dirty-bar .toast-stack {
   right: 0;
   bottom: 0;
   height: 2px;
+  border-radius: 0 0 calc(var(--radius-sm) - 1px) 0;
   background: var(--border-hover);
   transform-origin: left center;
   transform: scaleX(1);
@@ -741,6 +779,14 @@ body.has-dirty-bar .toast-stack {
 }
 
 @media (max-width: 780px) {
+  .modal-box-lg {
+    min-height: 0;
+  }
+
+  #modal-wizard .modal-box-lg {
+    height: min(86vh, 660px);
+  }
+
   .wizard-stepper {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -764,6 +810,44 @@ body.has-dirty-bar .toast-stack {
     right: 12px;
     bottom: 12px;
     width: calc(100vw - 24px);
+  }
+}
+
+@media (max-width: 600px) {
+  #arch-scenario-mount .seg-control {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    width: 100%;
+  }
+
+  #arch-scenario-mount .seg-pill {
+    display: none;
+  }
+
+  #arch-scenario-mount .seg-option {
+    justify-content: center;
+    padding: 6px 6px;
+    font-size: 11.5px;
+    border: 1px solid transparent;
+  }
+
+  #arch-scenario-mount .seg-option.is-active {
+    background: var(--seg-pill-bg);
+    border-color: var(--seg-pill-border);
+    box-shadow: var(--specular-top), var(--shadow-pill);
+    color: var(--seg-active);
+  }
+
+  .arch-stage {
+    padding: 8px;
+    overflow-x: hidden;
+  }
+
+  .arch-svg {
+    min-width: 0;
+    width: 100%;
+    height: auto;
   }
 }
 

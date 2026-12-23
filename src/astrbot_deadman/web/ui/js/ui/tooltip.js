@@ -23,9 +23,32 @@ let _titleEl = null;
 let _bodyEl = null;
 let _metaEl = null;
 let _activeTarget = null;
+let _suppressedTrigger = null;
+let _suppressedCleanup = null;
 let _showTimer = null;
 let _hideTimer = null;
 let _lastHiddenAt = 0;
+
+function clearSuppressedTrigger() {
+  if (_suppressedCleanup) {
+    _suppressedCleanup();
+    _suppressedCleanup = null;
+  }
+  _suppressedTrigger = null;
+}
+
+function suppressTrigger(trigger) {
+  if (!trigger || trigger === _suppressedTrigger) return;
+  clearSuppressedTrigger();
+  _suppressedTrigger = trigger;
+  const onLeave = () => {
+    clearSuppressedTrigger();
+  };
+  trigger.addEventListener('pointerleave', onLeave, { once: true });
+  _suppressedCleanup = () => {
+    trigger.removeEventListener('pointerleave', onLeave);
+  };
+}
 
 function ensurePortal() {
   if (_portalEl && _portalEl.isConnected) return _portalEl;
@@ -162,11 +185,11 @@ export function showTooltipFor(targetEl) {
   portal.classList.add('is-visible');
 }
 
-/**
- * Hide the floating tooltip immediately.
- */
-export function hideTooltip() {
+function performHide({ armWarm = false, suppressActive = false } = {}) {
   clearTimers();
+  if (suppressActive && _activeTarget) {
+    suppressTrigger(_activeTarget);
+  }
   if (_activeTarget) {
     _activeTarget.removeAttribute('aria-describedby');
     _activeTarget = null;
@@ -175,19 +198,30 @@ export function hideTooltip() {
     _portalEl.classList.remove('is-visible');
     _portalEl.setAttribute('aria-hidden', 'true');
   }
-  _lastHiddenAt = performance.now();
+  _lastHiddenAt = armWarm ? performance.now() : 0;
+}
+
+/**
+ * Hide the floating tooltip immediately.
+ * Programmatic hides suppress resurrection on the active trigger until
+ * the pointer leaves it, and never arm the warm-handoff timer.
+ */
+export function hideTooltip() {
+  performHide({ armWarm: false, suppressActive: true });
 }
 
 function scheduleShow(targetEl) {
   clearTimers();
-  const isWarm = _activeTarget !== null || (performance.now() - _lastHiddenAt) < WARM_WINDOW_MS;
+  const isWarm = _activeTarget !== null || (_lastHiddenAt > 0 && (performance.now() - _lastHiddenAt) < WARM_WINDOW_MS);
   if (isWarm) {
     showTooltipFor(targetEl);
     return;
   }
   _showTimer = window.setTimeout(() => {
     _showTimer = null;
-    if (targetEl.isConnected) showTooltipFor(targetEl);
+    if (targetEl.isConnected && targetEl !== _suppressedTrigger) {
+      showTooltipFor(targetEl);
+    }
   }, SHOW_DELAY_MS);
 }
 
@@ -195,7 +229,7 @@ function scheduleHide() {
   clearTimers();
   _hideTimer = window.setTimeout(() => {
     _hideTimer = null;
-    hideTooltip();
+    performHide({ armWarm: true, suppressActive: false });
   }, HIDE_DELAY_MS);
 }
 
@@ -207,6 +241,10 @@ function findTrigger(node) {
 function onPointerOver(ev) {
   const trigger = findTrigger(ev.target);
   if (!trigger) return;
+  if (trigger === _suppressedTrigger) return;
+  if (_suppressedTrigger && trigger !== _suppressedTrigger) {
+    clearSuppressedTrigger();
+  }
   if (trigger === _activeTarget && _portalEl && _portalEl.classList.contains('is-visible')) {
     clearTimers();
     return;
@@ -219,17 +257,46 @@ function onPointerOut(ev) {
   if (!trigger) return;
   const relatedTrigger = findTrigger(ev.relatedTarget);
   if (relatedTrigger === trigger) return;
+  if (trigger === _suppressedTrigger) return;
   scheduleHide();
+}
+
+function onPointerDown(ev) {
+  const trigger = findTrigger(ev.target);
+  if (trigger) {
+    suppressTrigger(trigger);
+    performHide({ armWarm: false, suppressActive: false });
+  } else if (_activeTarget) {
+    performHide({ armWarm: false, suppressActive: false });
+  }
+}
+
+function onClick(ev) {
+  const trigger = findTrigger(ev.target);
+  if (trigger) {
+    suppressTrigger(trigger);
+    performHide({ armWarm: false, suppressActive: false });
+  }
 }
 
 function onFocusIn(ev) {
   const trigger = findTrigger(ev.target);
-  if (trigger) showTooltipFor(trigger);
+  if (!trigger) return;
+  let focusVisible = false;
+  try {
+    focusVisible = trigger.matches(':focus-visible');
+  } catch (_err) {
+    focusVisible = false;
+  }
+  if (!focusVisible) return;
+  showTooltipFor(trigger);
 }
 
 function onFocusOut(ev) {
   const trigger = findTrigger(ev.target);
-  if (trigger && trigger === _activeTarget) hideTooltip();
+  if (trigger && trigger === _activeTarget) {
+    performHide({ armWarm: false, suppressActive: false });
+  }
 }
 
 function onKeyDown(ev) {
@@ -239,7 +306,9 @@ function onKeyDown(ev) {
 }
 
 function onViewportChange() {
-  if (_activeTarget) hideTooltip();
+  if (_activeTarget) {
+    performHide({ armWarm: false, suppressActive: false });
+  }
 }
 
 /**
@@ -250,6 +319,8 @@ export function initTooltip() {
   _initialized = true;
   document.addEventListener('pointerover', onPointerOver);
   document.addEventListener('pointerout', onPointerOut);
+  document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('click', onClick, true);
   document.addEventListener('focusin', onFocusIn);
   document.addEventListener('focusout', onFocusOut);
   document.addEventListener('keydown', onKeyDown);
@@ -263,9 +334,12 @@ export function initTooltip() {
 export function destroyTooltip() {
   if (!_initialized) return;
   _initialized = false;
-  hideTooltip();
+  clearSuppressedTrigger();
+  performHide({ armWarm: false, suppressActive: false });
   document.removeEventListener('pointerover', onPointerOver);
   document.removeEventListener('pointerout', onPointerOut);
+  document.removeEventListener('pointerdown', onPointerDown, true);
+  document.removeEventListener('click', onClick, true);
   document.removeEventListener('focusin', onFocusIn);
   document.removeEventListener('focusout', onFocusOut);
   document.removeEventListener('keydown', onKeyDown);

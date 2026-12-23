@@ -135,6 +135,7 @@ export function mapAliveSource(src) {
   if (key.includes('os_idle') || key.includes('input')) return isEn ? 'OS Idle' : '本机键鼠';
   if (key.includes('chat') || key.includes('astrbot')) return isEn ? 'AstrBot Chat' : 'AstrBot 对话';
   if (key.includes('webhook')) return isEn ? 'Webhook' : 'Webhook 保活';
+  if (key.includes('resume')) return isEn ? 'Manual Resume' : '恢复计时';
   if (key.includes('web') || key.includes('manual') || key.includes('console') || key.includes('keepalive')) {
     return isEn ? 'Manual Reset' : '手动重置';
   }

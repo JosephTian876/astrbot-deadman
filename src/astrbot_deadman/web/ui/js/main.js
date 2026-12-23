@@ -17,7 +17,7 @@ import * as api from './api.js';
 import * as store from './store.js';
 import { t, getLang, setLang, applyDom, STORAGE_KEY as LANG_STORAGE_KEY } from './i18n.js';
 import { hydrateIcons } from './icons.js';
-import { initTooltip } from './ui/tooltip.js';
+import { initTooltip, hideTooltip } from './ui/tooltip.js';
 import { initModalManager, openModal, closeModal, isModalOpen } from './ui/modal.js';
 import { enhanceSegmented } from './ui/segmented.js';
 import { showToast } from './ui/toast.js';
@@ -36,6 +36,7 @@ import {
   initOverview,
   renderOverview,
   tickOverviewClock,
+  recordLocalOsActivity,
   triggerBackupSync,
   attachJobStream,
   getCurrentJobId,
@@ -67,8 +68,9 @@ import { initArchModal, openArchModal, renderArchModal } from './views/arch-moda
 const $ = (id) => document.getElementById(id);
 
 const THEME_STORAGE_KEY = 'deadman_ui_theme';
-const POLL_INTERVAL_MS = 30000;
+const POLL_INTERVAL_MS = 10000;
 const TICK_INTERVAL_MS = 1000;
+const LOCAL_ACTIVITY_THROTTLE_MS = 1000;
 
 const _app = {
   theme: 'dark',
@@ -128,6 +130,28 @@ function initConfirmModal() {
    Headless Auth Login Overlay (401 Handler)
    ========================================================================== */
 
+function formatLoginError(res) {
+  const errCode = String((res && res.data && res.data.error) || '').trim().toLowerCase();
+  const codeToKey = {
+    invalid_credentials: 'modal.login_err_invalid',
+    invalid_token: 'modal.login_err_invalid',
+    unauthorized: 'modal.login_err_invalid',
+    rate_limited: 'modal.login_err_rate_limited',
+    too_many_requests: 'modal.login_err_rate_limited',
+    auth_token_not_configured: 'modal.login_err_not_configured',
+  };
+  let key = codeToKey[errCode] || '';
+  if (!key && res) {
+    if (res.status === 429) key = 'modal.login_err_rate_limited';
+    else if (res.status === 401) key = 'modal.login_err_invalid';
+  }
+  if (key) {
+    const translated = t(key);
+    if (translated && translated !== key) return translated;
+  }
+  return (res && res.data && res.data.detail) || t('log.failed');
+}
+
 function openLoginModal() {
   store.setAuthRequired(true);
   const errEl = $('login-error-msg');
@@ -140,11 +164,20 @@ function openLoginModal() {
 }
 
 async function closeLoginModal() {
-  const inp = $('input-login-token');
-  if (inp) inp.value = '';
+  const errEl = $('login-error-msg');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('is-hidden');
+  }
   if (isModalOpen('modal-login')) {
     await closeModal('modal-login', { force: true });
   }
+  const inp = $('input-login-token');
+  if (inp) {
+    inp.value = '';
+    inp.type = 'password';
+  }
+  refreshPasswordToggles($('modal-login'));
 }
 
 async function handleLoginSubmit(ev) {
@@ -153,22 +186,26 @@ async function handleLoginSubmit(ev) {
   const token = inp ? inp.value.trim() : '';
   if (!token) return;
 
+  const errEl = $('login-error-msg');
+  if (errEl) errEl.classList.add('is-hidden');
+
   const btn = $('btn-login-submit');
   if (btn) btn.disabled = true;
-  const res = await api.login(token);
-  if (btn) btn.disabled = false;
-
-  if (res.ok) {
-    store.setAuthRequired(false);
-    await closeLoginModal();
-    showToast(t('toast.login_ok'), 'ok');
-    await loadBootstrap(true);
-  } else {
-    const errEl = $('login-error-msg');
-    if (errEl) {
-      errEl.textContent = (res.data && res.data.detail) || t('log.failed');
+  try {
+    const res = await api.login(token);
+    if (res.ok) {
+      store.setAuthRequired(false);
+      await loadBootstrap(true, true);
+      if (!store.getState().authRequired) {
+        await closeLoginModal();
+        showToast(t('toast.login_ok'), 'ok');
+      }
+    } else if (errEl) {
+      errEl.textContent = formatLoginError(res);
       errEl.classList.remove('is-hidden');
     }
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -177,6 +214,7 @@ async function handleLoginSubmit(ev) {
    ========================================================================== */
 
 function applyTheme(theme, persist = true) {
+  hideTooltip();
   const normalized = theme === 'light' ? 'light' : 'dark';
   _app.theme = normalized;
   document.documentElement.dataset.theme = normalized;
@@ -230,6 +268,7 @@ async function syncDemoLanguage(lang) {
 }
 
 function applyLanguage(lang, persist = true) {
+  hideTooltip();
   setLang(lang, persist);
   const toggleText = $('lang-toggle-text');
   if (toggleText) toggleText.textContent = t('common.lang_toggle');
@@ -261,6 +300,20 @@ function applyLanguage(lang, persist = true) {
    3-Zone Topbar Navigation, Banners & Sticky Floating Save Bar
    ========================================================================== */
 
+function ensureRulesDiscoveryLoaded() {
+  const st = store.getState();
+  const adapter = st.draft.archive.adapter;
+  if (st.online && !st.discovered.loading && (!st.discovered.data || st.discovered.adapter !== adapter)) {
+    const pathVal = adapter === 'folder'
+      ? st.draft.archive.folder.source_dir
+      : st.draft.archive.astrbot.data_dir;
+    store.runDiscovery(adapter, {
+      path: pathVal,
+      includePrivate: adapter === 'astrbot' && st.draft.archive.astrbot.private_chat_policy === 'whitelist_only',
+    });
+  }
+}
+
 function switchView(viewName) {
   const views = {
     overview: $('view-overview'),
@@ -269,7 +322,6 @@ function switchView(viewName) {
     audit: $('view-audit'),
   };
   if (!views[viewName]) return;
-  store.setActiveView(viewName);
 
   document.querySelectorAll('#primary-topnav .tab-btn[data-view]').forEach((btn) => {
     const active = btn.dataset.view === viewName;
@@ -284,23 +336,15 @@ function switchView(viewName) {
     el.classList.toggle('is-active', active);
   });
 
+  store.setActiveView(viewName);
+
   if (_app.topnavEnhancer) {
     _app.topnavEnhancer.refresh(false);
   }
   if (viewName === 'overview') {
-    tickOverviewClock();
+    renderOverview();
   } else if (viewName === 'rules') {
-    const st = store.getState();
-    const adapter = st.draft.archive.adapter;
-    if (st.online && !st.discovered.loading && (!st.discovered.data || st.discovered.adapter !== adapter)) {
-      const pathVal = adapter === 'folder'
-        ? st.draft.archive.folder.source_dir
-        : st.draft.archive.astrbot.data_dir;
-      store.runDiscovery(adapter, {
-        path: pathVal,
-        includePrivate: adapter === 'astrbot' && st.draft.archive.astrbot.private_chat_policy === 'whitelist_only',
-      });
-    }
+    ensureRulesDiscoveryLoaded();
   }
 }
 
@@ -353,9 +397,7 @@ function renderTopbar() {
   document.title = `${brandName} // ${t('meta.title_suffix')}`;
   if ($('brand-monogram')) $('brand-monogram').textContent = deriveMonogram(brandName);
   if ($('brand-title')) {
-    $('brand-title').textContent = botName && botName !== brandName
-      ? `${brandName.toUpperCase()} // ${botName}`
-      : brandName.toUpperCase();
+    $('brand-title').textContent = brandName.toUpperCase();
   }
 
   const modeBadge = $('top-mode-badge');
@@ -372,7 +414,12 @@ function renderTopbar() {
   if ($('top-demo-badge')) $('top-demo-badge').classList.toggle('is-hidden', !b.demo_mode);
   renderPatExpiryPill(repo.pat_expiry);
 
-  if ($('topbar-repo-meta')) $('topbar-repo-meta').textContent = repo.slug ? repo.slug : 'local-only';
+  const repoMetaStr = repo.slug ? repo.slug : 'local-only';
+  if ($('topbar-repo-meta')) {
+    $('topbar-repo-meta').textContent = botName && botName !== brandName
+      ? `${botName} · ${repoMetaStr}`
+      : repoMetaStr;
+  }
   if ($('topbar-platform')) $('topbar-platform').textContent = `${b.platform || 'unknown'} · v${b.version || '1.0'}`;
   if ($('last-sync-clock')) $('last-sync-clock').textContent = formatClock(new Date(st.lastSyncLocalMs || Date.now()));
 
@@ -491,6 +538,7 @@ function renderSaveBar() {
   const bar = $('save-bar');
   if (bar) bar.classList.toggle('is-visible', visible);
   document.body.classList.toggle('has-dirty-bar', visible);
+  document.documentElement.classList.toggle('has-dirty-bar', visible);
 
   const titleEl = $('save-bar-title');
   if (titleEl) {
@@ -554,7 +602,6 @@ async function loadBootstrap(forceRefresh = false, quiet = false) {
       return;
     }
 
-    await closeLoginModal();
     store.hydrateFromBootstrap(data, { forceSyncDraft: false });
 
     // Adopt server language once if user hasn't stored an explicit preference
@@ -578,6 +625,12 @@ async function loadBootstrap(forceRefresh = false, quiet = false) {
     }
 
     renderAll();
+    await closeLoginModal();
+
+    // If user switched into Rules tab during cold load before bootstrap returned, trigger discovery now
+    if (store.getState().activeView === 'rules') {
+      ensureRulesDiscoveryLoaded();
+    }
 
     // Attach SSE if an active background job is running
     if (data.active_job && data.active_job.job_id && data.active_job.status === 'running') {
@@ -604,9 +657,7 @@ async function loadBootstrap(forceRefresh = false, quiet = false) {
 function renderAll() {
   renderTopbar();
   renderBanners();
-  renderSaveBar();
   renderOverview();
-  renderRules({ rebuildSegmented: false });
   renderSealView();
   renderAuditView();
 }
@@ -675,6 +726,13 @@ function bindGlobalEvents() {
   // Headless Login form
   const loginForm = $('login-form');
   if (loginForm) loginForm.addEventListener('submit', handleLoginSubmit);
+  const loginInp = $('input-login-token');
+  if (loginInp) {
+    loginInp.addEventListener('input', () => {
+      const errEl = $('login-error-msg');
+      if (errEl) errEl.classList.add('is-hidden');
+    });
+  }
 
   // Global Ctrl+S / Cmd+S Save Shortcut
   document.addEventListener('keydown', (ev) => {
@@ -776,7 +834,27 @@ function init() {
     }
   }, TICK_INTERVAL_MS);
 
-  // 30s background bootstrap sync
+  // Passive local user activity listener (throttled to 1s) keeps live OS-idle
+  // display truthfully anchored at 0s while interacting with the console
+  let lastLocalActivityMs = 0;
+  const onLocalUserInput = () => {
+    const now = Date.now();
+    if (now - lastLocalActivityMs < LOCAL_ACTIVITY_THROTTLE_MS) return;
+    lastLocalActivityMs = now;
+    recordLocalOsActivity();
+  };
+  window.addEventListener('pointermove', onLocalUserInput, { passive: true });
+  window.addEventListener('pointerdown', onLocalUserInput, { passive: true });
+  window.addEventListener('keydown', onLocalUserInput, { passive: true });
+
+  // Refresh immediately when returning to a visible tab
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && !store.getState().authRequired) {
+      loadBootstrap(false, true);
+    }
+  });
+
+  // 10s visible-tab background bootstrap sync (0 CPU when minimized/hidden)
   window.setInterval(() => {
     if (!document.hidden && !store.getState().authRequired) {
       loadBootstrap(false, true);

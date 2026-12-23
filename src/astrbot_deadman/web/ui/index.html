@@ -154,24 +154,26 @@
           </div>
 
           <div class="lifeline-wrap">
-            <div id="lifeline-header" class="lifeline-header mono">
-              <span id="ruler-start-label" class="lifeline-marker lifeline-marker-start" data-i18n="overview.ruler_zero">0h 归零</span>
-              <span id="ruler-warn-label" class="lifeline-marker lifeline-marker-warn txt-warn">48h 提醒</span>
-              <span id="ruler-trigger-label" class="lifeline-marker lifeline-marker-trigger txt-coral">72h 弹5m窗</span>
-              <span id="ruler-end-label" class="lifeline-marker lifeline-marker-end txt-danger" data-i18n="overview.ruler_end">公开</span>
-            </div>
-            <div id="lifeline-track" class="lifeline-track" aria-hidden="true">
-              <div id="lifeline-zone-safe" class="lifeline-zone-safe"></div>
-              <div id="ruler-warn-zone" class="lifeline-zone-warn"></div>
-              <div id="ruler-final-zone" class="lifeline-zone-grace"></div>
-              <div id="scale-fill" class="lifeline-elapsed"></div>
-              <div id="lifeline-pin-warn" class="lifeline-pin-warn"></div>
-              <div id="lifeline-pin-trigger" class="lifeline-pin-trigger"></div>
-              <div id="scale-needle" class="lifeline-needle">
-                <span class="lifeline-caret" aria-hidden="true"></span>
+            <div class="lifeline-frame">
+              <div id="lifeline-header" class="lifeline-header mono">
+                <span id="ruler-start-label" class="lifeline-marker lifeline-marker-start" data-i18n="overview.ruler_zero">0h 归零</span>
+                <span id="ruler-warn-label" class="lifeline-marker lifeline-marker-warn txt-warn" data-i18n="overview.ruler_warn_default">48h 提醒</span>
+                <span id="ruler-trigger-label" class="lifeline-marker lifeline-marker-trigger txt-coral" data-i18n="overview.ruler_trigger_default">72h 弹5m窗</span>
+                <span id="ruler-end-label" class="lifeline-marker lifeline-marker-end txt-danger" data-i18n="overview.ruler_end">公开</span>
               </div>
+              <div id="lifeline-track" class="lifeline-track" aria-hidden="true">
+                <div id="lifeline-zone-safe" class="lifeline-zone-safe"></div>
+                <div id="ruler-warn-zone" class="lifeline-zone-warn"></div>
+                <div id="ruler-final-zone" class="lifeline-zone-grace"></div>
+                <div id="scale-fill" class="lifeline-elapsed"></div>
+                <div id="lifeline-pin-warn" class="lifeline-pin-warn"></div>
+                <div id="lifeline-pin-trigger" class="lifeline-pin-trigger"></div>
+                <div id="scale-needle" class="lifeline-needle">
+                  <span class="lifeline-caret" aria-hidden="true"></span>
+                </div>
+              </div>
+              <svg id="lifeline-scale-svg" class="lifeline-scale-svg" preserveAspectRatio="none" aria-hidden="true"></svg>
             </div>
-            <svg id="lifeline-scale-svg" class="lifeline-scale-svg" preserveAspectRatio="none" aria-hidden="true"></svg>
             <div class="ruler-foot">
               <span class="ruler-note" data-i18n="overview.ruler_note">本机定时自动同步心跳 · 手机 GitHub App 可随时远程重置</span>
               <span id="phase-caption" class="mono phase-caption">--</span>
@@ -226,7 +228,6 @@
                   id="safety-cover"
                   class="guard-cover"
                   data-i18n-aria-label="interlock.cover_aria"
-                  data-i18n-title="interlock.cover_aria"
                   aria-expanded="false"
                 >
                   <span class="guard-hinge" aria-hidden="true"></span>
@@ -239,7 +240,6 @@
                   id="metal-toggle"
                   class="toggle-track"
                   data-i18n-aria-label="interlock.toggle_aria"
-                  data-i18n-title="interlock.toggle_aria"
                 >
                   <span class="toggle-bat" aria-hidden="true"></span>
                 </button>
@@ -828,7 +828,7 @@
               <div class="sub-block">
                 <div class="sub-block-head">
                   <div>
-                    <div class="sub-block-title" data-i18n="rules.contacts_title">公开后亲友通知名单（Post-Release Trusted Contacts）</div>
+                    <div class="sub-block-title" data-i18n="rules.contacts_title">公开后亲友通知名单</div>
                     <p class="field-help" data-i18n="rules.contacts_desc">仅在私有仓库正式转为公开后触发发送，告知亲友如何访问归档与寄语。</p>
                   </div>
                   <button type="button" id="btn-add-contact" class="hw-btn hw-btn-xs">
@@ -1050,14 +1050,27 @@
             </div>
           </div>
 
-          <details id="pat-guide-details" class="hw-details">
-            <summary data-i18n="seal.pat_guide_summary">展开 3 步创建窄权限 PAT 指引</summary>
-            <ol class="guide-list">
-              <li data-i18n="seal.pat_step1">打开 GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。</li>
-              <li id="pat-guide-step2"></li>
-              <li data-i18n="seal.pat_step3">在 Repository permissions 开启 Administration (Read &amp; write)、Contents (Read &amp; write) 与 Actions (Read &amp; write)，生成后粘贴到下方。</li>
-            </ol>
-          </details>
+          <div id="pat-guide-details" class="hw-details pat-guide-box">
+            <button
+              type="button"
+              id="pat-guide-btn"
+              class="hw-details-toggle"
+              aria-expanded="false"
+              aria-controls="pat-guide-drawer"
+            >
+              <span data-icon="chevron-right" data-icon-size="13" data-icon-class="chevron-svg"></span>
+              <span data-i18n="seal.pat_guide_summary">展开 3 步创建窄权限 PAT 指引</span>
+            </button>
+            <div id="pat-guide-drawer" class="hw-drawer is-collapsed" aria-hidden="true">
+              <div class="hw-drawer-inner">
+                <ol class="guide-list">
+                  <li data-i18n="seal.pat_step1">打开 GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。</li>
+                  <li id="pat-guide-step2"></li>
+                  <li data-i18n="seal.pat_step3">在 Repository permissions 开启 Administration (Read &amp; write)、Contents (Read &amp; write) 与 Actions (Read &amp; write)，生成后粘贴到下方。</li>
+                </ol>
+              </div>
+            </div>
+          </div>
 
           <form id="token-form" class="token-form" autocomplete="off">
             <div class="inline-add-row">
@@ -1410,18 +1423,27 @@
         <div class="panel-inset arch-stage mt-12">
           <svg id="arch-svg" class="arch-svg" viewBox="0 0 820 310" role="img" aria-label="System Architecture Diagram">
             <defs>
-              <marker id="arch-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M0 1 L10 5 L0 9 z" fill="currentColor"/>
+              <marker id="arch-arrow-idle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="var(--text-muted)"/>
+              </marker>
+              <marker id="arch-arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="var(--ok-solid)"/>
+              </marker>
+              <marker id="arch-arrow-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="var(--warn-solid)"/>
+              </marker>
+              <marker id="arch-arrow-danger" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 1 L10 5 L0 9 z" fill="var(--danger-solid)"/>
               </marker>
             </defs>
 
             <!-- Signal-Flow Edges -->
-            <path id="arch-path-local-vault" class="arch-edge" d="M 252 88 L 293 88" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-vault-release" class="arch-edge" d="M 527 88 L 568 88" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-local-mobile" class="arch-edge" d="M 135 146 L 135 224 L 293 224" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-mobile-vault" class="arch-edge" d="M 392 182 L 392 146" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-vault-mobile" class="arch-edge" d="M 428 146 L 428 182" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-release-mobile" class="arch-edge" d="M 685 146 L 685 244 L 527 244" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-local-vault" class="arch-edge" d="M 252 88 L 293 88" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-vault-release" class="arch-edge" d="M 527 88 L 568 88" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-local-mobile" class="arch-edge" d="M 135 146 L 135 224 L 293 224" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-mobile-vault" class="arch-edge" d="M 392 182 L 392 146" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-vault-mobile" class="arch-edge" d="M 428 146 L 428 182" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-release-mobile" class="arch-edge" d="M 685 146 L 685 244 L 527 244" marker-end="url(#arch-arrow-idle)"/>
 
             <!-- Node 1: Local -->
             <g id="arch-node-local" class="arch-node">
@@ -1577,6 +1599,7 @@
         <div class="field-group mt-12">
           <label class="field-label" for="wh-url" data-i18n="modal.webhook_url">Webhook / API 地址</label>
           <input type="text" id="wh-url" class="hw-input mono" spellcheck="false" autocomplete="off">
+          <p id="wh-url-saved-hint" class="field-help mono is-hidden"></p>
           <p id="wh-provider-hint" class="field-help"></p>
         </div>
 

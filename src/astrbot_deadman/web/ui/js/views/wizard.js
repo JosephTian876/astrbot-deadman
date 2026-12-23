@@ -147,6 +147,13 @@ function goToWizardStep(step) {
 
   updateFooterForStep();
 
+  if (_ctx.step === 1 && _ctx.scopePicker) {
+    requestAnimationFrame(() => {
+      if (typeof _ctx.scopePicker.syncIfVisible === 'function') {
+        _ctx.scopePicker.syncIfVisible();
+      }
+    });
+  }
   if (_ctx.step === 2 && _ctx.intervalSeg) {
     requestAnimationFrame(() => _ctx.intervalSeg.refresh());
   }
@@ -260,8 +267,12 @@ export function openWizardModal(startStep = 1) {
   if (typeof _ctx.onModalToggle === 'function') _ctx.onModalToggle(true);
 
   if (_ctx.scopePicker) {
-    _ctx.scopePicker.setSubtab('groups');
-    _ctx.scopePicker.render();
+    _ctx.scopePicker.setSubtab('groups', { instant: true });
+    if (typeof _ctx.scopePicker.syncIfVisible === 'function') {
+      _ctx.scopePicker.syncIfVisible();
+    } else {
+      _ctx.scopePicker.render();
+    }
   }
 
   // Trigger initial discovery if not yet loaded for current adapter
@@ -284,7 +295,7 @@ export function renderWizardLocale() {
   renderWizDryrunBadge();
   renderWizardAuditSummary();
   refreshPasswordToggles($('modal-wizard'));
-  if (_ctx.scopePicker) _ctx.scopePicker.render();
+  if (_ctx.scopePicker) _ctx.scopePicker.render({ forceRebuild: true });
 }
 
 export function initWizard(callbacks = {}) {

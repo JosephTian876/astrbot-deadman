@@ -41,12 +41,26 @@ function triggerAuthHook() {
  * @returns {Promise<{ status: number, ok: boolean, data: any }>}
  */
 export async function apiGet(path, options = {}) {
-  const resp = await fetch(path, {
-    method: 'GET',
-    credentials: 'same-origin',
-    headers: { Accept: 'application/json' },
-    signal: options.signal,
-  });
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+      signal: options.signal,
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    return {
+      status: 0,
+      ok: false,
+      data: {
+        ok: false,
+        error: 'network_error',
+        detail: (err && err.message) ? String(err.message) : String(err || 'Network error'),
+      },
+    };
+  }
   let data = {};
   try {
     data = await resp.json();
@@ -77,13 +91,27 @@ export async function apiPost(path, body = {}, options = {}) {
   if (_csrfToken) {
     headers['X-CSRF-Token'] = _csrfToken;
   }
-  const resp = await fetch(path, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers,
-    body: JSON.stringify(body),
-    signal: options.signal,
-  });
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify(body),
+      signal: options.signal,
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err;
+    return {
+      status: 0,
+      ok: false,
+      data: {
+        ok: false,
+        error: 'network_error',
+        detail: (err && err.message) ? String(err.message) : String(err || 'Network error'),
+      },
+    };
+  }
   let data = {};
   try {
     data = await resp.json();
@@ -194,9 +222,12 @@ export function login(token) {
  * }} [handlers]
  * @returns {{ close: () => void, eventSource: EventSource }}
  */
+const MAX_SSE_RECONNECTS = 3;
+
 export function openJobStream(jobId, handlers = {}) {
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
   let closed = false;
+  let reconnectAttempts = 0;
 
   const parsePayload = (ev) => {
     try {
@@ -206,16 +237,26 @@ export function openJobStream(jobId, handlers = {}) {
     }
   };
 
+  es.onopen = () => {
+    if (!closed) {
+      reconnectAttempts = 0;
+    }
+  };
+
   es.addEventListener('log', (ev) => {
-    if (!closed && typeof handlers.onLog === 'function') {
+    if (closed) return;
+    reconnectAttempts = 0;
+    if (typeof handlers.onLog === 'function') {
       handlers.onLog(parsePayload(ev));
     }
   });
 
   es.addEventListener('progress', (ev) => {
-    if (!closed && typeof handlers.onProgress === 'function') {
+    if (closed) return;
+    reconnectAttempts = 0;
+    if (typeof handlers.onProgress === 'function') {
       handlers.onProgress(parsePayload(ev));
-    } else if (!closed && typeof handlers.onLog === 'function') {
+    } else if (typeof handlers.onLog === 'function') {
       handlers.onLog(parsePayload(ev));
     }
   });
@@ -231,10 +272,19 @@ export function openJobStream(jobId, handlers = {}) {
 
   es.onerror = (ev) => {
     if (closed) return;
+    reconnectAttempts += 1;
+    // Allow up to MAX_SSE_RECONNECTS automatic browser EventSource reconnects
+    // (leveraging server Last-Event-ID resume) before giving up cleanly.
+    if (es.readyState !== EventSource.CLOSED && reconnectAttempts <= MAX_SSE_RECONNECTS) {
+      return;
+    }
     closed = true;
     es.close();
     if (typeof handlers.onError === 'function') {
       handlers.onError(ev);
+    }
+    if (typeof handlers.onDone === 'function') {
+      handlers.onDone(false);
     }
   };
 

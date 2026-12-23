@@ -551,6 +551,10 @@ code {
   cursor: not-allowed;
 }
 
+[data-theme="light"] .seg-option:disabled {
+  opacity: 0.44;
+}
+
 .seg-control.seg-sm .seg-option {
   padding: 4px 8px;
   font-size: var(--text-xs);
