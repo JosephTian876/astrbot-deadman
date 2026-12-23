@@ -79,7 +79,7 @@ jobs:
       - name: Build astrbot-deadman-windows-x64.exe
         shell: pwsh
         run: |
-          python packaging/build_exe.py --distpath dist-exe --workpath build-exe --clean
+          python packaging/build_exe.py --distpath dist-exe --workpath build-exe
 
       - name: Smoke-test standalone EXE with ZERO Python on PATH
         shell: pwsh
@@ -115,12 +115,25 @@ jobs:
             if ($health.StatusCode -ne 200) { throw "/health returned $($health.StatusCode)" }
             $root = Invoke-WebRequest -NoProxy -UseBasicParsing -Uri 'http://127.0.0.1:18976/' -TimeoutSec 10
             if ($root.StatusCode -ne 200) { throw "/ returned $($root.StatusCode)" }
-            foreach ($asset in @('styles.css', 'app.js', 'i18n.js')) {
+            foreach ($asset in @(
+              'styles.css',
+              'css/tokens.css',
+              'css/scope-picker.css',
+              'js/main.js',
+              'js/i18n.js',
+              'js/components/scope-picker.js',
+              'js/views/wizard.js',
+              'js/ui/tooltip.js'
+            )) {
               $resp = Invoke-WebRequest -NoProxy -UseBasicParsing -Uri "http://127.0.0.1:18976/$asset" -TimeoutSec 10
               if ($resp.StatusCode -ne 200) { throw "/$asset returned $($resp.StatusCode)" }
             }
             $boot = Invoke-RestMethod -NoProxy -Uri 'http://127.0.0.1:18976/api/bootstrap' -TimeoutSec 10
             if (-not $boot.demo_mode) { throw "/api/bootstrap missing demo_mode=true" }
+            $discDemo = Invoke-RestMethod -NoProxy -Uri 'http://127.0.0.1:18976/api/discover?adapter=astrbot&include_private=1' -TimeoutSec 10
+            if (-not $discDemo.discovery.private_chats -or $discDemo.discovery.private_chats.Count -lt 1) {
+              throw "/api/discover?adapter=astrbot&include_private=1 returned no private_chats"
+            }
 
             $stopRaw = & $exePath demo --port 18976 --stop --json | Out-String
             if ($LASTEXITCODE -ne 0) { throw "demo --stop failed: $stopRaw" }

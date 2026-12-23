@@ -1,0 +1,149 @@
+/**
+ * AstrBot Deadman · Interactive 4-Scenario Architecture SVG Modal
+ *
+ * Highlights active system nodes & drives animated stroke-dashoffset signal
+ * flow along active paths across 4 scenarios (daily / idle / offline / mobile).
+ * Full zh/EN dynamic re-render, pure createElementNS DOM construction.
+ */
+
+import { t } from '../i18n.js';
+import { createSegmented } from '../ui/segmented.js';
+import { openModal, closeModal } from '../ui/modal.js';
+import { clearEl } from '../format.js';
+
+const $ = (id) => document.getElementById(id);
+
+const SCENARIO_ALIASES = {
+  normal: 'daily',
+  pc_off: 'offline',
+  phone: 'mobile',
+  trigger: 'idle',
+};
+
+const ARCH_SCENARIOS = {
+  daily: {
+    nodes: { local: 'is-active', vault: 'is-active' },
+    edges: { 'local-vault': 'is-active' },
+  },
+  idle: {
+    nodes: { local: 'is-warn', mobile: 'is-warn', release: 'is-danger' },
+    edges: { 'local-mobile': 'is-warn', 'local-vault': 'is-warn', 'vault-release': 'is-danger' },
+  },
+  offline: {
+    nodes: { vault: 'is-warn', mobile: 'is-warn', release: 'is-danger' },
+    edges: { 'vault-mobile': 'is-warn', 'vault-release': 'is-danger', 'release-mobile': 'is-danger' },
+  },
+  mobile: {
+    nodes: { mobile: 'is-active', vault: 'is-active' },
+    edges: { 'mobile-vault': 'is-active' },
+  },
+};
+
+let _currentScenario = 'daily';
+let _segWidget = null;
+
+function setSvgMultilineText(textEl, str) {
+  if (!textEl) return;
+  clearEl(textEl);
+  const x = textEl.getAttribute('x') || '0';
+  const lines = String(str || '').split('\n');
+  lines.forEach((line, idx) => {
+    const tspan = document.createElementNS('http://www.w3.org/2000/svg', 'tspan');
+    tspan.setAttribute('x', x);
+    if (idx > 0) tspan.setAttribute('dy', '15');
+    tspan.textContent = line;
+    textEl.appendChild(tspan);
+  });
+}
+
+function mountScenarioTabs() {
+  const mount = $('arch-scenario-mount');
+  if (!mount) return;
+  if (_segWidget) {
+    _segWidget.destroy();
+    _segWidget = null;
+  }
+  clearEl(mount);
+  _segWidget = createSegmented({
+    value: _currentScenario,
+    role: 'tablist',
+    ariaLabel: t('arch.title'),
+    size: 'sm',
+    fullWidth: true,
+    equalWidth: true,
+    options: [
+      { value: 'daily', label: t('arch.sc_daily') },
+      { value: 'idle', label: t('arch.sc_idle') },
+      { value: 'offline', label: t('arch.sc_offline') },
+      { value: 'mobile', label: t('arch.sc_mobile') },
+    ],
+    onChange(nextVal) {
+      selectArchScenario(nextVal);
+    },
+  });
+  mount.appendChild(_segWidget.element);
+}
+
+export function selectArchScenario(scenario) {
+  const mapped = SCENARIO_ALIASES[scenario] || scenario;
+  const key = ARCH_SCENARIOS[mapped] ? mapped : 'daily';
+  _currentScenario = key;
+  const cfg = ARCH_SCENARIOS[key];
+
+  if (_segWidget) _segWidget.setValue(key, { silent: true });
+
+  ['local', 'vault', 'release', 'mobile'].forEach((n) => {
+    const el = $(`arch-node-${n}`);
+    if (!el) return;
+    el.classList.remove('is-active', 'is-warn', 'is-danger');
+    if (cfg.nodes[n]) el.classList.add(cfg.nodes[n]);
+  });
+
+  ['local-vault', 'vault-release', 'local-mobile', 'mobile-vault', 'vault-mobile', 'release-mobile'].forEach((e) => {
+    const el = $(`arch-path-${e}`);
+    if (!el) return;
+    el.classList.remove('is-active', 'is-warn', 'is-danger');
+    if (cfg.edges[e]) el.classList.add(cfg.edges[e]);
+  });
+
+  const titleEl = $('arch-sc-title');
+  const descEl = $('arch-sc-desc');
+  if (titleEl) titleEl.textContent = t(`arch.sc_${key}_title`);
+  if (descEl) descEl.textContent = t(`arch.sc_${key}_desc`);
+}
+
+export function renderArchModal() {
+  mountScenarioTabs();
+
+  const setText = (id, key) => {
+    const el = $(id);
+    if (el) el.textContent = t(key);
+  };
+  setText('arch-svg-local', 'arch.svg_local');
+  setSvgMultilineText($('arch-svg-local-sub'), t('arch.svg_local_sub'));
+  setText('arch-svg-vault', 'arch.svg_vault');
+  setSvgMultilineText($('arch-svg-vault-sub'), t('arch.svg_vault_sub'));
+  setText('arch-svg-release', 'arch.svg_release');
+  setSvgMultilineText($('arch-svg-release-sub'), t('arch.svg_release_sub'));
+  setText('arch-svg-mobile', 'arch.svg_mobile');
+  setSvgMultilineText($('arch-svg-mobile-sub'), t('arch.svg_mobile_sub'));
+
+  selectArchScenario(_currentScenario);
+}
+
+export function openArchModal() {
+  renderArchModal();
+  openModal('modal-arch');
+  requestAnimationFrame(() => {
+    if (_segWidget) _segWidget.refresh();
+  });
+}
+
+export function initArchModal() {
+  const closeIds = ['btn-close-arch', 'btn-arch-done'];
+  closeIds.forEach((id) => {
+    const btn = $(id);
+    if (btn) btn.addEventListener('click', () => closeModal('modal-arch'));
+  });
+  renderArchModal();
+}

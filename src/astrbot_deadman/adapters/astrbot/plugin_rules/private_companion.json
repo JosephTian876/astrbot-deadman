@@ -6,23 +6,27 @@
     "astrbot-plugin-private-companion"
   ],
   "display_name": "Private Companion",
+  "display_name_zh": "私人陪伴",
   "config_rules": {
     "clear_paths": [
       "owner_id",
       "owner_ids",
       "owner_umo",
       "target_umo",
-      "private_umos",
       "push_webhook_url",
       "api_key"
     ],
-    "reset_values": {
+    "reset_values": {},
+    "reset_values_when_stripping_private": {
       "enable_proactive_dm": false
     },
     "filter_whitelist_groups": [
       "whitelist_groups",
       "allowed_groups",
       "group_whitelist"
+    ],
+    "filter_whitelist_private": [
+      "private_umos"
     ]
   },
   "data_rules": {
@@ -56,10 +60,6 @@
       "screen_captures/**",
       "**/screen_captures/**",
       "progress.json",
-      "private/**",
-      "**/private/**",
-      "dm/**",
-      "**/dm/**",
       "media/**",
       "**/media/**",
       "images/**",
@@ -85,6 +85,12 @@
       "*-wal",
       "*-shm",
       "*-journal"
+    ],
+    "exclude_globs_when_stripping_private": [
+      "private/**",
+      "**/private/**",
+      "dm/**",
+      "**/dm/**"
     ],
     "reset_json": {},
     "json_transforms": [
@@ -135,19 +141,6 @@
       {
         "path_glob": "companion-7/installations/*/runtime/companion-v2.sqlite3",
         "truncate_tables": [
-          "memory_handles",
-          "memory_sessions",
-          "memory_reflection_inputs",
-          "memory_reflection_jobs",
-          "memory_reflections",
-          "memory_revisions",
-          "memory_changes",
-          "memory_guards",
-          "memory_operations",
-          "memory_atoms",
-          "role_journal_derivatives",
-          "role_journal_operations",
-          "role_journals",
           "agenda_dispatches",
           "agenda_occurrences",
           "agenda_open_loop_activity",
@@ -200,62 +193,108 @@
           "object_access_shares",
           "memory_recall_changes"
         ],
+        "truncate_tables_when_stripping_private": [
+          "memory_handles",
+          "memory_sessions",
+          "memory_reflection_inputs",
+          "memory_reflection_jobs",
+          "memory_reflections",
+          "memory_revisions",
+          "memory_changes",
+          "memory_guards",
+          "memory_operations",
+          "memory_atoms",
+          "role_journal_derivatives",
+          "role_journal_operations",
+          "role_journals"
+        ],
         "delete_where_private": [
           {
             "table": "sources",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "assets",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "conversation_contexts",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "conversation_native_observations",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "conversation_native_turns",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "astrbot_core_reply_observations",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "namespaces",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "capability_authorizations",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "access_objects",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "identity_bindings",
             "scope_column": "platform",
             "private_scope_values": ["dashboard", "webchat"],
-            "user_column": "native_account_id"
+            "user_column": "native_account_id",
+            "platform_column": "platform"
           },
           {
             "table": "operations",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [],
@@ -274,18 +313,27 @@
         "delete_where_private": [
           {
             "table": "archived_sources",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "archived_conversation_native_observations",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           },
           {
             "table": "archived_conversation_native_turns",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [],
@@ -341,8 +389,11 @@
         "delete_where_private": [
           {
             "table": "operations",
+            "umo_column": "session_id",
             "scope_column": "scope_kind",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "native_scope_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [],

@@ -47,12 +47,19 @@ from astrbot_deadman.adapters.astrbot.plugin_rules.loader import PluginRule
 from astrbot_deadman.adapters.astrbot.umo import (
     compute_anon_group_id,
     extract_group_id,
+    extract_sender_id_from_umo,
+    extract_webchat_cid,
     is_group_whitelisted,
     is_private_umo,
+    is_private_whitelisted,
     parse_umo,
     rewrite_group_umo,
 )
-from astrbot_deadman.core.models import RedactionEntry
+from astrbot_deadman.core.models import (
+    PRIVATE_CHAT_POLICIES,
+    PrivateChatPolicy,
+    RedactionEntry,
+)
 
 # Built-in official public API / messaging / package hosts that are safe to preserve.
 DEFAULT_OFFICIAL_API_HOSTS: FrozenSet[str] = frozenset(
@@ -359,9 +366,14 @@ _LINUX_HOME_RE = re.compile(
     r"(?<![A-Za-z0-9_])/home/([A-Za-z0-9._-]+)(?:/[^\s\"'`,;)]*)?"
 )
 # Linear-time, boundary-anchored, length-bounded inline private UMO regex (zero O(L^2) ReDoS).
+# Excludes backslash (JSON escapes \" / \n), brackets, and CJK/fullwidth punctuation so
+# retained UMOs followed by escaped quotes, newlines, or Chinese punctuation stay intact.
 _PRIVATE_UMO_INLINE_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,64}:(?:FriendMessage|OtherMessage):[^\s\"'`,;<>]{1,256}"
-    r"|(?<![A-Za-z0-9_.-])webchat![^\s\"'`,;<>!]{1,64}![^\s\"'`,;<>]{1,256}"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,64}:(?:FriendMessage|OtherMessage):"
+    r"[^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef]{1,256}"
+    r"|(?<![A-Za-z0-9_.-])webchat!"
+    r"[^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef!]{1,128}"
+    r"![^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef]{1,256}"
 )
 _URL_SCHEME_RE = re.compile(r"(?i)^(?:https?|wss?|socks5h?)://")
 
@@ -847,6 +859,376 @@ def scrub_os_home_paths(
     return current, reasons
 
 
+def _normalize_private_policy(policy: str) -> PrivateChatPolicy:
+    cleaned = str(policy or "strip_all").strip() or "strip_all"
+    if cleaned not in PRIVATE_CHAT_POLICIES:
+        raise ValueError(
+            f"private_chat_policy must be one of {PRIVATE_CHAT_POLICIES}, got {policy!r}"
+        )
+    return cleaned  # type: ignore[return-value]
+
+
+def _is_private_umo_retained(
+    raw_umo: str,
+    *,
+    private_chat_policy: PrivateChatPolicy,
+    retained_private_umos: Collection[str],
+    private_whitelist: Collection[str],
+    platform_types: Optional[Mapping[str, str]],
+) -> bool:
+    if private_chat_policy == "strip_all":
+        return False
+    if private_chat_policy == "keep_all":
+        return True
+    cleaned = str(raw_umo or "").strip()
+    if not cleaned:
+        return False
+    if retained_private_umos and cleaned in retained_private_umos:
+        return True
+    if private_whitelist and is_private_whitelisted(
+        cleaned,
+        private_whitelist,
+        platform_types=platform_types,
+    ):
+        return True
+    if retained_private_umos and is_private_whitelisted(
+        cleaned,
+        retained_private_umos,
+        platform_types=platform_types,
+    ):
+        return True
+    return False
+
+
+def _effective_forbidden_owner_ids(
+    owner_ids: Collection[str],
+    *,
+    private_chat_policy: PrivateChatPolicy,
+    retained_private_umos: Collection[str],
+    private_whitelist: Collection[str],
+    platform_types: Optional[Mapping[str, str]],
+) -> Set[str]:
+    """Return owner/private IDs that remain forbidden for text/key scrubbing under policy."""
+    if not owner_ids:
+        return set()
+    if private_chat_policy == "keep_all":
+        return set()
+    cleaned_ids = {str(x).strip() for x in owner_ids if str(x).strip()}
+    if private_chat_policy == "strip_all":
+        return cleaned_ids
+    retained_ids: Set[str] = set()
+    for item in (*retained_private_umos, *private_whitelist):
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        retained_ids.add(raw)
+        parsed = parse_umo(raw)
+        if parsed is not None:
+            retained_ids.add(parsed.session_id)
+            sender = extract_sender_id_from_umo(parsed, platform_types=platform_types)
+            if sender and not parsed.is_webchat:
+                retained_ids.add(sender)
+            wc_cid = extract_webchat_cid(parsed)
+            if wc_cid:
+                retained_ids.add(wc_cid)
+        elif raw.startswith("webchat!"):
+            wc_cid = extract_webchat_cid(raw)
+            if wc_cid:
+                retained_ids.add(wc_cid)
+        elif ":" in raw and not raw.startswith("@"):
+            _, rest = raw.split(":", 1)
+            if rest.strip():
+                retained_ids.add(rest.strip())
+    return cleaned_ids - retained_ids
+
+
+class CompiledTextScrubber:
+    """Pre-compiled text scrubber avoiding per-cell sorting/parsing across millions of rows."""
+
+    __slots__ = (
+        "policy",
+        "valid_secrets",
+        "norm_relay_hosts",
+        "os_usernames_lower",
+        "os_tilde_patterns",
+        "preserve_placeholder_home_paths",
+        "retained_private_umos",
+        "private_whitelist",
+        "platform_types",
+        "effective_owners",
+        "denylist_patterns",
+    )
+
+    def __init__(
+        self,
+        *,
+        owner_ids: Collection[str] = (),
+        custom_denylist: Sequence[str] = (),
+        harvested_secrets: Optional[Collection[str]] = None,
+        relay_hosts: Collection[str] = (),
+        os_usernames: Collection[str] = (),
+        preserve_placeholder_home_paths: bool = False,
+        private_chat_policy: PrivateChatPolicy = "strip_all",
+        retained_private_umos: Collection[str] = (),
+        private_whitelist: Collection[str] = (),
+        platform_types: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        self.policy: PrivateChatPolicy = _normalize_private_policy(private_chat_policy)
+        self.preserve_placeholder_home_paths = bool(preserve_placeholder_home_paths)
+        self.platform_types: Mapping[str, str] = dict(platform_types) if platform_types else {}
+        self.retained_private_umos: FrozenSet[str] = frozenset(
+            str(u).strip() for u in retained_private_umos if str(u).strip()
+        )
+        self.private_whitelist: Tuple[str, ...] = tuple(
+            str(w).strip() for w in private_whitelist if str(w).strip()
+        )
+
+        self.valid_secrets: Tuple[str, ...] = (
+            tuple(
+                sorted(
+                    {
+                        s.strip()
+                        for s in harvested_secrets
+                        if isinstance(s, str) and is_harvestable_secret(s)
+                    },
+                    key=len,
+                    reverse=True,
+                )
+            )
+            if harvested_secrets
+            else ()
+        )
+
+        norm_hosts = sorted(
+            {
+                norm
+                for raw_h in relay_hosts
+                if (norm := _normalize_relay_host(raw_h)) is not None
+            },
+            key=len,
+            reverse=True,
+        )
+        self.norm_relay_hosts: Tuple[Tuple[str, re.Pattern[str]], ...] = tuple(
+            (host, _compile_host_boundary_re(host)) for host in norm_hosts
+        )
+
+        clean_os_users = sorted(
+            {str(u).strip() for u in os_usernames if str(u).strip()},
+            key=len,
+            reverse=True,
+        )
+        self.os_usernames_lower: FrozenSet[str] = frozenset(u.lower() for u in clean_os_users)
+        self.os_tilde_patterns: Tuple[re.Pattern[str], ...] = tuple(
+            re.compile(
+                r"(?<![A-Za-z0-9_])~" + re.escape(uname) + r"(?:/[^\s\"'`,;)]*)?",
+                re.IGNORECASE,
+            )
+            for uname in clean_os_users
+        )
+
+        eff_owner_set = _effective_forbidden_owner_ids(
+            owner_ids,
+            private_chat_policy=self.policy,
+            retained_private_umos=self.retained_private_umos,
+            private_whitelist=self.private_whitelist,
+            platform_types=self.platform_types,
+        )
+        owner_entries: List[Tuple[str, bool, Optional[re.Pattern[str]]]] = []
+        for oid in sorted(eff_owner_set, key=len, reverse=True):
+            is_direct = len(oid) >= 9 or (len(oid) >= 8 and not oid.isdigit())
+            owner_entries.append(
+                (oid, is_direct, None if is_direct else _compile_id_boundary_re(oid))
+            )
+        self.effective_owners: Tuple[Tuple[str, bool, Optional[re.Pattern[str]]], ...] = tuple(
+            owner_entries
+        )
+
+        deny_entries: List[Tuple[str, re.Pattern[str]]] = []
+        seen_deny: Set[str] = set()
+        for word in custom_denylist:
+            cleaned = str(word).strip()
+            if not cleaned:
+                continue
+            low = cleaned.lower()
+            if low in seen_deny:
+                continue
+            seen_deny.add(low)
+            deny_entries.append((low, re.compile(re.escape(cleaned), re.IGNORECASE)))
+        self.denylist_patterns: Tuple[Tuple[str, re.Pattern[str]], ...] = tuple(deny_entries)
+
+    def scrub(
+        self,
+        text: str,
+        *,
+        harvested_secrets_sink: Optional[Set[str]] = None,
+        harvested_os_usernames_sink: Optional[Set[str]] = None,
+    ) -> Tuple[str, List[str]]:
+        if not text:
+            return text, []
+
+        current = text
+        reasons: List[str] = []
+
+        # 1. Secret token / credential / webhook regexes (shortest match across all rules is 10)
+        if len(current) >= 10:
+            for rule_name, pattern in VALUE_SECRET_PATTERNS:
+                hints = _VALUE_SECRET_FAST_HINTS.get(rule_name)
+                if hints and not all(h in current for h in hints):
+                    continue
+                if rule_name == "cookie_sessdata" and "sessdata=" not in current.lower():
+                    continue
+                matches = list(pattern.finditer(current))
+                if matches:
+                    if harvested_secrets_sink is not None:
+                        for m in matches:
+                            if is_harvestable_secret(m.group(0)):
+                                harvested_secrets_sink.add(m.group(0))
+                    current = pattern.sub("<REDACTED_SECRET>", current)
+                    reasons.append(f"value_token:{rule_name}")
+
+        # 1b. Pre-sorted harvested secrets
+        for secret in self.valid_secrets:
+            if secret in current:
+                current = current.replace(secret, "<REDACTED_SECRET>")
+                reasons.append("harvested_secret")
+
+        # 1c. Pre-compiled custom relay / proxy hostnames
+        lower_current: Optional[str] = None
+        if self.norm_relay_hosts:
+            lower_current = current.lower()
+            for host, host_re in self.norm_relay_hosts:
+                if host not in lower_current:
+                    continue
+                new_text, count = host_re.subn("<REDACTED_HOST>", current)
+                if count > 0:
+                    current = new_text
+                    lower_current = current.lower()
+                    reasons.append("relay_host")
+
+        # 2. OS user home paths (fast C-level literal pre-check skips ~99.9% of cells cleanly)
+        has_win = ":\\" in current or ":/" in current
+        has_mac = "/Users/" in current
+        has_lin = "/home/" in current
+        has_tilde = bool(self.os_tilde_patterns) and "~" in current
+        if has_win or has_mac or has_lin or has_tilde:
+            if has_win or has_mac or has_lin:
+                explicit_lower = self.os_usernames_lower
+                preserve_ph = self.preserve_placeholder_home_paths
+                for os_label, hint, path_re in (
+                    ("windows", has_win, _WINDOWS_HOME_RE),
+                    ("macos", has_mac, _MACOS_HOME_RE),
+                    ("linux", has_lin, _LINUX_HOME_RE),
+                ):
+                    if not hint:
+                        continue
+                    hit_flag = False
+
+                    def _replace_home(
+                        match: re.Match[str],
+                        _explicit: FrozenSet[str] = explicit_lower,
+                        _preserve: bool = preserve_ph,
+                    ) -> str:
+                        nonlocal hit_flag
+                        uname = match.group(1).strip()
+                        uname_lower = uname.lower()
+                        if uname_lower in _explicit:
+                            hit_flag = True
+                            if harvested_os_usernames_sink is not None and uname:
+                                harvested_os_usernames_sink.add(uname)
+                            return "<REDACTED_PATH>"
+                        if _preserve and uname_lower in BENIGN_DOC_PLACEHOLDER_USERS:
+                            return match.group(0)
+                        hit_flag = True
+                        if harvested_os_usernames_sink is not None and uname:
+                            harvested_os_usernames_sink.add(uname)
+                        return "<REDACTED_PATH>"
+
+                    updated = path_re.sub(_replace_home, current)
+                    if hit_flag:
+                        current = updated
+                        lower_current = None
+                        reasons.append(f"os_home_path:{os_label}")
+
+            if has_tilde:
+                for tilde_re in self.os_tilde_patterns:
+                    new_text, count = tilde_re.subn("<REDACTED_PATH>", current)
+                    if count > 0:
+                        current = new_text
+                        lower_current = None
+                        reasons.append("os_home_path:tilde")
+
+        # 3. Private UMOs (FriendMessage / OtherMessage / webchat!...)
+        if self.policy != "keep_all" and (
+            ":FriendMessage:" in current
+            or ":OtherMessage:" in current
+            or "webchat!" in current
+        ):
+            if self.policy == "strip_all":
+                if _PRIVATE_UMO_INLINE_RE.search(current):
+                    current = _PRIVATE_UMO_INLINE_RE.sub("<REDACTED_PRIVATE_UMO>", current)
+                    lower_current = None
+                    reasons.append("private_umo")
+            else:
+                replaced_any = False
+
+                def _replace_non_retained_umo(match: re.Match[str]) -> str:
+                    nonlocal replaced_any
+                    matched = match.group(0)
+                    if _is_private_umo_retained(
+                        matched,
+                        private_chat_policy=self.policy,
+                        retained_private_umos=self.retained_private_umos,
+                        private_whitelist=self.private_whitelist,
+                        platform_types=self.platform_types,
+                    ):
+                        return matched
+                    replaced_any = True
+                    return "<REDACTED_PRIVATE_UMO>"
+
+                updated_umo = _PRIVATE_UMO_INLINE_RE.sub(_replace_non_retained_umo, current)
+                if replaced_any:
+                    current = updated_umo
+                    lower_current = None
+                    reasons.append("private_umo")
+
+        # 4. Pre-computed forbidden owner / private IDs
+        if self.effective_owners:
+            owner_hit = False
+            for oid, is_direct, boundary_re in self.effective_owners:
+                if oid not in current:
+                    continue
+                if current == oid:
+                    current = "<REDACTED_OWNER>"
+                    owner_hit = True
+                    break
+                if is_direct:
+                    current = current.replace(oid, "<REDACTED_OWNER>")
+                    owner_hit = True
+                elif boundary_re is not None:
+                    new_text, count = boundary_re.subn("<REDACTED_OWNER>", current)
+                    if count > 0:
+                        current = new_text
+                        owner_hit = True
+            if owner_hit:
+                lower_current = None
+                reasons.append("owner_id")
+
+        # 5. Pre-compiled custom denylist
+        if self.denylist_patterns:
+            if lower_current is None:
+                lower_current = current.lower()
+            for word_lower, word_re in self.denylist_patterns:
+                if word_lower not in lower_current:
+                    continue
+                new_text, count = word_re.subn("<REDACTED>", current)
+                if count > 0:
+                    current = new_text
+                    lower_current = current.lower()
+                    reasons.append("custom_denylist")
+
+        return current, reasons
+
+
 def scrub_text_value(
     text: str,
     *,
@@ -857,6 +1239,10 @@ def scrub_text_value(
     os_usernames: Collection[str] = (),
     harvested_os_usernames: Optional[Set[str]] = None,
     preserve_placeholder_home_paths: bool = False,
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    retained_private_umos: Collection[str] = (),
+    private_whitelist: Collection[str] = (),
+    platform_types: Optional[Mapping[str, str]] = None,
 ) -> Tuple[str, List[str]]:
     """Scrub secrets, relay hosts, OS home paths, private UMOs, owner IDs, and denylist words.
 
@@ -866,107 +1252,27 @@ def scrub_text_value(
 
     Returns ``(scrubbed_text, list_of_reasons)``.
     """
+    policy = _normalize_private_policy(private_chat_policy)
     if not text:
         return text, []
 
-    current = text
-    reasons: List[str] = []
-    known_secrets = tuple(harvested_secrets) if harvested_secrets else ()
-    mutable_secret_set = harvested_secrets if isinstance(harvested_secrets, set) else None
-
-    # 1. Secret token / credential / webhook regexes (gated by C-speed literal hints)
-    for rule_name, pattern in VALUE_SECRET_PATTERNS:
-        hints = _VALUE_SECRET_FAST_HINTS.get(rule_name)
-        if hints and not all(h in current for h in hints):
-            continue
-        if rule_name == "cookie_sessdata" and "sessdata=" not in current.lower():
-            continue
-        matches = list(pattern.finditer(current))
-        if matches:
-            if mutable_secret_set is not None:
-                for m in matches:
-                    if is_harvestable_secret(m.group(0)):
-                        mutable_secret_set.add(m.group(0))
-            current = pattern.sub("<REDACTED_SECRET>", current)
-            reasons.append(f"value_token:{rule_name}")
-
-    # 1b. Known harvested secrets (non-sk-* vendor keys, passwords, custom tokens)
-    if known_secrets:
-        valid_secrets = sorted(
-            {
-                s.strip()
-                for s in known_secrets
-                if isinstance(s, str) and is_harvestable_secret(s)
-            },
-            key=len,
-            reverse=True,
-        )
-        for secret in valid_secrets:
-            if secret in current:
-                current = current.replace(secret, "<REDACTED_SECRET>")
-                reasons.append("harvested_secret")
-
-    # 1c. Known custom relay / proxy hostnames
-    if relay_hosts:
-        norm_hosts = sorted(
-            {
-                norm
-                for raw_h in relay_hosts
-                if (norm := _normalize_relay_host(raw_h)) is not None
-            },
-            key=len,
-            reverse=True,
-        )
-        if norm_hosts:
-            lower_current = current.lower()
-            for host in norm_hosts:
-                if host not in lower_current:
-                    continue
-                new_text, count = _compile_host_boundary_re(host).subn("<REDACTED_HOST>", current)
-                if count > 0:
-                    current = new_text
-                    lower_current = current.lower()
-                    reasons.append("relay_host")
-
-    # 2. OS user home paths (Windows, macOS, Linux)
-    current, path_reasons = scrub_os_home_paths(
-        current,
+    compiled = CompiledTextScrubber(
+        owner_ids=owner_ids,
+        custom_denylist=custom_denylist,
+        harvested_secrets=harvested_secrets,
+        relay_hosts=relay_hosts,
         os_usernames=os_usernames,
-        harvested_os_usernames=harvested_os_usernames,
-        preserve_placeholder_users=preserve_placeholder_home_paths,
+        preserve_placeholder_home_paths=preserve_placeholder_home_paths,
+        private_chat_policy=policy,
+        retained_private_umos=retained_private_umos,
+        private_whitelist=private_whitelist,
+        platform_types=platform_types,
     )
-    if path_reasons:
-        reasons.extend(path_reasons)
-
-    # 3. Private UMOs (FriendMessage / OtherMessage / webchat!...) with fast literal pre-check
-    if (
-        ":FriendMessage:" in current
-        or ":OtherMessage:" in current
-        or "webchat!" in current
-    ):
-        if _PRIVATE_UMO_INLINE_RE.search(current):
-            current = _PRIVATE_UMO_INLINE_RE.sub("<REDACTED_PRIVATE_UMO>", current)
-            reasons.append("private_umo")
-
-    # 4. Owner IDs
-    if owner_ids:
-        current, owner_hit = _replace_owner_ids_in_text(current, owner_ids)
-        if owner_hit:
-            reasons.append("owner_id")
-
-    # 5. Custom denylist (case-insensitive)
-    for word in custom_denylist:
-        cleaned = str(word).strip()
-        if not cleaned:
-            continue
-        if cleaned.lower() not in current.lower():
-            continue
-        word_re = re.compile(re.escape(cleaned), re.IGNORECASE)
-        if word_re.search(current):
-            current = word_re.sub("<REDACTED>", current)
-            reasons.append("custom_denylist")
-
-    return current, reasons
+    return compiled.scrub(
+        text,
+        harvested_secrets_sink=harvested_secrets if isinstance(harvested_secrets, set) else None,
+        harvested_os_usernames_sink=harvested_os_usernames,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1011,8 +1317,19 @@ def _filter_group_list(
     platform_types: Mapping[str, str],
     salt: str,
     keep_non_whitelisted_anon: bool = False,
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    private_whitelist: Collection[str] = (),
+    retained_private_umos: Collection[str] = (),
 ) -> Tuple[List[Any], bool]:
-    """Filter a list of group IDs / UMOs to whitelisted groups only (dropping private/owner IDs)."""
+    """Filter a list of group/session IDs or UMOs according to group & private chat policies."""
+    policy = _normalize_private_policy(private_chat_policy)
+    forbidden_owners = _effective_forbidden_owner_ids(
+        owner_ids,
+        private_chat_policy=policy,
+        retained_private_umos=retained_private_umos,
+        private_whitelist=private_whitelist,
+        platform_types=platform_types,
+    )
     result: List[Any] = []
     changed = False
     for item in items:
@@ -1022,14 +1339,20 @@ def _filter_group_list(
         raw = str(item).strip()
         if not raw:
             continue
-        if raw in owner_ids:
-            changed = True
-            continue
 
         parsed = parse_umo(raw)
         if parsed is not None:
             if is_private_umo(parsed, platform_types=platform_types):
-                changed = True
+                if _is_private_umo_retained(
+                    parsed.canonical,
+                    private_chat_policy=policy,
+                    retained_private_umos=retained_private_umos,
+                    private_whitelist=private_whitelist,
+                    platform_types=platform_types,
+                ):
+                    result.append(parsed.canonical)
+                else:
+                    changed = True
                 continue
             gid = extract_group_id(parsed, owner_ids, platform_types=platform_types)
             if gid is None:
@@ -1051,7 +1374,33 @@ def _filter_group_list(
             continue
 
         if raw.startswith("webchat!"):
+            if _is_private_umo_retained(
+                raw,
+                private_chat_policy=policy,
+                retained_private_umos=retained_private_umos,
+                private_whitelist=private_whitelist,
+                platform_types=platform_types,
+            ):
+                result.append(raw)
+            else:
+                changed = True
+            continue
+
+        if raw in forbidden_owners:
             changed = True
+            continue
+
+        if policy != "strip_all" and (
+            (policy == "keep_all" and raw in owner_ids)
+            or is_private_whitelisted(raw, private_whitelist, platform_types=platform_types)
+            or (
+                retained_private_umos
+                and is_private_whitelisted(
+                    raw, retained_private_umos, platform_types=platform_types
+                )
+            )
+        ):
+            result.append(item)
             continue
 
         if is_group_whitelisted(raw, whitelist_groups):
@@ -1063,6 +1412,45 @@ def _filter_group_list(
         else:
             changed = True
 
+    return result, changed
+
+
+def _filter_private_list(
+    items: Sequence[Any],
+    *,
+    private_chat_policy: PrivateChatPolicy,
+    private_whitelist: Collection[str],
+    retained_private_umos: Collection[str],
+    platform_types: Mapping[str, str],
+) -> Tuple[List[Any], bool]:
+    """Filter a plugin config's private-chat whitelist according to ``private_chat_policy``."""
+    policy = _normalize_private_policy(private_chat_policy)
+    if policy == "strip_all":
+        return [], bool(items)
+
+    result: List[Any] = []
+    changed = False
+    for item in items:
+        if not isinstance(item, (str, int)):
+            changed = True
+            continue
+        raw = str(item).strip()
+        if not raw:
+            changed = True
+            continue
+        if policy == "keep_all":
+            result.append(item)
+            continue
+        if _is_private_umo_retained(
+            raw,
+            private_chat_policy=policy,
+            retained_private_umos=retained_private_umos,
+            private_whitelist=private_whitelist,
+            platform_types=platform_types,
+        ):
+            result.append(item)
+        else:
+            changed = True
     return result, changed
 
 
@@ -1200,6 +1588,48 @@ def _apply_dotted_group_filter(
             )
 
 
+def _apply_dotted_private_filter(
+    obj: Dict[str, Any],
+    dotted_path: str,
+    *,
+    file_path: str,
+    private_chat_policy: PrivateChatPolicy,
+    private_whitelist: Collection[str],
+    retained_private_umos: Collection[str],
+    platform_types: Mapping[str, str],
+    redactions: List[RedactionEntry],
+) -> bool:
+    """Filter a private whitelist list at ``dotted_path``; return True if target existed."""
+    parts = [p for p in dotted_path.split(".") if p]
+    if not parts:
+        return False
+    cursor: Any = obj
+    for seg in parts[:-1]:
+        if not isinstance(cursor, dict) or seg not in cursor:
+            return False
+        cursor = cursor[seg]
+    leaf = parts[-1]
+    if isinstance(cursor, dict) and isinstance(cursor.get(leaf), list):
+        filtered, changed = _filter_private_list(
+            cursor[leaf],
+            private_chat_policy=private_chat_policy,
+            private_whitelist=private_whitelist,
+            retained_private_umos=retained_private_umos,
+            platform_types=platform_types,
+        )
+        if changed:
+            cursor[leaf] = filtered
+            _record_redaction(
+                redactions,
+                file_path=file_path,
+                key_path=dotted_path,
+                reason="private_whitelist_filtered",
+                value_type="array",
+            )
+        return True
+    return False
+
+
 def _scrub_generic_node(
     node: Any,
     *,
@@ -1218,9 +1648,21 @@ def _scrub_generic_node(
     harvested_secrets: Set[str],
     harvested_relay_hosts: Set[str],
     harvested_os_usernames: Set[str],
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    private_whitelist: Collection[str] = (),
+    retained_private_umos: Collection[str] = (),
+    preserved_private_paths: Collection[str] = (),
 ) -> Any:
     """Recursively apply Layers 1, 2, and 3 across an arbitrary JSON config tree."""
     lower_key = key_name.lower()
+    policy = _normalize_private_policy(private_chat_policy)
+    forbidden_owners = _effective_forbidden_owner_ids(
+        owner_ids,
+        private_chat_policy=policy,
+        retained_private_umos=retained_private_umos,
+        private_whitelist=private_whitelist,
+        platform_types=platform_types,
+    )
 
     # Check key-level redaction before descending into scalar/list/dict leaves.
     if key_name:
@@ -1285,7 +1727,13 @@ def _scrub_generic_node(
             return _empty_like(node)
 
         # Layer 2c: Owner / admin / private whitelist fields
-        if _IDENTITY_KEY_RE.search(lower_key) and not isinstance(node, bool):
+        # (Explicit filter_whitelist_private paths are preserved when policy != 'strip_all',
+        #  while admin/owner/superuser fields are ALWAYS cleared.)
+        if (
+            _IDENTITY_KEY_RE.search(lower_key)
+            and not isinstance(node, bool)
+            and not (policy != "strip_all" and key_path in preserved_private_paths)
+        ):
             if _is_non_empty_value(node):
                 _record_redaction(
                     redactions,
@@ -1355,11 +1803,25 @@ def _scrub_generic_node(
         new_dict: Dict[str, Any] = {}
         for k, v in node.items():
             k_str = str(k)
-            # Drop dict entries keyed directly by private UMOs or owner IDs
+            # Drop dict entries keyed directly by forbidden private UMOs or owner IDs
             parsed_k = parse_umo(k_str)
-            if k_str in owner_ids or k_str.startswith("webchat!") or (
-                parsed_k is not None and is_private_umo(parsed_k, platform_types=platform_types)
-            ):
+            is_priv_k = parsed_k is not None and is_private_umo(
+                parsed_k, platform_types=platform_types
+            )
+            drop_key = False
+            if k_str in forbidden_owners:
+                drop_key = True
+            elif is_priv_k or k_str.startswith("webchat!"):
+                if not _is_private_umo_retained(
+                    parsed_k.canonical if parsed_k is not None else k_str,
+                    private_chat_policy=policy,
+                    retained_private_umos=retained_private_umos,
+                    private_whitelist=private_whitelist,
+                    platform_types=platform_types,
+                ):
+                    drop_key = True
+
+            if drop_key:
                 safe_seg = _sanitize_key_segment(k_str, owner_ids)
                 child_path = f"{key_path}.{safe_seg}" if key_path else safe_seg
                 _record_redaction(
@@ -1372,7 +1834,7 @@ def _scrub_generic_node(
                 continue
 
             out_key = k_str
-            if parsed_k is not None and parsed_k.is_group:
+            if parsed_k is not None and parsed_k.is_group and not is_priv_k:
                 gid = extract_group_id(parsed_k, owner_ids, platform_types=platform_types)
                 if gid is None:
                     safe_seg = _sanitize_key_segment(k_str, owner_ids)
@@ -1424,6 +1886,10 @@ def _scrub_generic_node(
                 harvested_secrets=harvested_secrets,
                 harvested_relay_hosts=harvested_relay_hosts,
                 harvested_os_usernames=harvested_os_usernames,
+                private_chat_policy=policy,
+                private_whitelist=private_whitelist,
+                retained_private_umos=retained_private_umos,
+                preserved_private_paths=preserved_private_paths,
             )
         return new_dict
 
@@ -1450,6 +1916,10 @@ def _scrub_generic_node(
                     harvested_secrets=harvested_secrets,
                     harvested_relay_hosts=harvested_relay_hosts,
                     harvested_os_usernames=harvested_os_usernames,
+                    private_chat_policy=policy,
+                    private_whitelist=private_whitelist,
+                    retained_private_umos=retained_private_umos,
+                    preserved_private_paths=preserved_private_paths,
                 )
             )
         return new_list
@@ -1463,6 +1933,10 @@ def _scrub_generic_node(
             harvested_secrets=harvested_secrets,
             relay_hosts=harvested_relay_hosts,
             harvested_os_usernames=harvested_os_usernames,
+            private_chat_policy=policy,
+            retained_private_umos=retained_private_umos,
+            private_whitelist=private_whitelist,
+            platform_types=platform_types,
         )
         if reasons:
             _record_redaction(
@@ -1485,6 +1959,10 @@ def _scrub_residual_harvested_in_tree(
     harvested_secrets: Collection[str],
     relay_hosts: Collection[str],
     redactions: List[RedactionEntry],
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    retained_private_umos: Collection[str] = (),
+    private_whitelist: Collection[str] = (),
+    platform_types: Optional[Mapping[str, str]] = None,
 ) -> Any:
     """Second lightweight pass guaranteeing zero self-collision of harvested secrets/relays."""
     if not harvested_secrets and not relay_hosts:
@@ -1498,6 +1976,10 @@ def _scrub_residual_harvested_in_tree(
                 harvested_secrets=harvested_secrets,
                 relay_hosts=relay_hosts,
                 redactions=redactions,
+                private_chat_policy=private_chat_policy,
+                retained_private_umos=retained_private_umos,
+                private_whitelist=private_whitelist,
+                platform_types=platform_types,
             )
             for k, v in node.items()
         }
@@ -1510,6 +1992,10 @@ def _scrub_residual_harvested_in_tree(
                 harvested_secrets=harvested_secrets,
                 relay_hosts=relay_hosts,
                 redactions=redactions,
+                private_chat_policy=private_chat_policy,
+                retained_private_umos=retained_private_umos,
+                private_whitelist=private_whitelist,
+                platform_types=platform_types,
             )
             for idx, elem in enumerate(node)
         ]
@@ -1518,6 +2004,10 @@ def _scrub_residual_harvested_in_tree(
             node,
             harvested_secrets=harvested_secrets,
             relay_hosts=relay_hosts,
+            private_chat_policy=private_chat_policy,
+            retained_private_umos=retained_private_umos,
+            private_whitelist=private_whitelist,
+            platform_types=platform_types,
         )
         if reasons and cleaned != node:
             _record_redaction(
@@ -1546,8 +2036,12 @@ def scrub_astrbot_main_config(
     known_secrets: Collection[str] = (),
     known_relay_hosts: Collection[str] = (),
     salt: str = "astrbot-deadman",
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    private_whitelist: Collection[str] = (),
+    retained_private_umos: Collection[str] = (),
 ) -> ConfigScrubResult:
     """Scrub AstrBot ``cmd_config.json`` or any multi-profile ``config/abconf_<uuid>.json``."""
+    policy = _normalize_private_policy(private_chat_policy)
     data: Dict[str, Any] = copy.deepcopy(dict(raw_config))
     redactions: List[RedactionEntry] = []
     harvested_secrets: Set[str] = set()
@@ -1565,7 +2059,7 @@ def scrub_astrbot_main_config(
     ptypes = dict(platform_types or {})
     excluded_norm = {p.strip().lower() for p in excluded_plugins if p and p.strip()}
 
-    # 1. Reset admins_id to AstrBot's safe default placeholder ["astrbot"].
+    # 1. Reset admins_id to AstrBot's safe default placeholder ["astrbot"] (ALWAYS strict!).
     if "admins_id" in data:
         raw_admins = data.get("admins_id")
         non_default = [
@@ -1583,7 +2077,7 @@ def scrub_astrbot_main_config(
             )
         data["admins_id"] = ["astrbot"]
 
-    # 2. Reset dashboard credentials & 2FA secrets cleanly for recipient onboarding.
+    # 2. Reset dashboard credentials & 2FA secrets cleanly for recipient onboarding (ALWAYS!).
     if isinstance(data.get("dashboard"), dict):
         dash = data["dashboard"]
         if dash.get("username") not in (None, "", "astrbot"):
@@ -1675,6 +2169,9 @@ def scrub_astrbot_main_config(
                     platform_types=ptypes,
                     salt=salt,
                     keep_non_whitelisted_anon=False,
+                    private_chat_policy=policy,
+                    private_whitelist=private_whitelist,
+                    retained_private_umos=retained_private_umos,
                 )
                 if changed:
                     ps[list_field] = filtered
@@ -1698,6 +2195,9 @@ def scrub_astrbot_main_config(
                 platform_types=ptypes,
                 salt=salt,
                 keep_non_whitelisted_anon=False,
+                private_chat_policy=policy,
+                private_whitelist=private_whitelist,
+                retained_private_umos=retained_private_umos,
             )
             if changed:
                 ar["whitelist"] = filtered
@@ -1766,6 +2266,9 @@ def scrub_astrbot_main_config(
         harvested_secrets=harvested_secrets,
         harvested_relay_hosts=harvested_relay_hosts,
         harvested_os_usernames=harvested_os_usernames,
+        private_chat_policy=policy,
+        private_whitelist=private_whitelist,
+        retained_private_umos=retained_private_umos,
     )
 
     # Restore safe placeholder admin ID after generic recursion (admins_id matches identity RE).
@@ -1793,6 +2296,10 @@ def scrub_astrbot_main_config(
             harvested_secrets=all_secrets,
             relay_hosts=all_relays,
             redactions=redactions,
+            private_chat_policy=policy,
+            retained_private_umos=retained_private_umos,
+            private_whitelist=private_whitelist,
+            platform_types=ptypes,
         )
 
     return ConfigScrubResult(
@@ -1819,13 +2326,18 @@ def scrub_plugin_config(
     known_secrets: Collection[str] = (),
     known_relay_hosts: Collection[str] = (),
     salt: str = "astrbot-deadman",
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    private_whitelist: Collection[str] = (),
+    retained_private_umos: Collection[str] = (),
 ) -> ConfigScrubResult:
     """Scrub a plugin's configuration JSON using schema + declarative rule + 3-layer engine."""
+    policy = _normalize_private_policy(private_chat_policy)
     data: Dict[str, Any] = copy.deepcopy(dict(raw_config))
     redactions: List[RedactionEntry] = []
     harvested_secrets: Set[str] = set()
     harvested_relay_hosts: Set[str] = set()
     harvested_os_usernames: Set[str] = set()
+    preserved_private_paths: Set[str] = set()
 
     plugin_schema_keys = (
         set(plugin_schema_secret_keys)
@@ -1851,7 +2363,7 @@ def scrub_plugin_config(
                 redactions=redactions,
                 harvested_secrets=harvested_secrets,
             )
-        for reset_path, reset_val in cfg_rule.reset_values.items():
+        for reset_path, reset_val in cfg_rule.effective_reset_values(policy).items():
             _apply_dotted_reset(
                 data,
                 reset_path,
@@ -1870,6 +2382,19 @@ def scrub_plugin_config(
                 salt=salt,
                 redactions=redactions,
             )
+        for priv_path in cfg_rule.filter_whitelist_private:
+            existed = _apply_dotted_private_filter(
+                data,
+                priv_path,
+                file_path=file_path,
+                private_chat_policy=policy,
+                private_whitelist=private_whitelist,
+                retained_private_umos=retained_private_umos,
+                platform_types=ptypes,
+                redactions=redactions,
+            )
+            if existed and policy != "strip_all":
+                preserved_private_paths.add(priv_path)
 
     # Apply full 3-layer recursive scrub (Layer 1 _conf_schema.json + Layer 2 + Layer 3).
     scrubbed = _scrub_generic_node(
@@ -1889,6 +2414,10 @@ def scrub_plugin_config(
         harvested_secrets=harvested_secrets,
         harvested_relay_hosts=harvested_relay_hosts,
         harvested_os_usernames=harvested_os_usernames,
+        private_chat_policy=policy,
+        private_whitelist=private_whitelist,
+        retained_private_umos=retained_private_umos,
+        preserved_private_paths=preserved_private_paths,
     )
 
     all_secrets = harvested_secrets | {
@@ -1908,6 +2437,10 @@ def scrub_plugin_config(
             harvested_secrets=all_secrets,
             relay_hosts=all_relays,
             redactions=redactions,
+            private_chat_policy=policy,
+            retained_private_umos=retained_private_umos,
+            private_whitelist=private_whitelist,
+            platform_types=ptypes,
         )
 
     return ConfigScrubResult(
@@ -1938,6 +2471,9 @@ def scrub_config_file(
     known_secrets: Collection[str] = (),
     known_relay_hosts: Collection[str] = (),
     salt: str = "astrbot-deadman",
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    private_whitelist: Collection[str] = (),
+    retained_private_umos: Collection[str] = (),
 ) -> ConfigScrubResult:
     """Read, scrub, and write a JSON configuration file cleanly."""
     raw_text = src_path.read_text(encoding="utf-8-sig")
@@ -1960,6 +2496,9 @@ def scrub_config_file(
             known_secrets=known_secrets,
             known_relay_hosts=known_relay_hosts,
             salt=salt,
+            private_chat_policy=private_chat_policy,
+            private_whitelist=private_whitelist,
+            retained_private_umos=retained_private_umos,
         )
     else:
         result = scrub_plugin_config(
@@ -1975,6 +2514,9 @@ def scrub_config_file(
             known_secrets=known_secrets,
             known_relay_hosts=known_relay_hosts,
             salt=salt,
+            private_chat_policy=private_chat_policy,
+            private_whitelist=private_whitelist,
+            retained_private_umos=retained_private_umos,
         )
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1988,6 +2530,7 @@ def scrub_config_file(
 __all__ = [
     "BENIGN_DOC_PLACEHOLDER_USERS",
     "BUILTIN_ASTRBOT_SCHEMA_SECRET_KEYS",
+    "CompiledTextScrubber",
     "ConfigScrubResult",
     "DEFAULT_OFFICIAL_API_HOSTS",
     "PLATFORM_AND_CREDENTIAL_EXACT_KEYS",

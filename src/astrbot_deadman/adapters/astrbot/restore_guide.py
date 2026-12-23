@@ -18,11 +18,15 @@ from astrbot_deadman.adapters.astrbot.auditor import (
     UNIVERSAL_SECRET_PATTERNS,
     mask_sensitive,
 )
+from astrbot_deadman.adapters.astrbot.umo import mask_private_id
 from astrbot_deadman.core.models import (
+    PRIVATE_CHAT_POLICIES,
     BuildResult,
     DiscoveredGroup,
     DiscoveredPlugin,
+    DiscoveredPrivateChat,
     DiscoverySummary,
+    PrivateChatPolicy,
     RedactionEntry,
     format_utc_datetime,
     utc_now,
@@ -582,12 +586,116 @@ def _render_redactions_section(
     return lines
 
 
+def _render_private_chat_policy_lines(
+    *,
+    lang: str,
+    private_chat_policy: PrivateChatPolicy,
+    retained_private_chats: Sequence[DiscoveredPrivateChat],
+    retained_private_chat_count: int,
+) -> List[str]:
+    """Render policy-accurate private-chat & WebChat retention summary (masked IDs only)."""
+    lines: List[str] = []
+    if lang == "zh":
+        if private_chat_policy == "strip_all":
+            lines.append("- **所有私聊与 WebChat 会话**：已彻底清除（`strip_all`）")
+            return lines
+        if private_chat_policy == "whitelist_only":
+            lines.append(
+                f"- **私聊与 WebChat 保留策略**：仅保留白名单私聊（`whitelist_only`），"
+                f"已保留 `{retained_private_chat_count}` 个会话"
+                "（未列入白名单的私聊及全部 API 密钥、凭据、管理员 ID 与本机路径仍已彻底脱敏清除；"
+                "二进制附件未打包）"
+            )
+            if retained_private_chats:
+                lines.extend(
+                    [
+                        "",
+                        "| 平台 | 脱敏会话标识 | 名称 | 类型 |",
+                        "| :--- | :--- | :--- | :--- |",
+                    ]
+                )
+                for chat in sorted(
+                    retained_private_chats,
+                    key=lambda c: (not c.is_owner, c.platform_id, c.masked_id or c.umo),
+                ):
+                    masked = chat.masked_id or mask_private_id(chat.session_id or chat.umo)
+                    label = chat.display_name or "-"
+                    kind = (
+                        "WebChat"
+                        if chat.is_webchat
+                        else ("主人私聊" if chat.is_owner else "私聊")
+                    )
+                    lines.append(
+                        f"| `{_escape_md_cell(chat.platform_id)}` "
+                        f"| `{_escape_md_cell(masked)}` "
+                        f"| {_escape_md_cell(label)} "
+                        f"| {kind} |"
+                    )
+            return lines
+        # keep_all
+        lines.append(
+            f"- **私聊与 WebChat 保留策略**：保留全部私聊与 WebChat 会话（`keep_all`），"
+            f"已保留 `{retained_private_chat_count}` 个会话"
+            "（所有 API 密钥、平台令牌、管理员凭据、Cookie 与本机路径仍已彻底脱敏清除；"
+            "二进制附件未打包）"
+        )
+        return lines
+
+    # English
+    if private_chat_policy == "strip_all":
+        lines.append("- **All Private DMs & WebChat Threads**: Completely purged (`strip_all`)")
+        return lines
+    if private_chat_policy == "whitelist_only":
+        lines.append(
+            f"- **Private DM & WebChat Policy**: Whitelist only (`whitelist_only`), "
+            f"retained `{retained_private_chat_count}` session(s) "
+            "(all non-whitelisted DMs plus all API keys, credentials, admin IDs, and OS home "
+            "paths remain strictly stripped; binary attachments are omitted)"
+        )
+        if retained_private_chats:
+            lines.extend(
+                [
+                    "",
+                    "| Platform | Masked Session ID | Display Name | Type |",
+                    "| :--- | :--- | :--- | :--- |",
+                ]
+            )
+            for chat in sorted(
+                retained_private_chats,
+                key=lambda c: (not c.is_owner, c.platform_id, c.masked_id or c.umo),
+            ):
+                masked = chat.masked_id or mask_private_id(chat.session_id or chat.umo)
+                label = chat.display_name or "-"
+                kind = (
+                    "WebChat"
+                    if chat.is_webchat
+                    else ("Owner DM" if chat.is_owner else "Private DM")
+                )
+                lines.append(
+                    f"| `{_escape_md_cell(chat.platform_id)}` "
+                    f"| `{_escape_md_cell(masked)}` "
+                    f"| {_escape_md_cell(label)} "
+                    f"| {kind} |"
+                )
+        return lines
+    lines.append(
+        f"- **Private DM & WebChat Policy**: Keep all private DMs & WebChat sessions "
+        f"(`keep_all`), retained `{retained_private_chat_count}` session(s) "
+        "(all API keys, platform tokens, admin credentials, cookies, and OS home paths "
+        "remain strictly stripped; binary attachments are omitted)"
+    )
+    return lines
+
+
 def _render_scope_section(
     *,
     sec_num: int,
     lang: str,
     discovery: Optional[DiscoverySummary],
     anonymized_group_count: Optional[int],
+    private_chat_policy: PrivateChatPolicy = "strip_all",
+    retained_private_chats: Sequence[DiscoveredPrivateChat] = (),
+    retained_private_chat_count: int = 0,
 ) -> List[str]:
     lines: List[str] = []
     plugins: List[DiscoveredPlugin] = list(discovery.plugins) if discovery else []
@@ -626,7 +734,12 @@ def _render_scope_section(
                     "- **非白名单群组（已匿名化或剔除，不列出原始群号与群名）**："
                     f"`{non_whitelisted_count}` 个"
                 ),
-                "- **所有私聊与 WebChat 会话**：已彻底清除",
+                *_render_private_chat_policy_lines(
+                    lang=lang,
+                    private_chat_policy=private_chat_policy,
+                    retained_private_chats=retained_private_chats,
+                    retained_private_chat_count=retained_private_chat_count,
+                ),
                 "",
             ]
         )
@@ -719,7 +832,12 @@ def _render_scope_section(
                     "- **Non-Whitelisted Groups (Anonymized / Omitted; raw IDs & names "
                     f"withheld)**: `{non_whitelisted_count}`"
                 ),
-                "- **All Private DMs & WebChat Threads**: Completely purged",
+                *_render_private_chat_policy_lines(
+                    lang=lang,
+                    private_chat_policy=private_chat_policy,
+                    retained_private_chats=retained_private_chats,
+                    retained_private_chat_count=retained_private_chat_count,
+                ),
                 "",
             ]
         )
@@ -897,9 +1015,46 @@ def generate_restore_guide(
     generated_at_utc: Optional[str] = None,
     archive_sha256: Optional[str] = None,
     anonymized_group_count: Optional[int] = None,
+    private_chat_policy: Optional[PrivateChatPolicy] = None,
+    retained_private_chats: Optional[Sequence[DiscoveredPrivateChat]] = None,
+    retained_private_chat_count: Optional[int] = None,
 ) -> str:
     """Generate a practical ``RESTORE-GUIDE.md`` in ``zh`` or ``en`` with bilingual header."""
     lang = _normalize_language(language)
+
+    raw_policy = (
+        private_chat_policy
+        if private_chat_policy is not None
+        else (
+            str(build_result.stats.get("private_chat_policy") or "strip_all")
+            if build_result is not None
+            else "strip_all"
+        )
+    )
+    eff_private_policy: PrivateChatPolicy = (
+        raw_policy if raw_policy in PRIVATE_CHAT_POLICIES else "strip_all"  # type: ignore[assignment]
+    )
+    if retained_private_chats is not None:
+        eff_retained_chats: List[DiscoveredPrivateChat] = list(retained_private_chats)
+    elif discovery is not None and eff_private_policy == "whitelist_only":
+        eff_retained_chats = [c for c in discovery.private_chats if c.whitelisted]
+    elif discovery is not None and eff_private_policy == "keep_all":
+        eff_retained_chats = list(discovery.private_chats)
+    else:
+        eff_retained_chats = []
+
+    if eff_private_policy == "strip_all":
+        eff_retained_count = 0
+    elif retained_private_chat_count is not None:
+        eff_retained_count = int(retained_private_chat_count)
+    elif build_result is not None and "retained_private_chat_count" in build_result.stats:
+        eff_retained_count = int(build_result.stats["retained_private_chat_count"])
+    elif eff_retained_chats:
+        eff_retained_count = len(eff_retained_chats)
+    elif discovery is not None and eff_private_policy == "keep_all":
+        eff_retained_count = int(discovery.private_chat_count)
+    else:
+        eff_retained_count = 0
 
     eff_redactions: Sequence[RedactionEntry] = (
         redactions
@@ -988,25 +1143,33 @@ def generate_restore_guide(
         "",
     ]
     if lang == "zh":
-        lines.extend(
-            [
-                (
-                    "> 本文档由 `astrbot-deadman` 自动生成，已通过独立零泄漏审计，"
-                    "不含任何原始密钥或隐私数据。"
-                ),
-                "",
-            ]
-        )
+        if eff_private_policy == "strip_all":
+            header_note = (
+                "> 本文档由 `astrbot-deadman` 自动生成，已通过独立零泄漏审计，"
+                "不含任何原始密钥或隐私数据。"
+            )
+        else:
+            header_note = (
+                "> 本文档由 `astrbot-deadman` 自动生成，已通过独立零泄漏审计，"
+                "所有 API 密钥、凭据、管理员配置与本机路径均已脱敏清除"
+                f"（私聊策略：`{eff_private_policy}`，"
+                f"已按用户设置保留 `{eff_retained_count}` 个私聊会话）。"
+            )
+        lines.extend([header_note, ""])
     else:
-        lines.extend(
-            [
-                (
-                    "> Auto-generated by `astrbot-deadman`. Verified by an independent "
-                    "zero-leak audit; contains zero raw credentials or private user data."
-                ),
-                "",
-            ]
-        )
+        if eff_private_policy == "strip_all":
+            header_note = (
+                "> Auto-generated by `astrbot-deadman`. Verified by an independent "
+                "zero-leak audit; contains zero raw credentials or private user data."
+            )
+        else:
+            header_note = (
+                "> Auto-generated by `astrbot-deadman`. Verified by an independent "
+                "zero-leak audit; all API keys, credentials, admin IDs, and OS home paths "
+                f"remain strictly stripped (private chat policy: `{eff_private_policy}`, "
+                f"retained `{eff_retained_count}` session(s) per user setting)."
+            )
+        lines.extend([header_note, ""])
 
     sec = 1
     lines.extend(
@@ -1068,6 +1231,9 @@ def generate_restore_guide(
             lang=lang,
             discovery=discovery,
             anonymized_group_count=anonymized_group_count,
+            private_chat_policy=eff_private_policy,
+            retained_private_chats=eff_retained_chats,
+            retained_private_chat_count=eff_retained_count,
         )
     )
 

@@ -23,6 +23,7 @@ NotifyKind = Literal[
 NotifySeverity = Literal["info", "warning", "critical"]
 PopupOutcome = Literal["cancel", "snooze", "timeout", "dry_run", "error"]
 PluginPolicy = Literal["rule", "holdback", "generic_scrub", "exclude"]
+PrivateChatPolicy = Literal["strip_all", "whitelist_only", "keep_all"]
 
 PAT_EXPIRY_STAGES: Tuple[str, ...] = ("ok", "30d", "7d", "1d", "expired", "unknown")
 NOTIFY_KINDS: Tuple[str, ...] = (
@@ -35,6 +36,7 @@ NOTIFY_KINDS: Tuple[str, ...] = (
 )
 POPUP_OUTCOMES: Tuple[str, ...] = ("cancel", "snooze", "timeout", "dry_run", "error")
 PLUGIN_POLICIES: Tuple[str, ...] = ("rule", "holdback", "generic_scrub", "exclude")
+PRIVATE_CHAT_POLICIES: Tuple[str, ...] = ("strip_all", "whitelist_only", "keep_all")
 
 
 def utc_now() -> datetime:
@@ -578,8 +580,28 @@ class DiscoveredPlugin:
     matched_rule: Optional[str] = None
     recommended_policy: PluginPolicy = "holdback"
     effective_policy: PluginPolicy = "holdback"
+    display_name_en: str = ""
+    description: str = ""
+    author: str = ""
+    version: str = ""
+    i18n: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    is_orphan_data: bool = False
+    data_summary: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        i18n_copy = {
+            str(lang): {str(k): str(v) for k, v in fields_map.items()}
+            for lang, fields_map in self.i18n.items()
+            if isinstance(fields_map, Mapping)
+        }
+        summary_copy: Optional[Dict[str, Any]] = None
+        if isinstance(self.data_summary, Mapping):
+            summary_copy = dict(self.data_summary)
+            if isinstance(summary_copy.get("top_files"), list):
+                summary_copy["top_files"] = [
+                    dict(item) if isinstance(item, Mapping) else item
+                    for item in summary_copy["top_files"]
+                ]
         return {
             "plugin_id": self.plugin_id,
             "display_name": self.display_name,
@@ -590,6 +612,13 @@ class DiscoveredPlugin:
             "matched_rule": self.matched_rule,
             "recommended_policy": self.recommended_policy,
             "effective_policy": self.effective_policy,
+            "display_name_en": self.display_name_en,
+            "description": self.description,
+            "author": self.author,
+            "version": self.version,
+            "i18n": i18n_copy,
+            "is_orphan_data": self.is_orphan_data,
+            "data_summary": summary_copy,
         }
 
     @classmethod
@@ -600,6 +629,23 @@ class DiscoveredPlugin:
             rec = "holdback"
         if eff not in PLUGIN_POLICIES:
             eff = rec
+        raw_i18n = data.get("i18n")
+        i18n_clean: Dict[str, Dict[str, str]] = {}
+        if isinstance(raw_i18n, Mapping):
+            for lang, entry in raw_i18n.items():
+                if isinstance(entry, Mapping):
+                    i18n_clean[str(lang)] = {
+                        str(k): str(v) for k, v in entry.items() if v is not None
+                    }
+        raw_summary = data.get("data_summary")
+        summary_clean: Optional[Dict[str, Any]] = None
+        if isinstance(raw_summary, Mapping):
+            summary_clean = dict(raw_summary)
+            if isinstance(summary_clean.get("top_files"), list):
+                summary_clean["top_files"] = [
+                    dict(item) if isinstance(item, Mapping) else item
+                    for item in summary_clean["top_files"]
+                ]
         return cls(
             plugin_id=str(data.get("plugin_id", "")),
             display_name=str(data.get("display_name", "")),
@@ -610,6 +656,13 @@ class DiscoveredPlugin:
             matched_rule=(str(data["matched_rule"]) if data.get("matched_rule") else None),
             recommended_policy=rec,  # type: ignore[arg-type]
             effective_policy=eff,  # type: ignore[arg-type]
+            display_name_en=str(data.get("display_name_en", "")),
+            description=str(data.get("description", "")),
+            author=str(data.get("author", "")),
+            version=str(data.get("version", "")),
+            i18n=i18n_clean,
+            is_orphan_data=bool(data.get("is_orphan_data", False)),
+            data_summary=summary_clean,
         )
 
 
@@ -622,6 +675,8 @@ class DiscoveredGroup:
     display_name: str = ""
     message_count: int = 0
     whitelisted: bool = False
+    platform_enabled: bool = True
+    is_inactive: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -630,6 +685,8 @@ class DiscoveredGroup:
             "display_name": self.display_name,
             "message_count": self.message_count,
             "whitelisted": self.whitelisted,
+            "platform_enabled": self.platform_enabled,
+            "is_inactive": self.is_inactive,
         }
 
     @classmethod
@@ -639,6 +696,56 @@ class DiscoveredGroup:
             group_id=str(data.get("group_id", "")),
             display_name=str(data.get("display_name", "")),
             message_count=int(data.get("message_count", 0)),
+            whitelisted=bool(data.get("whitelisted", False)),
+            platform_enabled=bool(data.get("platform_enabled", True)),
+            is_inactive=bool(data.get("is_inactive", False)),
+        )
+
+
+@dataclass
+class DiscoveredPrivateChat:
+    """Private / DM / WebChat session inventory entry discovered by an ArchiveAdapter."""
+
+    umo: str
+    platform_id: str
+    platform_type: str = ""
+    session_id: str = ""
+    masked_id: str = ""
+    display_name: str = ""
+    message_count: int = 0
+    conversation_count: int = 0
+    is_owner: bool = False
+    is_webchat: bool = False
+    whitelisted: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "umo": self.umo,
+            "platform_id": self.platform_id,
+            "platform_type": self.platform_type,
+            "session_id": self.session_id,
+            "masked_id": self.masked_id,
+            "display_name": self.display_name,
+            "message_count": self.message_count,
+            "conversation_count": self.conversation_count,
+            "is_owner": self.is_owner,
+            "is_webchat": self.is_webchat,
+            "whitelisted": self.whitelisted,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DiscoveredPrivateChat:
+        return cls(
+            umo=str(data.get("umo", "")),
+            platform_id=str(data.get("platform_id", "")),
+            platform_type=str(data.get("platform_type", "")),
+            session_id=str(data.get("session_id", "")),
+            masked_id=str(data.get("masked_id", "")),
+            display_name=str(data.get("display_name", "")),
+            message_count=int(data.get("message_count", 0)),
+            conversation_count=int(data.get("conversation_count", 0)),
+            is_owner=bool(data.get("is_owner", False)),
+            is_webchat=bool(data.get("is_webchat", False)),
             whitelisted=bool(data.get("whitelisted", False)),
         )
 
@@ -656,6 +763,8 @@ class DiscoverySummary:
     estimated_size_bytes: int = 0
     warnings: List[str] = field(default_factory=list)
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
+    private_chat_count: int = 0
+    private_chats: List[DiscoveredPrivateChat] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -668,10 +777,18 @@ class DiscoverySummary:
             "estimated_size_bytes": self.estimated_size_bytes,
             "warnings": list(self.warnings),
             "raw_metadata": dict(self.raw_metadata),
+            "private_chat_count": self.private_chat_count,
+            "private_chats": [c.to_dict() for c in self.private_chats],
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DiscoverySummary:
+        priv_chats = [
+            DiscoveredPrivateChat.from_dict(c)
+            for c in (data.get("private_chats") or [])
+            if isinstance(c, Mapping)
+        ]
+        priv_count = int(data.get("private_chat_count", len(priv_chats)))
         return cls(
             adapter_id=str(data.get("adapter_id", "")),
             source_dir=str(data.get("source_dir", "")),
@@ -692,6 +809,8 @@ class DiscoverySummary:
             estimated_size_bytes=int(data.get("estimated_size_bytes", 0)),
             warnings=[str(w) for w in (data.get("warnings") or [])],
             raw_metadata=dict(data.get("raw_metadata") or {}),
+            private_chat_count=priv_count,
+            private_chats=priv_chats,
         )
 
 
@@ -764,6 +883,8 @@ class AuditReport:
     archive_sha256: str = ""
     created_at_utc: Optional[str] = None
     encrypted: bool = False
+    private_chat_policy: str = "strip_all"
+    retained_private_chat_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -775,10 +896,15 @@ class AuditReport:
             "archive_sha256": self.archive_sha256,
             "created_at_utc": self.created_at_utc,
             "encrypted": self.encrypted,
+            "private_chat_policy": self.private_chat_policy,
+            "retained_private_chat_count": self.retained_private_chat_count,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> AuditReport:
+        policy = str(data.get("private_chat_policy", "strip_all")).strip() or "strip_all"
+        if policy not in PRIVATE_CHAT_POLICIES:
+            policy = "strip_all"
         return cls(
             passed=bool(data.get("passed", False)),
             total_hits=int(data.get("total_hits", 0)),
@@ -792,6 +918,8 @@ class AuditReport:
             archive_sha256=str(data.get("archive_sha256", "")),
             created_at_utc=_coerce_utc_str(data.get("created_at_utc")),
             encrypted=bool(data.get("encrypted", False)),
+            private_chat_policy=policy,
+            retained_private_chat_count=int(data.get("retained_private_chat_count", 0)),
         )
 
 
@@ -880,6 +1008,7 @@ __all__ = [
     "CloudState",
     "DiscoveredGroup",
     "DiscoveredPlugin",
+    "DiscoveredPrivateChat",
     "DiscoverySummary",
     "HeartbeatState",
     "LocalRuntimeState",
@@ -890,10 +1019,12 @@ __all__ = [
     "PAT_EXPIRY_STAGES",
     "PLUGIN_POLICIES",
     "POPUP_OUTCOMES",
+    "PRIVATE_CHAT_POLICIES",
     "PatExpiryInfo",
     "PatExpiryStage",
     "PluginPolicy",
     "PopupOutcome",
+    "PrivateChatPolicy",
     "RedactionEntry",
     "ReleaseSyncResult",
     "RemoteRepoSnapshot",

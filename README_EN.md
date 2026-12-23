@@ -32,7 +32,7 @@ Honest boundaries matter more than feature checklists. Review this table before 
 | ✅ Great Fit | ❌ NOT Designed For |
 | :--- | :--- |
 | Preserving an **AstrBot** community bot's group memories, personas, plugin configurations, and restore documentation for trusted friends or successors | **Serving as a legally binding will, estate plan, or fiduciary service** (zero legal standing; see [DISCLAIMER.md](DISCLAIMER.md)) |
-| Protecting any local folder (notes, creative projects, operational runbooks) with 48h pre-warnings, 72h failover, and optional AEAD encryption without paying for a VPS | **Storing raw unencrypted private DMs, password vaults, banking credentials, or seed phrases** (use a dedicated password manager's emergency access feature) |
+| Protecting any local folder (notes, creative projects, operational runbooks) with 48h pre-warnings, 72h failover, and optional AEAD encryption without paying for a VPS | **Publishing raw plaintext password vaults, banking credentials, seed phrases, or unencrypted sensitive DMs** (use a dedicated password manager for credentials; if opting in to keep private chats, pair with `ADME1` AEAD encryption) |
 | Desktops that are frequently powered off, or headless Linux / NAS / Docker hosts that need **GitHub Private Vault + Actions** failover | **Redacting PII embedded inside binary media** such as text inside screenshots, photo EXIF metadata, or voiceprints in audio clips (auditors inspect text, JSON, and SQLite—not pixels or audio) |
 | Remote veto / pause / resume from **GitHub Mobile App** during travel or holidays without touching your computer | **Sub-minute trigger precision** (GitHub Actions `cron` triggers are best-effort and may queue for 5–45+ minutes under platform load) |
 
@@ -41,15 +41,16 @@ Honest boundaries matter more than feature checklists. Review this table before 
 ## Key Capabilities
 
 - **Zero-Server Dual-Failover Architecture**: Local daemon/scheduler (`Task Scheduler` / `systemd --user` / `crontab` / `launchd` / Docker `daemon`) paired with a GitHub Private Vault Actions watchdog. Repositories stay `PRIVATE` until trigger conditions are met; if your machine is powered off, the cloud watchdog takes over seamlessly and locks `trigger_locked` post-release to prevent accidental overwrites.
-- **AstrBot 18-Platform Universal Sanitizer & 4-Tier Unknown-Plugin Safety**: Parses Unified Message Origins strictly with `split(":", 2)` across all 18 built-in platforms (preserving Telegram `#` topics, WebChat `!`, Lark/Misskey `%`, WeChat `@`, DingTalk `+/=`, Matrix `:`, and `unique_session=True` compound IDs). Applies 3-layer automatic secret redaction (`CONFIG_METADATA_2` + plugin `_conf_schema.json` + high-entropy token regexes) and defaults every unknown plugin to `holdback`.
-- **Independent 7-Gate Zero-Leak Audit**: Every built archive passes 7 hard-fail black-box gates (manifest SHA-256 integrity, forbidden paths & runtime DBs, owner/private identity scan, credentials & relay hosts, SQLite `PRAGMA secure_delete=ON` / `VACUUM` freelist & FTS5 check, OS home paths & custom denylist, main DB chain invariants). **Any single hit (`total_hits > 0`) deletes build artifacts and blocks upload.**
+- **AstrBot 18-Platform Universal Sanitizer + 3-Mode Private Chat Policy + 4-Tier Plugin Manager**: Parses Unified Message Origins strictly with `split(":", 2)` across all 18 built-in platforms (including AstrBot 4.30+ canonical UMO group deduplication, collapsed disabled-platform sessions, and Telegram `#`, WebChat `!`, Lark/Misskey `%`, WeChat `@`, DingTalk `+/=`, Matrix `:`, and `unique_session=True` compound IDs). Private chats default to **`strip_all` (zero private chats)**, with optional **`whitelist_only`** (selected DMs only—stranger DMs remain hard-blocked by Audit Gates 3/5/7) or **`keep_all`**—while API keys, tokens, relay hosts, `admins_id`, cookies, OS paths, and custom denylist terms **ALWAYS remain 100% scrubbed**.
+- **Smart Plugin Metadata & 4-Tier Disposition**: Automatically extracts localized Chinese/i18n plugin titles and descriptions (`metadata.yaml` + `.astrbot-plugin/i18n/`), detects uninstalled **`Leftover` (`is_orphan_data`)** `plugin_data/` directories, and provides 1-click presets, multi-select batch actions, an expandable `plugin_data/` file drawer, and rich hover tooltips; unknown plugins default safely to **`Plugin Only · No Data` (`holdback`)**.
+- **Independent 7-Gate Zero-Leak Audit & ~3.6× Faster SQLite Scrubbing**: Every built archive passes 7 hard-fail black-box gates (manifest SHA-256 integrity, forbidden paths & runtime DBs, policy-scoped owner/private identity verification, credentials & relay hosts, SQLite `PRAGMA secure_delete=ON` / `VACUUM` freelist & FTS5 check, OS home paths & custom denylist, main DB chain & security-table invariants), backed by an optimized batched SQLite scrubbing engine (**~3.6× faster** on large AstrBot databases). **Any single hit (`total_hits > 0`) deletes build artifacts and blocks upload.**
 - **Generic Folder Adapter (`folder`)**: Package any arbitrary directory with `.deadmanignore`, strict anti-symlink/junction escape enforcement, read-only snapshots of live WAL SQLite databases, `scan_only` vs `scrub_and_audit` modes, and ZIP64 splitting.
 - **Optional AEAD Encrypted Vault Mode (v1.0 Opt-In, Default OFF)**: Keep public community restores frictionless by default, or opt in to `ADME1` streaming authenticated encryption (`AES-256-GCM` + `scrypt`) for sensitive vaults—automatically bundling a zero-dependency offline decryptor (`decrypt_archive.py`).
 - **Cloud 48h Offline Pre-Warning & Trusted Contacts Post-Release Notice**: Even when your PC is powered off, GitHub Actions still dispatches 48h offline alerts to your channels; after public handover, it automatically notifies configured trusted contacts with the release URL and restore instructions.
 - **AstrBot Owner Chat Auto-Keepalive**: Ideal for headless servers without keyboard/mouse input—inspects AstrBot SQLite databases read-only (`mode=ro`) for genuine owner-initiated turns (`turn.started` with `trigger.kind IN ('agent', 'im_wake')`), **strictly excluding bot `cron` and `subagent` jobs** to prevent false liveness.
 - **10-Platform Zero-Dependency Webhook Hub**: Pure Python stdlib notifications for **Telegram, Discord, Bark, ServerChan, PushPlus, Feishu/Lark, DingTalk, WeCom, ntfy, and Generic JSON**, alongside AstrBot OpenAPI, desktop toasts, and SMTP email—each individually testable in the Web UI.
 - **PAT Expiration Monitor & 60-Day Actions Anti-Disable Watchdog**: Reads GitHub's `github-authentication-token-expiration` header locally and in the cloud for staged `30d / 7d / 1d / expired` alerts. Every ≥45 days without repo commits, the cloud watchdog pings an isolated `state/cloud_state.json` to prevent GitHub's 60-day scheduled workflow auto-disable **without ever touching `last_alive_utc`**.
-- **Bilingual Black-Box Web Console + 4-Step Wizard + Demo Mode**: Precision hardware-inspired dark/light UI (`中文 / EN`), physical flip-up safety cover interlock, live SSE build logs, per-plugin 4-tier selector, and zero-side-effect `astrbot-deadman demo` sandbox.
+- **Modular Bilingual Black-Box Web Console + 4-Step Wizard + Demo Mode**: Zero-build native ES-module frontend (zero external CDNs), precision hardware-inspired Dark/Light themes (`中文 / EN` instant toggle), a **unified Scope Picker shared between Wizard Step 1 and the Rules tab**, a **Sticky Floating Save Bar** with dirty-section chips & `Ctrl+S`, a **balanced 3+4 7-Gate Audit Matrix**, an **animated interactive Architecture diagram**, physical flip-up safety cover interlock, live SSE build logs, and zero-side-effect `astrbot-deadman demo` sandbox.
 
 ---
 
@@ -105,7 +106,7 @@ astrbot-deadman console
 ```
 
 Follow the **4-Step Onboarding Wizard** on first launch:
-1. **Data & Privacy Scope**: Auto-discover AstrBot `data/` (or switch to Generic Folder), choose whitelisted groups, and review the 4-tier disposition for every detected plugin.
+1. **Data & Privacy Scope**: Auto-discover AstrBot `data/` (or switch to Generic Folder), use the unified Scope Picker (identical across Wizard Step 1 and Rules) to select whitelisted groups, confirm your 3-mode private chat policy (default: strip all), and review every plugin's 4-tier disposition with localized metadata, 1-click presets, and the expandable `plugin_data/` file drawer.
 2. **Private Vault & Token**: Create a **private** GitHub repository `<your-username>/<your-private-vault>`, paste a single-repo Fine-Grained PAT, choose your cloud polling cadence (default `3h ≈ 240 min/mo`), and click **One-Click Initialize Private Repo**.
 3. **First Dry-Run Build & 7/7 Audit**: Watch live SSE logs verify sanitization, 7/7 zero-leak gates, and restore integrity.
 4. **Rehearse & Schedule**: Preview the 5-minute confirmation dialog, send test notifications, and install Task Scheduler jobs (`astrbot-deadman tasks install`). The switch stays safely in **DRILL** mode until you intentionally flip the crimson safety cover to **ARMED**.
@@ -175,16 +176,28 @@ docker compose ps
 
 ---
 
-## 4-Tier Third-Party Plugin Disposition Policy
+## 3-Mode Private Chat Policy & 4-Tier Plugin Disposition
 
-Because third-party AstrBot plugins store arbitrary schemas in `plugin_data/`, `astrbot-deadman` enforces a strict per-plugin **4-tier safety model**:
+### 3-Mode Private Chat Policy (Safest Default)
 
-| Tier | Policy Value | Plugin Code | Plugin Config | `plugin_data/` | Intended Use |
+Regardless of which private chat policy you choose, **API keys, bot tokens, private relay hosts, `admins_id` (always reset to `["astrbot"]`), cookies, security tables (`api_keys`, `attachments`, `interactive_views`), OS home paths, and `custom_denylist` terms ALWAYS remain 100% scrubbed**:
+
+| Mode | Config Value | Retained Scope | Audit Gates 3 / 5 / 7 Guarantee | Recommended Use |
+| :--- | :--- | :--- | :--- | :--- |
+| **Strip All Private Chats**<br>*(Default)* | `strip_all` | Whitelisted group chats & bot persona only; zero IM DMs or WebChat threads | Hard-fails on any owner/private residue across text, SQLite rows, FTS5, and raw freelist pages | Public community handover (safest default) |
+| **Keep Selected Private Chats** | `whitelist_only` | Only explicitly whitelisted DMs and their matching plugin memories | Permits selected sessions only; **all non-whitelisted / stranger DMs remain hard-blocked by Gates 3, 5 & 7** | Selective personal continuity (pair with AEAD encryption) |
+| **Keep All Private Chats** | `keep_all` | All IM DMs, WebChat threads, and private plugin memories | Records retained count explicitly in audit report while strictly scrubbing secrets, paths, `admins_id`, and security tables | Full personal archive for trusted passphrase holders (strongly pair with AEAD encryption) |
+
+### 4-Tier Third-Party Plugin Disposition & Smart Manager
+
+Because third-party AstrBot plugins store arbitrary schemas in `plugin_data/`, the Web Console automatically extracts localized Chinese/i18n plugin titles and descriptions (`metadata.yaml` + `.astrbot-plugin/i18n/`), flags uninstalled **`Leftover` (`is_orphan_data`)** data directories, and provides **1-click presets** (*Recommended Defaults*, *Exclude Leftovers*, *Set Unknown → Plugin Only*), multi-select **batch actions**, an expandable **`plugin_data/` file drawer**, and per-tier **hover tooltips**:
+
+| Tier | Policy Value (UI Label) | Plugin Code | Plugin Config | `plugin_data/` | Intended Use |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| **Tier 1** | `rule` | Cleaned (strips runtime DBs/logs/cookies) | 3-layer redacted | **Precisely sanitized via declarative JSON rule** | Plugins matched by built-in or user-supplied `plugin_rules/<id>.json` (6 generic rules ship out of the box) |
-| **Tier 2** | `holdback`<br>*(Safe Default)* | Cleaned | 3-layer redacted | **Withheld** (omitted from archive; noted in `RESTORE-GUIDE.md`) | **Default for every unknown third-party plugin.** Keeps plugin installable while eliminating unvetted data leaks |
-| **Tier 3** | `generic_scrub` | Cleaned | 3-layer redacted | **Explicit opt-in recursive scrubbing** | Scrubs JSON/text/SQLite (drops private UMOs & owner IDs, anonymizes group IDs, runs `PRAGMA secure_delete=ON` + FTS5 rebuild + `VACUUM`), then verified by all 7 audit gates |
-| **Tier 4** | `exclude` | **Excluded** | **Excluded** | **Excluded** | Strictly private or sensitive plugins; completely omitted from archive and main DB references |
+| **Tier 1** | `rule`<br>*Rule Sanitize* | Cleaned (strips runtime DBs/logs/cookies) | 3-layer redacted | **Precisely sanitized via declarative JSON rule** | Plugins matched by built-in or user-supplied `plugin_rules/<id>.json` (6 generic policy-aware rules ship out of the box) |
+| **Tier 2** | `holdback`<br>*Plugin Only · No Data (Default)* | Cleaned | 3-layer redacted | **Skipped** (omitted from archive; noted in `RESTORE-GUIDE.md`) | **Default for every unknown third-party plugin.** Keeps plugin installable while eliminating unvetted data leaks |
+| **Tier 3** | `generic_scrub`<br>*Generic Scrub* | Cleaned | 3-layer redacted | **Explicit opt-in recursive scrubbing** | Scrubs JSON/text/SQLite (enforces private chat policy, anonymizes group IDs, runs `PRAGMA secure_delete=ON` + FTS5 rebuild + `VACUUM`), verified by all 7 audit gates |
+| **Tier 4** | `exclude`<br>*Exclude* | **Excluded** | **Excluded** | **Excluded** | Uninstalled leftovers, strictly private, or sensitive plugins; zero residue enforced by Audit Gate 2 |
 
 Want to contribute an exact `rule` for a community AstrBot plugin? You only need a ~20-line JSON file—no Python required. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -207,7 +220,7 @@ Your private GitHub repository `<your-username>/<your-private-vault>` holds both
 <details>
 <summary><strong>3. Could an obscure third-party AstrBot plugin leak private DMs or cookies?</strong></summary>
 
-Not by default. Any plugin without a declarative rule defaults to **`holdback`**—its `plugin_data/` is excluded while its code directory is stripped of runtime `.db`/`.sqlite*`/`.env*`/`*cookie*`/`.log` files and its config passes 3-layer redaction. Even if you explicitly opt a plugin into `generic_scrub`, the resulting archive must pass all **7/7 independent zero-leak audit gates** (including raw binary SQLite freelist scanning) before upload is allowed.
+Not by default. Any plugin without a declarative rule defaults to **`Plugin Only · No Data` (`holdback`)**—its `plugin_data/` is skipped while its code directory is stripped of runtime `.db`/`.sqlite*`/`.env*`/`*cookie*`/`.log` files and its config passes 3-layer redaction. You can also expand any plugin's `plugin_data/` file drawer directly in the Web Console or use the *Exclude Leftovers* preset to remove uninstalled orphan directories. Even if you explicitly opt a plugin into `Generic Scrub` (`generic_scrub`), the resulting archive must pass all **7/7 independent zero-leak audit gates** (including raw binary SQLite freelist scanning) before upload is allowed.
 </details>
 
 <details>
@@ -240,6 +253,7 @@ The passphrase is prompted interactively (never passed on the CLI) and full SHA-
 - **Threat Model, 7-Gate Audit & `ADME1` Encryption Spec**: [SECURITY.md](SECURITY.md)
 - **Legal Disclaimer & Rehearsal-First Guidance**: [DISCLAIMER.md](DISCLAIMER.md)
 - **Contribute a 20-Line Plugin Rule & Local Dev Guide**: [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Third-Party Open-Source Notices**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## License
 

@@ -34,6 +34,10 @@ datas = [
     (str(PKG_DIR / "adapters" / "astrbot" / "plugin_rules" / "*.json"), "adapters/astrbot/plugin_rules"),
     (str(PKG_DIR / "crypto" / "standalone_decrypt.py"), "crypto"),
 ]
+for _notice_name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+    _notice_path = REPO_ROOT / _notice_name
+    if _notice_path.is_file():
+        datas.append((str(_notice_path), "."))
 binaries = []
 hiddenimports = sorted(
     set(

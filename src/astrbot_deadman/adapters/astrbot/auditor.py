@@ -62,9 +62,18 @@ from typing import (
 )
 from urllib.parse import urlparse
 
+from astrbot_deadman.adapters.astrbot.umo import (
+    extract_sender_id_from_umo,
+    extract_webchat_cid,
+    is_private_umo,
+    is_private_whitelisted,
+    parse_umo,
+)
 from astrbot_deadman.core.models import (
+    PRIVATE_CHAT_POLICIES,
     AuditGateResult,
     AuditReport,
+    PrivateChatPolicy,
     format_utc_datetime,
     utc_now,
 )
@@ -174,12 +183,14 @@ SPLIT_PART_RE = re.compile(r"^(?P<base>.+)\.part(?P<num>\d+)$", re.IGNORECASE)
 
 # Universal private UMO patterns (all 18 AstrBot platforms + custom platforms).
 # Bounded lookbehind + length caps eliminate O(L^2) quadratic ReDoS on long strings.
+# Excludes backslash (JSON escapes \" / \n), brackets, and CJK/fullwidth punctuation.
 _PRIVATE_UMO_INLINE_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,64}:(?:FriendMessage|OtherMessage):"
-    r"[^\s\"'<>`,;)\]}>]{1,256}"
+    r"[^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef]{1,256}"
 )
 _PRIVATE_WEBCHAT_UMO_RE = re.compile(
-    r"(?i)webchat![^\s\"'<>`,;)\]}>!]{1,128}![^\s\"'<>`,;)\]}>]{1,256}"
+    r"(?i)webchat![^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef!]{1,128}"
+    r"![^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef]{1,256}"
 )
 
 STRICT_PRIVATE_UMO_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -194,7 +205,10 @@ DATA_PRIVATE_UMO_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "private_umo_webchat_marker",
-        re.compile(r"(?i)(?<![A-Za-z0-9_])webchat![^\s\"'<>`,;)\]}>]{1,256}"),
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])webchat!"
+            r"[^\s\"'<>`,;()\[\]{}\\\u3000-\u303f\uff00-\uffef]{1,256}"
+        ),
     ),
     (
         "private_json_chat_record",
@@ -427,6 +441,118 @@ _RAW_WEBHOOK_KEY_BYTES_RE = re.compile(
 )
 _RAW_TG_TOKEN_PREFILTER_RE = re.compile(rb"[0-9]{8,10}:[A-Za-z0-9_-]{35}")
 _RAW_WEBCHAT_MARKERS: Tuple[bytes, ...] = (b"webchat!", b"WEBCHAT!", b"WebChat!")
+_RAW_UMO_CONT_BYTES: FrozenSet[int] = frozenset(
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_.-"
+)
+_SQLITE_SERIAL_FIXED_LENS: Tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 8, 0, 0)
+
+
+def _encode_sqlite_varint(value: int) -> bytes:
+    """Encode a non-negative integer in SQLite's big-endian 7-bit varint format."""
+    if value < 0x80:
+        return bytes((value,))
+    chunks: List[int] = [value & 0x7F]
+    value >>= 7
+    while value > 0:
+        chunks.append((value & 0x7F) | 0x80)
+        value >>= 7
+    chunks.reverse()
+    return bytes(chunks)
+
+
+def _read_sqlite_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+    """Decode one SQLite big-endian 7-bit varint (up to 9 bytes) at ``pos``."""
+    buf_len = len(buf)
+    if pos < 0 or pos >= buf_len:
+        return -1, pos
+    val = 0
+    for idx in range(8):
+        cur = pos + idx
+        if cur >= buf_len:
+            return -1, pos
+        byte = buf[cur]
+        val = (val << 7) | (byte & 0x7F)
+        if not (byte & 0x80):
+            return val, cur + 1
+    if pos + 8 >= buf_len:
+        return -1, pos
+    val = (val << 8) | buf[pos + 8]
+    return val, pos + 9
+
+
+def _matches_sqlite_record_at(
+    buf: bytes,
+    rec_start: int,
+    u_start: int,
+    u_end: int,
+    *,
+    allow_umo_prefix: bool = False,
+) -> bool:
+    """Return True iff ``buf[rec_start:]`` is a valid SQLite cell whose column ends at ``u_end``.
+
+    Verifies BOTH:
+    1. A valid record header ``[hdr_len, serial_types...]`` containing a TEXT/BLOB column
+       that terminates at exact byte offset ``u_end`` (either spanning the full column
+       ``val_pos == u_start`` or ending cleanly as a suffix after a non-identifier byte
+       such as ``' '`` or ``':'``, e.g. ``"私聊 <umo>"`` or ``webchat:FriendMessage:...``).
+    2. An exact SQLite cell prefix immediately preceding ``rec_start`` whose ``payload_size``
+       varint (or ``[payload_size][rowid]`` for table leaf cells) equals
+       ``hdr_len + sum(column_lengths)``.
+    """
+    hdr_len, hp = _read_sqlite_varint(buf, rec_start)
+    if hdr_len < 2 or hdr_len > 256:
+        return False
+    hdr_end = rec_start + hdr_len
+    if hdr_end > u_start or hdr_end > len(buf):
+        return False
+
+    val_pos = hdr_end
+    matched = False
+    total_payload = hdr_len
+    while hp < hdr_end:
+        st, hp = _read_sqlite_varint(buf, hp)
+        if st < 0:
+            return False
+        if st < 10:
+            col_len = _SQLITE_SERIAL_FIXED_LENS[st]
+        elif st >= 12:
+            col_len = (st - 12) >> 1
+        else:
+            return False
+        col_end = val_pos + col_len
+        if col_end == u_end and st >= 12:
+            if val_pos == u_start:
+                matched = True
+            elif val_pos < u_start:
+                if buf[u_start - 1] not in _RAW_UMO_CONT_BYTES:
+                    matched = True
+                elif allow_umo_prefix:
+                    pfx = buf[val_pos:u_start].lower()
+                    if pfx.endswith((b":friendmessage:", b":othermessage:")):
+                        matched = True
+        val_pos = col_end
+        total_payload += col_len
+
+    if hp != hdr_end or not matched:
+        return False
+
+    # Verify SQLite B-tree cell prefix directly before rec_start:
+    # - Index / WITHOUT ROWID cell: [varint(payload_size)]
+    # - Table leaf cell:            [varint(payload_size)][varint(rowid)]
+    for back in range(1, 19):
+        p0 = rec_start - back
+        if p0 < 0:
+            break
+        psize, p1 = _read_sqlite_varint(buf, p0)
+        if psize != total_payload:
+            continue
+        if p1 == rec_start:
+            return True
+        if p1 < rec_start:
+            _rowid, p2 = _read_sqlite_varint(buf, p1)
+            if p2 == rec_start:
+                return True
+    return False
 
 # OS user home path patterns capturing the username segment.
 OS_HOME_PATH_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -516,7 +642,23 @@ SAFE_REDACTION_PLACEHOLDERS: Set[str] = {
     "<username>",
 }
 
-# Tables in databases/main_db.json that must always be empty in a sanitized export.
+# Tables in databases/main_db.json that MUST ALWAYS be empty in ALL private_chat_policy modes.
+SECURITY_MUST_BE_CLEAN_MAIN_DB_TABLES: Tuple[str, ...] = (
+    "api_keys",
+    "attachments",
+    "interactive_views",
+    "interactive_view_actions",
+    "dashboard_trusted_devices",
+)
+
+# Tables holding WebChat/ChatUI private thread & project metadata (policy-dependent).
+PRIVATE_MAIN_DB_TABLES: Tuple[str, ...] = (
+    "webchat_threads",
+    "chatui_projects",
+    "session_project_relations",
+)
+
+# Tables in databases/main_db.json that must be empty under default strip_all.
 MUST_BE_CLEAN_MAIN_DB_TABLES: Tuple[str, ...] = (
     "webchat_threads",
     "api_keys",
@@ -723,6 +865,10 @@ class AuditContext:
     private_session_ids: Set[str] = field(default_factory=set)
     webchat_cids: Set[str] = field(default_factory=set)
     private_only_session_ids: Set[str] = field(default_factory=set)
+    private_chat_policy: PrivateChatPolicy = "strip_all"
+    retained_private_umos: Set[str] = field(default_factory=set)
+    retained_private_session_ids: Set[str] = field(default_factory=set)
+    retained_webchat_cids: Set[str] = field(default_factory=set)
     harvested_secrets: Set[str] = field(default_factory=set)
     relay_hosts: Set[str] = field(default_factory=set)
     os_usernames: Set[str] = field(default_factory=set)
@@ -732,6 +878,11 @@ class AuditContext:
     require_manifest: bool = True
 
     def __post_init__(self) -> None:
+        if self.private_chat_policy not in PRIVATE_CHAT_POLICIES:
+            raise ValueError(
+                f"private_chat_policy must be one of {PRIVATE_CHAT_POLICIES}, "
+                f"got {self.private_chat_policy!r}"
+            )
         self.owner_ids = {str(x).strip() for x in self.owner_ids if str(x).strip()}
         self.private_umos = {str(x).strip() for x in self.private_umos if str(x).strip()}
         self.private_session_ids = {
@@ -741,6 +892,44 @@ class AuditContext:
         self.private_only_session_ids = {
             str(x).strip() for x in self.private_only_session_ids if str(x).strip()
         }
+        self.retained_private_umos = {
+            str(x).strip() for x in self.retained_private_umos if str(x).strip()
+        }
+        self.retained_private_session_ids = {
+            str(x).strip() for x in self.retained_private_session_ids if str(x).strip()
+        }
+        self.retained_webchat_cids = {
+            str(x).strip() for x in self.retained_webchat_cids if str(x).strip()
+        }
+        # Derive session/sender/webchat CIDs from retained_private_umos automatically.
+        for umo in list(self.retained_private_umos):
+            parsed = parse_umo(umo)
+            if parsed is not None:
+                self.retained_private_session_ids.add(parsed.session_id)
+                if parsed.is_webchat:
+                    wc_cid = extract_webchat_cid(parsed)
+                    if wc_cid:
+                        self.retained_webchat_cids.add(wc_cid)
+                        self.retained_private_session_ids.add(wc_cid)
+                else:
+                    sender = extract_sender_id_from_umo(parsed)
+                    if sender:
+                        self.retained_private_session_ids.add(sender)
+            elif umo.startswith("webchat!"):
+                self.retained_private_session_ids.add(umo)
+                wc_cid = extract_webchat_cid(umo)
+                if wc_cid:
+                    self.retained_webchat_cids.add(wc_cid)
+                    self.retained_private_session_ids.add(wc_cid)
+        for sid in list(self.retained_private_session_ids):
+            if sid.startswith("webchat!"):
+                wc_cid = extract_webchat_cid(sid)
+                if wc_cid:
+                    self.retained_webchat_cids.add(wc_cid)
+                    self.retained_private_session_ids.add(wc_cid)
+        for cid in list(self.retained_webchat_cids):
+            self.retained_private_session_ids.add(cid)
+
         # Never treat pure-digit numeric IDs as harvested secret strings (avoids self-collision).
         self.harvested_secrets = {
             cleaned
@@ -764,8 +953,121 @@ class AuditContext:
         }
 
     def strict_private_session_ids(self) -> Set[str]:
-        """Return all strictly forbidden private session IDs (WebChat + private-only + explicit)."""
+        """Return all discovered private session IDs (WebChat + private-only + explicit)."""
         return self.webchat_cids | self.private_only_session_ids | self.private_session_ids
+
+    def forbidden_owner_ids(self) -> Set[str]:
+        if self.private_chat_policy == "keep_all":
+            return set()
+        if self.private_chat_policy == "strip_all":
+            return set(self.owner_ids)
+        return self.owner_ids - self.retained_private_session_ids - self.retained_webchat_cids
+
+    def forbidden_private_umos(self) -> Set[str]:
+        if self.private_chat_policy == "keep_all":
+            return set()
+        if self.private_chat_policy == "strip_all":
+            return set(self.private_umos)
+        return self.private_umos - self.retained_private_umos
+
+    def forbidden_private_session_ids(self) -> Set[str]:
+        if self.private_chat_policy == "keep_all":
+            return set()
+        strict = self.strict_private_session_ids()
+        if self.private_chat_policy == "strip_all":
+            return strict
+        return strict - self.retained_private_session_ids - self.retained_webchat_cids
+
+    def has_retained_webchat(self) -> bool:
+        if self.private_chat_policy == "strip_all":
+            return False
+        if self.private_chat_policy == "keep_all":
+            return True
+        if self.retained_webchat_cids:
+            return True
+        for umo in self.retained_private_umos:
+            parsed = parse_umo(umo)
+            if (parsed is not None and parsed.is_webchat) or umo.lower().startswith(
+                ("webchat:", "webchat!")
+            ):
+                return True
+        return any(s.lower().startswith("webchat!") for s in self.retained_private_session_ids)
+
+    def effective_retained_private_count(self) -> int:
+        if self.private_chat_policy == "strip_all":
+            return 0
+        if self.private_chat_policy == "whitelist_only":
+            if self.retained_private_umos:
+                return len(self.retained_private_umos)
+            return len(self.retained_private_session_ids | self.retained_webchat_cids)
+        # keep_all
+        all_umos = self.retained_private_umos | self.private_umos
+        if all_umos:
+            return len(all_umos)
+        return len(
+            self.retained_private_session_ids
+            | self.retained_webchat_cids
+            | self.strict_private_session_ids()
+        )
+
+    def is_retained_private_value(self, value: str, *, platform_id: str = "") -> bool:
+        """Return True iff ``value`` matches a retained private UMO/session/WebChat CID."""
+        if self.private_chat_policy == "strip_all":
+            return False
+        if self.private_chat_policy == "keep_all":
+            return True
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            return False
+        if cleaned in self.retained_private_umos:
+            return True
+        parsed = parse_umo(cleaned)
+        if parsed is not None:
+            if parsed.canonical in self.retained_private_umos:
+                return True
+            if self.retained_private_umos and is_private_whitelisted(
+                parsed, self.retained_private_umos
+            ):
+                return True
+            if parsed.is_webchat:
+                wc_cid = extract_webchat_cid(parsed)
+                if wc_cid and wc_cid in self.retained_webchat_cids:
+                    return True
+            if (
+                not self.retained_private_umos
+                and parsed.session_id in self.retained_private_session_ids
+            ):
+                return True
+            return False
+        if cleaned.startswith("webchat!"):
+            if cleaned in self.retained_private_session_ids:
+                return True
+            wc_cid = extract_webchat_cid(cleaned)
+            if wc_cid and wc_cid in self.retained_webchat_cids:
+                return True
+            if self.retained_private_umos and is_private_whitelisted(
+                cleaned, self.retained_private_umos, platform_id="webchat"
+            ):
+                return True
+            return False
+        pid = str(platform_id or "").strip()
+        if pid.lower() == "webchat":
+            wc_cid = extract_webchat_cid(cleaned) or cleaned
+            if wc_cid in self.retained_webchat_cids:
+                return True
+            if self.retained_private_umos and is_private_whitelisted(
+                cleaned, self.retained_private_umos, platform_id="webchat"
+            ):
+                return True
+            return False
+        if pid and self.retained_private_umos:
+            return is_private_whitelisted(
+                cleaned, self.retained_private_umos, platform_id=pid
+            )
+        return (
+            cleaned in self.retained_private_session_ids
+            or cleaned in self.retained_webchat_cids
+        )
 
 
 class _GateCollector:
@@ -798,23 +1100,28 @@ class _CompiledPatterns:
     """Pre-compiled context matchers shared across all audit gates."""
 
     def __init__(self, context: AuditContext) -> None:
-        strict_private_sids = context.strict_private_session_ids()
+        self.context = context
+        self.private_chat_policy: PrivateChatPolicy = context.private_chat_policy
+        forbidden_owners = context.forbidden_owner_ids()
+        forbidden_umos = context.forbidden_private_umos()
+        forbidden_sids = context.forbidden_private_session_ids()
+
         self.owner_patterns: List[Tuple[str, re.Pattern[str]]] = [
             (oid, _compile_alnum_boundary_pattern(oid))
-            for oid in sorted(context.owner_ids, key=len, reverse=True)
+            for oid in sorted(forbidden_owners, key=len, reverse=True)
         ]
         self.numeric_owner_ids: FrozenSet[str] = frozenset(
-            oid for oid in context.owner_ids if oid.isdigit()
+            oid for oid in forbidden_owners if oid.isdigit()
         )
         self.private_umo_literals: List[str] = sorted(
-            context.private_umos, key=len, reverse=True
+            forbidden_umos, key=len, reverse=True
         )
         self.private_session_patterns: List[Tuple[str, re.Pattern[str]]] = [
             (sid, _compile_alnum_boundary_pattern(sid))
-            for sid in sorted(strict_private_sids, key=len, reverse=True)
+            for sid in sorted(forbidden_sids, key=len, reverse=True)
         ]
         self.numeric_private_sessions: FrozenSet[str] = frozenset(
-            sid for sid in strict_private_sids if sid.isdigit()
+            sid for sid in forbidden_sids if sid.isdigit()
         )
         self.harvested_secrets: List[str] = sorted(
             (s for s in context.harvested_secrets if len(s) >= 4 and not s.isdigit()),
@@ -844,16 +1151,55 @@ class _CompiledPatterns:
             (term, term.lower()) for term in context.custom_denylist
         ]
         self.raw_sqlite_needles: List[Tuple[str, str, bytes, bytes, Optional[bytes]]] = (
-            self._build_raw_needles(context, strict_private_sids)
+            self._build_raw_needles(
+                context,
+                forbidden_owners=forbidden_owners,
+                forbidden_umos=forbidden_umos,
+                forbidden_sids=forbidden_sids,
+            )
         )
         self.has_raw_ci_needles: bool = any(
             ci is not None for _cat, _orig, _u8, _u16, ci in self.raw_sqlite_needles
+        )
+        # Precompute exact UTF-8 byte spans + SQLite serial-type varints of retained private UMOs
+        # for raw SQLite page checks (verifies trailing boundary or exact SQLite cell record).
+        self.retained_raw_marker_spans: Dict[bytes, List[Tuple[bytes, int, Tuple[bytes, ...]]]] = {
+            b"FriendMessage": [],
+            b"OtherMessage": [],
+        }
+        wc_bytes_map: Dict[bytes, Set[bytes]] = {}
+        if context.private_chat_policy == "whitelist_only":
+            for umo in context.retained_private_umos:
+                u8 = umo.encode("utf-8")
+                st_u8 = _encode_sqlite_varint(2 * len(u8) + 13)
+                for marker in (b"FriendMessage", b"OtherMessage"):
+                    off = u8.find(marker)
+                    if off != -1:
+                        self.retained_raw_marker_spans[marker].append((u8, off, (st_u8,)))
+                wc_pos = umo.lower().find("webchat!")
+                if wc_pos != -1:
+                    wb = umo[wc_pos:].lower().encode("utf-8")
+                    st_wb = _encode_sqlite_varint(2 * len(wb) + 13)
+                    wc_bytes_map.setdefault(wb, set()).update((st_wb, st_u8))
+            for sid in context.retained_private_session_ids:
+                if sid.lower().startswith("webchat!"):
+                    wb = sid.lower().encode("utf-8")
+                    wc_bytes_map.setdefault(wb, set()).add(
+                        _encode_sqlite_varint(2 * len(wb) + 13)
+                    )
+        self.retained_raw_webchat_spans: List[Tuple[bytes, Tuple[bytes, ...]]] = sorted(
+            ((wb, tuple(sorted(sts))) for wb, sts in wc_bytes_map.items()),
+            key=lambda pair: len(pair[0]),
+            reverse=True,
         )
 
     @staticmethod
     def _build_raw_needles(
         context: AuditContext,
-        strict_private_sids: Set[str],
+        *,
+        forbidden_owners: Set[str],
+        forbidden_umos: Set[str],
+        forbidden_sids: Set[str],
     ) -> List[Tuple[str, str, bytes, bytes, Optional[bytes]]]:
         needles: List[Tuple[str, str, bytes, bytes, Optional[bytes]]] = []
         seen: Set[Tuple[str, str]] = set()
@@ -883,9 +1229,9 @@ class _CompiledPatterns:
                     )
                 )
 
-        _add("owner_id", context.owner_ids, min_len=4)
-        _add("private_umo", context.private_umos, min_len=4)
-        _add("private_session_id", strict_private_sids, min_len=4)
+        _add("owner_id", forbidden_owners, min_len=4)
+        _add("private_umo", forbidden_umos, min_len=4)
+        _add("private_session_id", forbidden_sids, min_len=4)
         _add("harvested_secret", context.harvested_secrets, min_len=4)
         _add("relay_host", context.relay_hosts, min_len=4, case_insensitive=True)
         _add("custom_denylist", context.custom_denylist, min_len=4, case_insensitive=True)
@@ -925,6 +1271,7 @@ class ZeroLeakAuditor:
                     archive_sha256=archive_sha256,
                     created_at=created_at,
                     encrypted=encrypted,
+                    context=context,
                 )
 
             try:
@@ -935,6 +1282,7 @@ class ZeroLeakAuditor:
                     archive_sha256=archive_sha256,
                     created_at=created_at,
                     encrypted=encrypted,
+                    context=context,
                 )
 
             with zf_ctx as zf:
@@ -989,6 +1337,7 @@ class ZeroLeakAuditor:
         archive_sha256: str,
         created_at: Optional[str],
         encrypted: bool,
+        context: Optional[AuditContext] = None,
     ) -> AuditReport:
         gates: List[AuditGateResult] = [
             AuditGateResult(
@@ -1018,6 +1367,12 @@ class ZeroLeakAuditor:
             archive_sha256=archive_sha256,
             created_at_utc=created_at,
             encrypted=encrypted,
+            private_chat_policy=(
+                context.private_chat_policy if context is not None else "strip_all"
+            ),
+            retained_private_chat_count=(
+                context.effective_retained_private_count() if context is not None else 0
+            ),
         )
 
     def _run_all_gates(
@@ -1050,6 +1405,7 @@ class ZeroLeakAuditor:
         manifest_indices: List[int] = []
         manifest_bytes: Optional[bytes] = None
         main_db_bytes: Optional[bytes] = None
+        cmd_config_bytes: Optional[bytes] = None
         sqlite_entries: List[Tuple[str, Path]] = []
         scanned_files = 0
 
@@ -1087,7 +1443,11 @@ class ZeroLeakAuditor:
                                 break
                             hasher.update(chunk)
                             sqlite_fh.write(chunk)
-                    elif norm_path in ("manifest.json", "databases/main_db.json"):
+                    elif norm_path in (
+                        "manifest.json",
+                        "databases/main_db.json",
+                        "config/cmd_config.json",
+                    ):
                         chunks = [first_chunk]
                         while True:
                             chunk = zfh.read(STREAM_CHUNK_BYTES)
@@ -1098,8 +1458,10 @@ class ZeroLeakAuditor:
                         full_bytes = b"".join(chunks)
                         if norm_path == "manifest.json":
                             manifest_bytes = full_bytes
-                        else:
+                        elif norm_path == "databases/main_db.json":
                             main_db_bytes = full_bytes
+                        else:
+                            cmd_config_bytes = full_bytes
                     else:
                         while True:
                             chunk = zfh.read(STREAM_CHUNK_BYTES)
@@ -1160,18 +1522,34 @@ class ZeroLeakAuditor:
                 g6=g6,
             )
 
-        # Gate 7: databases/main_db.json structural & privacy invariants.
+        # Gate 7: databases/main_db.json & cmd_config.json structural & privacy invariants.
         self._check_main_db_invariants(
             main_db_bytes=main_db_bytes,
+            cmd_config_bytes=cmd_config_bytes,
             context=context,
             compiled=compiled,
             collector=g7,
         )
 
+        retained_count = context.effective_retained_private_count()
+        if context.private_chat_policy == "keep_all":
+            g3_ok_detail = (
+                f"Private chats intentionally retained by user policy "
+                f"(keep_all, retained={retained_count}); secrets/paths remain 100% strict."
+            )
+        elif context.private_chat_policy == "whitelist_only":
+            g3_ok_detail = (
+                f"Only whitelisted private chat(s) retained "
+                f"(whitelist_only, retained={retained_count}); "
+                "zero stray owner/private identities found."
+            )
+        else:
+            g3_ok_detail = "Zero owner IDs, private UMOs, or private session identities found."
+
         gates = [
             g1.build("Manifest schema and all member SHA-256 checksums verified."),
             g2.build("No excluded plugins, credential files, or runtime plugin DBs found."),
-            g3.build("Zero owner IDs, private UMOs, or private session identities found."),
+            g3.build(g3_ok_detail),
             g4.build("Zero harvested secrets, relay hosts, or credential tokens found."),
             g5.build(
                 f"All {len(sqlite_entries)} SQLite file(s) passed integrity, FK, FTS, "
@@ -1192,6 +1570,8 @@ class ZeroLeakAuditor:
             archive_sha256=archive_sha256,
             created_at_utc=created_at,
             encrypted=encrypted,
+            private_chat_policy=context.private_chat_policy,
+            retained_private_chat_count=retained_count,
         )
 
     # ------------------------------------------------------------------
@@ -1400,6 +1780,7 @@ class ZeroLeakAuditor:
             return match_end > overlap_len
 
         # --- Gate 3: Owner IDs, Private UMOs, Private Session IDs ---
+        policy = compiled.private_chat_policy
         for oid, pattern in compiled.owner_patterns:
             if oid not in text:
                 continue
@@ -1424,8 +1805,12 @@ class ZeroLeakAuditor:
         # leaks are caught by compiled.owner_patterns, compiled.private_umo_literals, and
         # compiled.private_session_patterns; skip generic UMO regexes on synthetic example strings
         # like "qq:FriendMessage:u1" in plugin source/README/docs.
-        skip_generic_umo = in_plugins_dir and (
-            is_code or Path(location).suffix.lower() in PLUGIN_DOC_EXTENSIONS
+        skip_generic_umo = (
+            policy == "keep_all"
+            or (
+                in_plugins_dir
+                and (is_code or Path(location).suffix.lower() in PLUGIN_DOC_EXTENSIONS)
+            )
         )
         if not skip_generic_umo:
             has_friend_or_other = ":FriendMessage:" in text or ":OtherMessage:" in text
@@ -1441,9 +1826,25 @@ class ZeroLeakAuditor:
                 )
             )
             if has_friend_or_other or has_webchat_bang or has_json_private_hint:
-                umo_rules = STRICT_PRIVATE_UMO_PATTERNS if is_code else (
-                    STRICT_PRIVATE_UMO_PATTERNS + DATA_PRIVATE_UMO_PATTERNS
-                )
+                if policy == "strip_all":
+                    umo_rules = STRICT_PRIVATE_UMO_PATTERNS if is_code else (
+                        STRICT_PRIVATE_UMO_PATTERNS + DATA_PRIVATE_UMO_PATTERNS
+                    )
+                else:
+                    # whitelist_only: inspect every concrete inline UMO & reject any non-retained
+                    # private/WebChat UMO; also reject webchat platform JSON if 0 webchat retained.
+                    extra_wl_rules: List[Tuple[str, re.Pattern[str]]] = []
+                    if not is_code:
+                        for rid, pat in DATA_PRIVATE_UMO_PATTERNS:
+                            if rid in ("private_umo_friend_marker", "private_umo_webchat_marker"):
+                                extra_wl_rules.append((rid, pat))
+                            elif (
+                                rid == "private_json_webchat_platform"
+                                and not compiled.context.has_retained_webchat()
+                            ):
+                                extra_wl_rules.append((rid, pat))
+                    umo_rules = STRICT_PRIVATE_UMO_PATTERNS + tuple(extra_wl_rules)
+
                 seen_umo_spans: Set[Tuple[int, int]] = set()
                 for rule_id, pattern in umo_rules:
                     if rule_id in ("private_umo_friend", "private_umo_friend_marker"):
@@ -1461,7 +1862,15 @@ class ZeroLeakAuditor:
                         if any(s <= span[0] and span[1] <= e for s, e in seen_umo_spans):
                             continue
                         seen_umo_spans.add(span)
-                        g3.add(f"{location} [{rule_id}]: {mask_sensitive(match.group(0))}")
+                        matched_val = match.group(0)
+                        if policy == "whitelist_only" and rule_id in (
+                            "private_umo_friend",
+                            "private_umo_webchat",
+                            "private_umo_webchat_marker",
+                        ):
+                            if compiled.context.is_retained_private_value(matched_val):
+                                continue
+                        g3.add(f"{location} [{rule_id}]: {mask_sensitive(matched_val)}")
 
         for sid, pattern in compiled.private_session_patterns:
             if sid not in text:
@@ -1807,19 +2216,36 @@ class ZeroLeakAuditor:
                     if not text_val:
                         continue
 
-                    if col_idx < len(col_names):
+                    if col_idx < len(col_names) and compiled.private_chat_policy != "keep_all":
                         if col_is_private_type[col_idx]:
                             if text_val.strip().lower() in SQLITE_PRIVATE_TYPE_VALUES:
-                                g3.add(
-                                    f"{norm_path}::{table_name}.{col_name} "
-                                    f"[sqlite_private_chat_record]: {mask_sensitive(text_val)}"
-                                )
+                                if (
+                                    compiled.private_chat_policy == "strip_all"
+                                    or not self._sqlite_row_has_retained_private_identity(
+                                        row=row,
+                                        col_names=col_names,
+                                        context=compiled.context,
+                                    )
+                                ):
+                                    g3.add(
+                                        f"{norm_path}::{table_name}.{col_name} "
+                                        f"[sqlite_private_chat_record]: {mask_sensitive(text_val)}"
+                                    )
                         elif col_is_platform[col_idx]:
                             if text_val.strip().lower() == "webchat":
-                                g3.add(
-                                    f"{norm_path}::{table_name}.{col_name} "
-                                    "[sqlite_webchat_record]: webchat"
-                                )
+                                if (
+                                    compiled.private_chat_policy == "strip_all"
+                                    or not compiled.context.has_retained_webchat()
+                                    or not self._sqlite_row_has_retained_private_identity(
+                                        row=row,
+                                        col_names=col_names,
+                                        context=compiled.context,
+                                    )
+                                ):
+                                    g3.add(
+                                        f"{norm_path}::{table_name}.{col_name} "
+                                        "[sqlite_webchat_record]: webchat"
+                                    )
 
                     cell_len = len(text_val)
                     if cell_len >= SQLITE_TEXT_BATCH_CHARS:
@@ -1879,6 +2305,70 @@ class ZeroLeakAuditor:
                 g6=g6,
             )
 
+    @staticmethod
+    def _sqlite_row_has_retained_private_identity(
+        *,
+        row: Sequence[Any],
+        col_names: Sequence[str],
+        context: AuditContext,
+    ) -> bool:
+        """Verify that a SQLite private/webchat row belongs to a retained private session."""
+        if context.private_chat_policy == "keep_all":
+            return True
+        if context.private_chat_policy == "strip_all":
+            return False
+
+        row_plat = ""
+        for idx, cname in enumerate(col_names):
+            if idx < len(row) and cname.lower() in SQLITE_PLATFORM_COLUMNS:
+                val = str(row[idx] or "").strip()
+                if val:
+                    row_plat = val
+                    break
+
+        id_cols = {
+            "umo",
+            "unified_msg_origin",
+            "session_umo",
+            "session_id",
+            "source_key",
+            "namespace_scope",
+            "scope_id",
+            "user_id",
+            "native_scope_id",
+            "native_account_id",
+            "account_id",
+            "subject_id",
+            "owner_id",
+            "sender_id",
+            "actor",
+            "thread_id",
+            "parent_session_id",
+        }
+        saw_private_umo = False
+        for idx, cname in enumerate(col_names):
+            if idx >= len(row) or cname.lower() not in id_cols:
+                continue
+            raw_val = row[idx]
+            if raw_val is None or isinstance(raw_val, bool):
+                continue
+            sval = str(raw_val).strip()
+            if not sval:
+                continue
+            parsed = parse_umo(sval)
+            if parsed is not None and is_private_umo(parsed):
+                saw_private_umo = True
+                if context.is_retained_private_value(parsed.canonical):
+                    return True
+            elif sval.startswith("webchat!"):
+                saw_private_umo = True
+                if context.is_retained_private_value(sval, platform_id="webchat"):
+                    return True
+            elif context.is_retained_private_value(sval, platform_id=row_plat):
+                return True
+
+        return False if saw_private_umo else False
+
     def _scan_text_for_fts_residue(
         self,
         *,
@@ -1890,6 +2380,7 @@ class ZeroLeakAuditor:
         if not text:
             return
         text_lower = text.lower()
+        policy = compiled.private_chat_policy
         for oid, pattern in compiled.owner_patterns:
             if oid not in text:
                 continue
@@ -1898,17 +2389,26 @@ class ZeroLeakAuditor:
         for umo in compiled.private_umo_literals:
             if umo in text:
                 collector.add(f"{location} [fts_private_umo]: {mask_sensitive(umo)}")
-        if (
+        if policy != "keep_all" and (
             ":FriendMessage:" in text
             or ":OtherMessage:" in text
             or "webchat!" in text_lower
             or "message_type" in text_lower
             or "platform_id" in text_lower
         ):
-            for rule_id, pattern in STRICT_PRIVATE_UMO_PATTERNS + DATA_PRIVATE_UMO_PATTERNS:
-                if pattern.search(text):
-                    collector.add(f"{location} [fts_{rule_id}]: ****...****")
-                    break
+            if policy == "strip_all":
+                for rule_id, pattern in STRICT_PRIVATE_UMO_PATTERNS + DATA_PRIVATE_UMO_PATTERNS:
+                    if pattern.search(text):
+                        collector.add(f"{location} [fts_{rule_id}]: ****...****")
+                        break
+            else:
+                for rule_id, pattern in STRICT_PRIVATE_UMO_PATTERNS:
+                    for match in pattern.finditer(text):
+                        if not compiled.context.is_retained_private_value(match.group(0)):
+                            collector.add(
+                                f"{location} [fts_{rule_id}]: {mask_sensitive(match.group(0))}"
+                            )
+                            break
         for sid, pattern in compiled.private_session_patterns:
             if sid not in text:
                 continue
@@ -1954,6 +2454,66 @@ class ZeroLeakAuditor:
                 collector.add(
                     f"{location} [fts_blob_{category}]: {mask_sensitive(orig)}"
                 )
+
+    @staticmethod
+    def _is_raw_retained_span_valid(
+        window: bytes,
+        u_start: int,
+        u_end: int,
+        serial_type_candidates: Sequence[bytes],
+        *,
+        allow_umo_prefix: bool = False,
+    ) -> bool:
+        """Verify trailing boundary of a retained UMO in raw SQLite bytes.
+
+        Prevents prefix-colliding stray DMs (e.g. ``123456789`` when ``123456`` is
+        retained) from bypassing section-4 scanning while still allowing SQLite's
+        zero-delimiter packed B-tree table/index records and overflowing cells.
+        """
+        # 1. Clean leading & trailing boundaries (delimiter, JSON escape, whitespace, NUL, EOF)
+        clean_left = u_start == 0 or window[u_start - 1] not in _RAW_UMO_CONT_BYTES
+        clean_right = u_end >= len(window) or window[u_end] not in _RAW_UMO_CONT_BYTES
+        if clean_left and clean_right:
+            return True
+        # 2. Fast path: SQLite record header sits within 256B before u_start (typical table/index).
+        fast_lo = max(0, u_start - 256)
+        for rec_start in range(u_start - 2, fast_lo - 1, -1):
+            if _matches_sqlite_record_at(
+                window,
+                rec_start,
+                u_start,
+                u_end,
+                allow_umo_prefix=allow_umo_prefix,
+            ):
+                return True
+        # 3. Extended path: large preceding column (up to 4 KiB) — locate serial-type varint first.
+        #    Keep search_end = u_start (no Step 2 <-> Step 3 dead zone when st_pos >= fast_lo
+        #    while rec_start < fast_lo!) and skip rec_start >= fast_lo already checked in Step 2.
+        ext_lo = max(0, u_start - RAW_SQLITE_OVERLAP_BYTES)
+        if ext_lo < fast_lo:
+            checked_starts: Set[int] = set()
+            for st_bytes in serial_type_candidates:
+                search_end = u_start
+                for _ in range(32):
+                    st_pos = window.rfind(st_bytes, ext_lo, search_end)
+                    if st_pos == -1:
+                        break
+                    cand_hi = min(st_pos - 1, fast_lo - 1)
+                    cand_lo = max(ext_lo, st_pos - 256)
+                    for rec_start in range(cand_hi, cand_lo - 1, -1):
+                        if rec_start in checked_starts:
+                            continue
+                        checked_starts.add(rec_start)
+                        if _matches_sqlite_record_at(
+                            window,
+                            rec_start,
+                            u_start,
+                            u_end,
+                            allow_umo_prefix=allow_umo_prefix,
+                        ):
+                            return True
+                    search_end = st_pos
+        return False
 
     def _scan_raw_sqlite_bytes(
         self,
@@ -2051,25 +2611,67 @@ class ZeroLeakAuditor:
                             _record_raw_hit("telegram_bot_token", match.group(0))
 
                 # 4. Fast C-speed private UMO byte scans (FriendMessage / OtherMessage / webchat!).
-                for marker in (b"FriendMessage", b"OtherMessage"):
-                    pos = window.find(marker)
-                    while pos != -1:
-                        snippet = window[max(0, pos - 80) : pos + 320].decode(
-                            "utf-8", errors="ignore"
-                        )
-                        for match in _PRIVATE_UMO_INLINE_RE.finditer(snippet):
-                            _record_raw_hit("private_umo_friend", match.group(0))
-                        pos = window.find(marker, pos + len(marker))
+                if compiled.private_chat_policy != "keep_all":
+                    for marker in (b"FriendMessage", b"OtherMessage"):
+                        retained_spans = compiled.retained_raw_marker_spans.get(marker, ())
+                        pos = window.find(marker)
+                        while pos != -1:
+                            if compiled.private_chat_policy == "whitelist_only" and any(
+                                pos >= off
+                                and window[pos - off : pos - off + len(u8)] == u8
+                                and self._is_raw_retained_span_valid(
+                                    window,
+                                    pos - off,
+                                    pos - off + len(u8),
+                                    st_cands,
+                                )
+                                for u8, off, st_cands in retained_spans
+                            ):
+                                pos = window.find(marker, pos + len(marker))
+                                continue
+                            snippet = window[max(0, pos - 80) : pos + 320].decode(
+                                "utf-8", errors="ignore"
+                            )
+                            for match in _PRIVATE_UMO_INLINE_RE.finditer(snippet):
+                                matched_umo = match.group(0)
+                                if (
+                                    compiled.private_chat_policy == "whitelist_only"
+                                    and compiled.context.is_retained_private_value(matched_umo)
+                                ):
+                                    continue
+                                _record_raw_hit("private_umo_friend", matched_umo)
+                            pos = window.find(marker, pos + len(marker))
 
-                for wc_marker in _RAW_WEBCHAT_MARKERS:
-                    pos = window.find(wc_marker)
-                    while pos != -1:
-                        snippet = window[max(0, pos - 16) : pos + 384].decode(
-                            "utf-8", errors="ignore"
-                        )
-                        for match in _PRIVATE_WEBCHAT_UMO_RE.finditer(snippet):
-                            _record_raw_hit("private_umo_webchat", match.group(0))
-                        pos = window.find(wc_marker, pos + len(wc_marker))
+                    for wc_marker in _RAW_WEBCHAT_MARKERS:
+                        pos = window.find(wc_marker)
+                        while pos != -1:
+                            if compiled.private_chat_policy == "whitelist_only" and any(
+                                window[pos : pos + len(wb)].lower() == wb
+                                and self._is_raw_retained_span_valid(
+                                    window,
+                                    pos,
+                                    pos + len(wb),
+                                    st_cands,
+                                    allow_umo_prefix=True,
+                                )
+                                for wb, st_cands in compiled.retained_raw_webchat_spans
+                            ):
+                                pos = window.find(wc_marker, pos + len(wc_marker))
+                                continue
+                            snippet = window[max(0, pos - 16) : pos + 384].decode(
+                                "utf-8", errors="ignore"
+                            )
+                            for match in _PRIVATE_WEBCHAT_UMO_RE.finditer(snippet):
+                                matched_wc = match.group(0)
+                                if (
+                                    compiled.private_chat_policy == "whitelist_only"
+                                    and compiled.context.is_retained_private_value(
+                                        matched_wc, platform_id="webchat"
+                                    )
+                                ):
+                                    continue
+                                _record_raw_hit("private_umo_webchat", matched_wc)
+                            pos = window.find(wc_marker, pos + len(wc_marker))
 
                 prev_tail = (
                     chunk[-RAW_SQLITE_OVERLAP_BYTES:]
@@ -2078,16 +2680,46 @@ class ZeroLeakAuditor:
                 )
 
     # ------------------------------------------------------------------
-    # Gate 7: databases/main_db.json Invariants
+    # Gate 7: databases/main_db.json & cmd_config.json Invariants
     # ------------------------------------------------------------------
     def _check_main_db_invariants(
         self,
         *,
         main_db_bytes: Optional[bytes],
+        cmd_config_bytes: Optional[bytes],
         context: AuditContext,
         compiled: _CompiledPatterns,
         collector: _GateCollector,
     ) -> None:
+        # 0. Non-negotiable: config/cmd_config.json["admins_id"] must NEVER contain real
+        #    admin/owner IDs in ANY private_chat_policy mode (even whitelist_only / keep_all).
+        #    Decodes with utf-8-sig (handles AstrBot's UTF-8 BOM) and fails closed on parse error.
+        if cmd_config_bytes is not None:
+            try:
+                cmd_cfg = json.loads(cmd_config_bytes.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                collector.add(f"config/cmd_config.json is not valid UTF-8 JSON: {exc}")
+                cmd_cfg = None
+            else:
+                if not isinstance(cmd_cfg, Mapping):
+                    collector.add("config/cmd_config.json top-level value must be a JSON object")
+                elif "admins_id" in cmd_cfg:
+                    admins_val = cmd_cfg.get("admins_id")
+                    if not isinstance(admins_val, list):
+                        collector.add("config/cmd_config.json admins_id must be a list")
+                    else:
+                        bad_admins = [
+                            str(x).strip()
+                            for x in admins_val
+                            if str(x).strip() and str(x).strip().lower() != "astrbot"
+                        ]
+                        if bad_admins:
+                            collector.add(
+                                "config/cmd_config.json admins_id must be reset to ['astrbot'] "
+                                f"(found {len(bad_admins)} non-placeholder admin ID(s))",
+                                count=len(bad_admins),
+                            )
+
         if main_db_bytes is None:
             collector.add("databases/main_db.json is missing from archive")
             return
@@ -2105,9 +2737,10 @@ class ZeroLeakAuditor:
         tables: Mapping[str, Any] = (
             parsed["tables"] if isinstance(parsed.get("tables"), Mapping) else parsed
         )
+        policy = context.private_chat_policy
 
-        # 1. Required empty tables.
-        for tbl_name in MUST_BE_CLEAN_MAIN_DB_TABLES:
+        # 1a. Security tables MUST ALWAYS be empty in all 3 modes.
+        for tbl_name in SECURITY_MUST_BE_CLEAN_MAIN_DB_TABLES:
             if tbl_name not in tables:
                 continue
             rows = tables[tbl_name]
@@ -2119,7 +2752,94 @@ class ZeroLeakAuditor:
                     count=len(rows),
                 )
 
-        # 2. conversations_v3: zero FriendMessage / webchat! / private sessions.
+        # 1b. WebChat / ChatUI private tables (policy-dependent).
+        if policy == "strip_all" or (
+            policy == "whitelist_only" and not context.has_retained_webchat()
+        ):
+            for tbl_name in PRIVATE_MAIN_DB_TABLES:
+                if tbl_name not in tables:
+                    continue
+                rows = tables[tbl_name]
+                if not isinstance(rows, list):
+                    collector.add(f"main_db.json table '{tbl_name}' must be a list")
+                elif len(rows) > 0:
+                    collector.add(
+                        f"main_db.json table '{tbl_name}' must be empty "
+                        f"(found {len(rows)} row(s))",
+                        count=len(rows),
+                    )
+        else:
+            # Verify retained WebChat/ChatUI rows strictly belong to retained_webchat_cids
+            # (in whitelist_only) and have workspace_path scrubbed in ALL modes.
+            allowed_project_ids: Optional[Set[str]] = None
+            if "session_project_relations" in tables:
+                rel_rows = tables["session_project_relations"]
+                if not isinstance(rel_rows, list):
+                    collector.add("main_db.json table 'session_project_relations' must be a list")
+                else:
+                    allowed_project_ids = set()
+                    for idx, row in enumerate(rel_rows):
+                        if not isinstance(row, Mapping):
+                            continue
+                        sid = str(row.get("session_id") or "").strip()
+                        pid = str(row.get("project_id") or "").strip()
+                        if policy == "whitelist_only" and not context.is_retained_private_value(
+                            sid, platform_id="webchat"
+                        ):
+                            collector.add(
+                                f"session_project_relations[{idx}] contains non-whitelisted "
+                                f"session_id: {mask_sensitive(sid)}"
+                            )
+                        elif pid:
+                            allowed_project_ids.add(pid)
+
+            if "webchat_threads" in tables:
+                thr_rows = tables["webchat_threads"]
+                if not isinstance(thr_rows, list):
+                    collector.add("main_db.json table 'webchat_threads' must be a list")
+                elif policy == "whitelist_only":
+                    for idx, row in enumerate(thr_rows):
+                        if not isinstance(row, Mapping):
+                            continue
+                        thr_id = str(row.get("thread_id") or "").strip()
+                        parent_sid = str(row.get("parent_session_id") or "").strip()
+                        if not (
+                            context.is_retained_private_value(thr_id, platform_id="webchat")
+                            or context.is_retained_private_value(
+                                parent_sid, platform_id="webchat"
+                            )
+                        ):
+                            collector.add(
+                                f"webchat_threads[{idx}] contains non-whitelisted WebChat thread: "
+                                f"{mask_sensitive(parent_sid or thr_id)}"
+                            )
+
+            if "chatui_projects" in tables:
+                proj_rows = tables["chatui_projects"]
+                if not isinstance(proj_rows, list):
+                    collector.add("main_db.json table 'chatui_projects' must be a list")
+                else:
+                    for idx, row in enumerate(proj_rows):
+                        if not isinstance(row, Mapping):
+                            continue
+                        wpath = str(row.get("workspace_path") or "").strip()
+                        if wpath:
+                            collector.add(
+                                f"chatui_projects[{idx}].workspace_path must be scrubbed "
+                                f"(found non-empty path: {mask_sensitive(wpath)})"
+                            )
+                        if (
+                            policy == "whitelist_only"
+                            and allowed_project_ids is not None
+                        ):
+                            proj_id = str(row.get("project_id") or "").strip()
+                            if proj_id and proj_id not in allowed_project_ids:
+                                collector.add(
+                                    f"chatui_projects[{idx}] project_id not linked to a "
+                                    f"whitelisted WebChat session: {mask_sensitive(proj_id)}"
+                                )
+
+        # 2. conversations_v3: validate structure + policy-aware privacy.
         conv_map: Dict[str, Mapping[str, Any]] = {}
         id_to_conv_key: Dict[str, str] = {}
         cid_to_conv_key: Dict[str, str] = {}
@@ -2145,16 +2865,17 @@ class ZeroLeakAuditor:
                         conv_map[conv_key] = row
                         if row_cid is not None:
                             cid_to_conv_key[str(row_cid)] = conv_key
-                    self._check_main_db_row_privacy(
-                        table_name="conversations_v3",
-                        row_idx=idx,
-                        row=row,
-                        context=context,
-                        compiled=compiled,
-                        collector=collector,
-                    )
+                    if policy != "keep_all":
+                        self._check_main_db_row_privacy(
+                            table_name="conversations_v3",
+                            row_idx=idx,
+                            row=row,
+                            context=context,
+                            compiled=compiled,
+                            collector=collector,
+                        )
 
-        # 3. platform_message_history: zero FriendMessage / webchat / private rows.
+        # 3. platform_message_history: policy-aware privacy check.
         if "platform_message_history" in tables:
             hist_rows = tables["platform_message_history"]
             if not isinstance(hist_rows, list):
@@ -2164,14 +2885,15 @@ class ZeroLeakAuditor:
                     if not isinstance(row, Mapping):
                         collector.add(f"platform_message_history[{idx}] is not a JSON object")
                         continue
-                    self._check_main_db_row_privacy(
-                        table_name="platform_message_history",
-                        row_idx=idx,
-                        row=row,
-                        context=context,
-                        compiled=compiled,
-                        collector=collector,
-                    )
+                    if policy != "keep_all":
+                        self._check_main_db_row_privacy(
+                            table_name="platform_message_history",
+                            row_idx=idx,
+                            row=row,
+                            context=context,
+                            compiled=compiled,
+                            collector=collector,
+                        )
 
         # 4. Secondary identity/session/preference tables if present.
         for aux_table in ("platform_sessions", "umo_aliases", "umo_senders", "cron_jobs"):
@@ -2180,6 +2902,8 @@ class ZeroLeakAuditor:
             aux_rows = tables[aux_table]
             if not isinstance(aux_rows, list):
                 collector.add(f"main_db.json table '{aux_table}' must be a list")
+                continue
+            if policy == "keep_all":
                 continue
             for idx, row in enumerate(aux_rows):
                 if isinstance(row, Mapping):
@@ -2192,19 +2916,25 @@ class ZeroLeakAuditor:
                         collector=collector,
                     )
 
-        if "preferences" in tables and isinstance(tables["preferences"], list):
+        if (
+            policy != "keep_all"
+            and "preferences" in tables
+            and isinstance(tables["preferences"], list)
+        ):
             for idx, row in enumerate(tables["preferences"]):
                 if not isinstance(row, Mapping):
                     continue
                 scope = str(row.get("scope") or "").strip().lower()
                 scope_id = str(row.get("scope_id") or "")
-                if scope == "umop" and self._is_private_identity_string(scope_id, context):
+                if scope in ("umo", "umop") and self._is_forbidden_private_identity_string(
+                    scope_id, context
+                ):
                     collector.add(
-                        f"preferences[{idx}] contains private umop scope_id: "
+                        f"preferences[{idx}] contains forbidden private {scope} scope_id: "
                         f"{mask_sensitive(scope_id)}"
                     )
 
-        # 5. conversation_events payload & parent/head chain invariants.
+        # 5. conversation_events payload & parent/head chain invariants (ALWAYS 100% strict!).
         if "conversation_events" in tables:
             event_rows = tables["conversation_events"]
             if not isinstance(event_rows, list):
@@ -2240,6 +2970,21 @@ class ZeroLeakAuditor:
             return True
         return False
 
+    def _is_forbidden_private_identity_string(
+        self,
+        value: str,
+        context: AuditContext,
+        *,
+        platform_id: str = "",
+    ) -> bool:
+        if not self._is_private_identity_string(value, context):
+            return False
+        if context.private_chat_policy == "strip_all":
+            return True
+        if context.private_chat_policy == "keep_all":
+            return False
+        return not context.is_retained_private_value(value, platform_id=platform_id)
+
     def _check_main_db_row_privacy(
         self,
         *,
@@ -2250,9 +2995,39 @@ class ZeroLeakAuditor:
         compiled: _CompiledPatterns,
         collector: _GateCollector,
     ) -> None:
-        platform_id = str(row.get("platform_id") or "").strip().lower()
+        raw_plat = str(row.get("platform_id") or "").strip()
+        platform_id = raw_plat.lower()
         if platform_id == "webchat":
-            collector.add(f"{table_name}[{row_idx}] contains webchat platform_id")
+            if context.private_chat_policy == "strip_all" or not context.has_retained_webchat():
+                collector.add(f"{table_name}[{row_idx}] contains webchat platform_id")
+            elif context.private_chat_policy == "whitelist_only":
+                wc_val = str(
+                    row.get("session_id")
+                    or row.get("user_id")
+                    or row.get("umo")
+                    or row.get("unified_msg_origin")
+                    or ""
+                ).strip()
+                if not wc_val or not context.is_retained_private_value(
+                    wc_val, platform_id="webchat"
+                ):
+                    collector.add(
+                        f"{table_name}[{row_idx}] contains non-whitelisted webchat row"
+                    )
+
+        if (
+            table_name == "platform_sessions"
+            and int(row.get("is_group") or 0) == 0
+            and context.private_chat_policy == "whitelist_only"
+        ):
+            sess_val = str(row.get("session_id") or "").strip()
+            if not sess_val or not context.is_retained_private_value(
+                sess_val, platform_id=raw_plat
+            ):
+                collector.add(
+                    f"platform_sessions[{row_idx}] contains non-whitelisted private session: "
+                    f"{mask_sensitive(sess_val)}"
+                )
 
         for key in (
             "user_id",
@@ -2269,7 +3044,9 @@ class ZeroLeakAuditor:
             text = str(raw_val).strip()
             if not text:
                 continue
-            if self._is_private_identity_string(text, context):
+            if self._is_forbidden_private_identity_string(
+                text, context, platform_id=raw_plat
+            ):
                 collector.add(
                     f"{table_name}[{row_idx}].{key} contains private identity: "
                     f"{mask_sensitive(text)}"
@@ -2467,6 +3244,9 @@ class ZeroLeakAuditor:
 __all__ = [
     "AuditContext",
     "GATE_IDS",
+    "MUST_BE_CLEAN_MAIN_DB_TABLES",
+    "PRIVATE_MAIN_DB_TABLES",
+    "SECURITY_MUST_BE_CLEAN_MAIN_DB_TABLES",
     "SQLITE_MAGIC",
     "ZeroLeakAuditor",
     "mask_sensitive",

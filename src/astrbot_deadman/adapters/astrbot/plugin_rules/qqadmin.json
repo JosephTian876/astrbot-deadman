@@ -6,6 +6,7 @@
     "astrbot-plugin-qqadmin"
   ],
   "display_name": "Group Admin",
+  "display_name_zh": "QQ群管",
   "config_rules": {
     "clear_paths": [
       "superusers",
@@ -96,7 +97,9 @@
         "path_glob": "qqadmin_data_v3.db",
         "truncate_tables": [
           "audit_logs",
-          "ban_logs",
+          "ban_logs"
+        ],
+        "truncate_tables_when_stripping_private": [
           "private_reports"
         ],
         "delete_where_private": [
@@ -104,19 +107,22 @@
             "table": "group_rules",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "warnings",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "mutes",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [
@@ -136,7 +142,9 @@
         "path_glob": "qqadmin_data.db",
         "truncate_tables": [
           "audit_logs",
-          "ban_logs",
+          "ban_logs"
+        ],
+        "truncate_tables_when_stripping_private": [
           "private_reports"
         ],
         "delete_where_private": [
@@ -144,7 +152,8 @@
             "table": "group_rules",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [

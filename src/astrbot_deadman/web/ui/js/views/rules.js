@@ -1,0 +1,919 @@
+/**
+ * AstrBot Deadman · Rules & Schedule View
+ *
+ * Desktop sticky section jump rail, Profile, Liveness signals, Timing & Cloud
+ * interval, unified `scope-picker.js` (`mode: 'rules'`), AEAD Encryption w/
+ * password eye & strength meter, Notifications + custom `.provider-grid`
+ * 10-platform Webhook & Trusted Contact manager (ZERO native <select>),
+ * GitHub Proxy, and localized OS Scheduled Tasks.
+ * Pure DOM APIs (no raw HTML injection).
+ */
+
+import * as api from '../api.js';
+import * as store from '../store.js';
+import { t, getLang, localizeTaskState, getWebhookMeta, listWebhookProviders } from '../i18n.js';
+import { createIcon } from '../icons.js';
+import { createSegmented } from '../ui/segmented.js';
+import { setDrawerOpen } from '../ui/drawer.js';
+import { openModal, closeModal } from '../ui/modal.js';
+import { showToast } from '../ui/toast.js';
+import { mountScopePicker } from '../components/scope-picker.js';
+import {
+  clearEl,
+  isFiniteNum,
+  parseCsvList,
+  maskUrlDisplay,
+  setTag,
+  evaluatePassphraseStrength,
+  wirePasswordToggle,
+  refreshPasswordToggles,
+} from '../format.js';
+
+const $ = (id) => document.getElementById(id);
+
+const CLOUD_INTERVAL_MINUTES = { 1: 720, 3: 240, 6: 120, 12: 60 };
+
+const _ctx = {
+  onRefresh: null,
+  confirmDialog: null,
+  scopePicker: null,
+  cloudIntervalSeg: null,
+  smtpSecuritySeg: null,
+  proxyModeSeg: null,
+  railObserver: null,
+  whModalMode: 'webhook', // 'webhook' | 'contact'
+  whEditIndex: -1,
+  whSelectedProvider: 'telegram',
+};
+
+function syncInputIfNotFocused(el, nextValue) {
+  if (!el) return;
+  if (document.activeElement === el) return;
+  const str = String(nextValue ?? '');
+  if (el.value !== str) el.value = str;
+}
+
+/* ==========================================================================
+   Segmented Controls (Cloud Interval, SMTP Security, Proxy Mode)
+   ========================================================================== */
+
+function mountCloudIntervalSegmented() {
+  const mount = $('cloud-interval-mount');
+  if (!mount) return;
+  if (_ctx.cloudIntervalSeg) {
+    _ctx.cloudIntervalSeg.destroy();
+    _ctx.cloudIntervalSeg = null;
+  }
+  clearEl(mount);
+  const hours = store.getState().draft.timing.cloud_check_interval_hours || 3;
+  _ctx.cloudIntervalSeg = createSegmented({
+    value: String(hours),
+    ariaLabel: t('rules.cloud_interval'),
+    size: 'sm',
+    options: [1, 3, 6, 12].map((h) => ({
+      value: String(h),
+      label: `${h}h · ${CLOUD_INTERVAL_MINUTES[h]}m/mo`,
+    })),
+    onChange(val) {
+      store.setDraftPath('timing.cloud_check_interval_hours', Number(val) || 3);
+    },
+  });
+  mount.appendChild(_ctx.cloudIntervalSeg.element);
+}
+
+function mountSmtpSecuritySegmented() {
+  const mount = $('smtp-security-mount');
+  if (!mount) return;
+  if (_ctx.smtpSecuritySeg) {
+    _ctx.smtpSecuritySeg.destroy();
+    _ctx.smtpSecuritySeg = null;
+  }
+  clearEl(mount);
+  const sec = store.getState().draft.notifications.email.security || 'ssl';
+  _ctx.smtpSecuritySeg = createSegmented({
+    value: sec,
+    ariaLabel: t('rules.smtp_security'),
+    size: 'sm',
+    fullWidth: true,
+    equalWidth: true,
+    options: [
+      { value: 'ssl', label: t('rules.smtp_sec_ssl') },
+      { value: 'starttls', label: t('rules.smtp_sec_starttls') },
+      { value: 'none', label: t('rules.smtp_sec_none') },
+    ],
+    onChange(val) {
+      store.setDraftPath('notifications.email.security', val);
+    },
+  });
+  mount.appendChild(_ctx.smtpSecuritySeg.element);
+}
+
+function mountProxyModeSegmented() {
+  const mount = $('proxy-mode-mount');
+  if (!mount) return;
+  if (_ctx.proxyModeSeg) {
+    _ctx.proxyModeSeg.destroy();
+    _ctx.proxyModeSeg = null;
+  }
+  clearEl(mount);
+  const mode = store.getState().draft.github.proxy_mode || 'system';
+  _ctx.proxyModeSeg = createSegmented({
+    value: mode,
+    ariaLabel: t('rules.proxy_title'),
+    size: 'sm',
+    options: [
+      { value: 'system', label: t('rules.proxy_system') },
+      { value: 'custom', label: t('rules.proxy_custom') },
+      { value: 'direct', label: t('rules.proxy_direct') },
+    ],
+    onChange(val) {
+      store.setDraftPath('github.proxy_mode', val);
+      validateRulesUI();
+    },
+  });
+  mount.appendChild(_ctx.proxyModeSeg.element);
+}
+
+/* ==========================================================================
+   Section Jump Rail (Sticky Smooth Scroll + Active Intersection Highlight)
+   ========================================================================== */
+
+function setupJumpRail() {
+  const rail = $('rules-rail');
+  if (!rail) return;
+
+  const links = Array.from(rail.querySelectorAll('.rail-link'));
+  const setActiveLink = (section) => {
+    links.forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.section === section);
+    });
+  };
+
+  links.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetId = btn.dataset.target;
+      const targetEl = targetId ? $(targetId) : null;
+      if (targetEl) {
+        setActiveLink(btn.dataset.section);
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  });
+
+  if (typeof IntersectionObserver === 'function') {
+    const cards = Array.from(document.querySelectorAll('#view-rules [data-rule-section]'));
+    const intersecting = new Map();
+    _ctx.railObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((e) => {
+          const sec = e.target.getAttribute('data-rule-section');
+          if (!sec) return;
+          if (e.isIntersecting) intersecting.set(sec, e.target);
+          else intersecting.delete(sec);
+        });
+        if (intersecting.size > 0) {
+          const topmost = Array.from(intersecting.entries())
+            .sort((a, b) => a[1].getBoundingClientRect().top - b[1].getBoundingClientRect().top)[0];
+          if (topmost) setActiveLink(topmost[0]);
+        }
+      },
+      { rootMargin: '-12% 0px -68% 0px', threshold: 0 }
+    );
+    cards.forEach((c) => _ctx.railObserver.observe(c));
+  }
+}
+
+export function updateRailDirtyDots() {
+  const rail = $('rules-rail');
+  if (!rail) return;
+  const dirty = new Set(store.getDirtySections());
+  rail.querySelectorAll('.rail-link').forEach((btn) => {
+    btn.classList.toggle('is-dirty', dirty.has(btn.dataset.section));
+  });
+}
+
+export function jumpToSection(sectionId) {
+  const target = $(sectionId);
+  if (!target) return;
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+export function jumpToCrypto({ enableEncryption = false } = {}) {
+  if (enableEncryption) {
+    store.setDraftPath('archive.encryption_enabled', true);
+  }
+  setDrawerOpen($('crypto-passphrase-drawer'), true);
+  const sec = $('sec-crypto');
+  if (sec) {
+    sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  window.setTimeout(() => {
+    const inp = $('input-archive-passphrase');
+    if (inp) inp.focus();
+  }, 260);
+}
+
+/* ==========================================================================
+   Validation & Save Handler
+   ========================================================================== */
+
+export function validateRulesUI() {
+  const check = store.validateDraft();
+  const msgEl = $('config-validation-msg');
+  if (msgEl) {
+    msgEl.textContent = check.valid ? '' : t(check.errorKey);
+    msgEl.classList.toggle('is-hidden', check.valid);
+  }
+  return check.valid;
+}
+
+export async function handleSaveRulesConfig(ev) {
+  if (ev) ev.preventDefault();
+  if (!validateRulesUI()) {
+    const check = store.validateDraft();
+    if (check.errorKey) showToast(t(check.errorKey), 'warn');
+    return false;
+  }
+
+  const res = await store.saveConfigPatch({
+    sections: null,
+    syncCloud: true,
+    language: getLang(),
+    refreshBootstrap: true,
+  });
+
+  if (res.ok) {
+    const smtpPw = $('cfg-smtp-password');
+    if (smtpPw) smtpPw.value = '';
+    showToast(t('toast.config_saved'), 'ok');
+    return true;
+  }
+
+  const errMsg = res.errorKey ? t(res.errorKey) : (res.detail || t('log.failed'));
+  showToast(errMsg, 'danger');
+  return false;
+}
+
+/* ==========================================================================
+   10-Platform Webhook & Post-Release Contact Manager (Custom .provider-grid!)
+   ========================================================================== */
+
+function renderProviderGrid() {
+  const grid = $('wh-provider-grid');
+  if (!grid) return;
+  clearEl(grid);
+  const providers = listWebhookProviders();
+  providers.forEach((p) => {
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = `provider-tile${_ctx.whSelectedProvider === p.id ? ' is-selected' : ''}`;
+    tile.setAttribute('role', 'radio');
+    tile.setAttribute('aria-checked', _ctx.whSelectedProvider === p.id ? 'true' : 'false');
+    tile.dataset.provider = p.id;
+    tile.appendChild(createIcon('send', { size: 12 }));
+    const lbl = document.createElement('span');
+    lbl.textContent = p.label;
+    tile.appendChild(lbl);
+    tile.addEventListener('click', () => {
+      _ctx.whSelectedProvider = p.id;
+      grid.querySelectorAll('.provider-tile').forEach((b) => {
+        const sel = b.dataset.provider === p.id;
+        b.classList.toggle('is-selected', sel);
+        b.setAttribute('aria-checked', sel ? 'true' : 'false');
+      });
+      syncWebhookModalProviderFields();
+    });
+    grid.appendChild(tile);
+  });
+}
+
+function syncWebhookModalProviderFields() {
+  const meta = getWebhookMeta(_ctx.whSelectedProvider);
+  const lang = getLang();
+  const urlEl = $('wh-url');
+  const hintEl = $('wh-provider-hint');
+  const chatWrap = $('wh-chat-id-wrap');
+  const secWrap = $('wh-secret-wrap');
+  if (urlEl) urlEl.placeholder = meta.urlPlaceholder;
+  if (hintEl) hintEl.textContent = meta.hint[lang] || meta.hint.en;
+  if (chatWrap) chatWrap.classList.toggle('is-hidden', !meta.needsChatId);
+  if (secWrap) secWrap.classList.toggle('is-hidden', !meta.needsSecret && _ctx.whSelectedProvider !== 'generic');
+}
+
+function openWebhookModal(mode, index) {
+  _ctx.whModalMode = mode;
+  _ctx.whEditIndex = index;
+  const draft = store.getState().draft;
+  const arr = mode === 'contact' ? draft.notifications.post_release_contacts : draft.notifications.webhooks;
+  const existing = index >= 0 ? arr[index] : null;
+
+  const titleEl = $('modal-webhook-title');
+  if (titleEl) {
+    const titleKey = mode === 'contact'
+      ? (existing ? 'modal.webhook_contact_edit' : 'modal.webhook_contact_add')
+      : (existing ? 'modal.webhook_title_edit' : 'modal.webhook_title_add');
+    titleEl.textContent = t(titleKey);
+  }
+
+  _ctx.whSelectedProvider = existing ? (existing.provider || 'generic') : 'telegram';
+  renderProviderGrid();
+
+  const setVal = (id, v) => {
+    const el = $(id);
+    if (el) el.value = v;
+  };
+  setVal('wh-name', existing ? (existing.name || '') : '');
+  setVal('wh-url', existing ? (existing.url || '') : '');
+  setVal('wh-chat-id', existing ? (existing.chat_id || '') : '');
+  const pendingSec = existing && existing.secret_key && draft.pendingSecrets[existing.secret_key]
+    ? draft.pendingSecrets[existing.secret_key]
+    : '';
+  setVal('wh-secret', pendingSec);
+
+  const enEl = $('wh-enabled');
+  if (enEl) enEl.checked = existing ? existing.enabled !== false : true;
+  const resEl = $('wh-test-result');
+  if (resEl) resEl.classList.add('is-hidden');
+
+  syncWebhookModalProviderFields();
+  openModal('modal-webhook', { initialFocus: 'wh-name' });
+}
+
+function buildWebhookFromModal() {
+  const provider = (_ctx.whSelectedProvider || 'generic').trim().toLowerCase();
+  const name = ($('wh-name')?.value || '').trim() || provider;
+  const url = ($('wh-url')?.value || '').trim();
+  const chatId = ($('wh-chat-id')?.value || '').trim();
+  const rawSecret = ($('wh-secret')?.value || '').trim();
+  const enabled = Boolean($('wh-enabled')?.checked);
+
+  const draft = store.getState().draft;
+  const arr = _ctx.whModalMode === 'contact' ? draft.notifications.post_release_contacts : draft.notifications.webhooks;
+  const existing = _ctx.whEditIndex >= 0 ? arr[_ctx.whEditIndex] : null;
+
+  let secretKey = existing && existing.secret_key ? existing.secret_key : '';
+  if (rawSecret && !secretKey) {
+    secretKey = `wh_${_ctx.whModalMode}_${provider}_${Date.now().toString(36)}`;
+  }
+
+  return {
+    configObj: {
+      name,
+      provider,
+      enabled,
+      url,
+      url_secret_key: existing && existing.url_secret_key ? existing.url_secret_key : '',
+      secret_key: secretKey,
+      chat_id: chatId,
+      events: existing && Array.isArray(existing.events) ? existing.events : [],
+      timeout_seconds: (existing && existing.timeout_seconds) || 20,
+    },
+    rawSecret,
+  };
+}
+
+async function runSingleWebhookTest(whObj, btnEl, resultBoxEl, rawSecretOverride) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const pending = store.getState().draft.pendingSecrets || {};
+    const payload = { ...whObj };
+    const rawSec = rawSecretOverride !== undefined
+      ? rawSecretOverride
+      : (whObj.secret_key && pending[whObj.secret_key] ? pending[whObj.secret_key] : '');
+    if (rawSec) payload.secret = rawSec;
+    const res = await api.testWebhook(payload);
+    const detail = (res.data && res.data.detail) || (res.ok ? 'OK' : t('log.failed'));
+    if (resultBoxEl) {
+      resultBoxEl.className = `proxy-test-result mono mt-12 ${res.ok ? 'is-ok' : 'is-danger'}`;
+      resultBoxEl.textContent = detail;
+    }
+    if (res.ok) showToast(t('toast.webhook_test_ok'), 'ok');
+    else showToast(t('toast.webhook_test_fail', { detail }), 'danger');
+  } catch (err) {
+    showToast(t('toast.webhook_test_fail', { detail: String(err) }), 'danger');
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+function renderWebhookList(mode) {
+  const container = $(mode === 'contact' ? 'contacts-list' : 'webhook-list');
+  if (!container) return;
+  const draft = store.getState().draft;
+  const arr = mode === 'contact' ? draft.notifications.post_release_contacts : draft.notifications.webhooks;
+  clearEl(container);
+
+  if (!arr.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-line mono';
+    empty.textContent = t(mode === 'contact' ? 'rules.contacts_empty' : 'rules.webhooks_empty');
+    container.appendChild(empty);
+    return;
+  }
+
+  arr.forEach((item, idx) => {
+    const row = document.createElement('div');
+    row.className = 'channel-row';
+
+    const info = document.createElement('div');
+    info.className = 'channel-info';
+
+    const led = document.createElement('span');
+    led.className = `led ${item.enabled !== false ? 'led-ok' : 'led-idle'}`;
+    led.setAttribute('aria-hidden', 'true');
+
+    const meta = getWebhookMeta(item.provider);
+    const badge = document.createElement('span');
+    badge.className = 'tag tag-neutral mono';
+    badge.textContent = (meta.label[getLang()] || String(item.provider || 'generic')).toUpperCase();
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'channel-name';
+    nameEl.textContent = item.name || item.provider || 'webhook';
+
+    const urlEl = document.createElement('span');
+    urlEl.className = 'channel-url mono';
+    urlEl.textContent = maskUrlDisplay(item.url);
+
+    info.appendChild(led);
+    info.appendChild(badge);
+    info.appendChild(nameEl);
+    info.appendChild(urlEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'channel-actions';
+
+    const btnTest = document.createElement('button');
+    btnTest.type = 'button';
+    btnTest.className = 'hw-btn hw-btn-micro';
+    btnTest.textContent = t('common.test');
+    btnTest.addEventListener('click', () => runSingleWebhookTest(item, btnTest));
+
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'hw-btn hw-btn-micro';
+    btnEdit.appendChild(createIcon('edit', { size: 11 }));
+    const editLbl = document.createElement('span');
+    editLbl.textContent = t('common.edit');
+    btnEdit.appendChild(editLbl);
+    btnEdit.addEventListener('click', () => openWebhookModal(mode, idx));
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'hw-btn hw-btn-micro hw-btn-danger-outline';
+    btnDel.appendChild(createIcon('trash', { size: 11 }));
+    const delLbl = document.createElement('span');
+    delLbl.textContent = t('common.delete');
+    btnDel.appendChild(delLbl);
+    btnDel.addEventListener('click', () => {
+      store.updateDraft((d) => {
+        const list = mode === 'contact' ? d.notifications.post_release_contacts : d.notifications.webhooks;
+        list.splice(idx, 1);
+      });
+    });
+
+    actions.appendChild(btnTest);
+    actions.appendChild(btnEdit);
+    actions.appendChild(btnDel);
+
+    row.appendChild(info);
+    row.appendChild(actions);
+    container.appendChild(row);
+  });
+}
+
+/* ==========================================================================
+   Passphrase, Proxy & Scheduled Tasks Actions
+   ========================================================================== */
+
+function updatePassphraseStrengthUI() {
+  const inp = $('input-archive-passphrase');
+  const bar = $('passphrase-strength-bar');
+  const lbl = $('passphrase-strength-label');
+  const info = evaluatePassphraseStrength(inp ? inp.value : '');
+  if (bar) bar.className = `strength-fill ${info.cls}`;
+  if (lbl) lbl.textContent = t(info.key);
+}
+
+async function handleSavePassphrase() {
+  const inp = $('input-archive-passphrase');
+  const pass = inp ? inp.value : '';
+  if (pass.length < 8) {
+    showToast(t('err.empty_passphrase'), 'warn');
+    return;
+  }
+  const btn = $('btn-save-passphrase');
+  if (btn) btn.disabled = true;
+  const res = await api.savePassphrase({ passphrase: pass, clear: false });
+  if (btn) btn.disabled = false;
+  if (inp) inp.value = '';
+  updatePassphraseStrengthUI();
+
+  if (res.ok) {
+    showToast(t('toast.passphrase_saved'), 'ok');
+    if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+  }
+}
+
+async function handleClearPassphrase() {
+  const ok = _ctx.confirmDialog
+    ? await _ctx.confirmDialog({
+        title: t('confirm.clear_pass_title'),
+        desc: t('confirm.clear_pass_desc'),
+        danger: true,
+      })
+    : true;
+  if (!ok) return;
+
+  const res = await api.savePassphrase({ clear: true });
+  if (res.ok) {
+    store.setDraftPath('archive.encryption_enabled', false);
+    setDrawerOpen($('crypto-passphrase-drawer'), false);
+    showToast(t('toast.passphrase_cleared'), 'ok');
+    if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+  }
+}
+
+async function handleTestGithub() {
+  const btn = $('btn-test-github');
+  if (btn) btn.disabled = true;
+  const gh = store.getState().draft.github;
+  const res = await api.postAction('test-github', {
+    proxy_mode: gh.proxy_mode,
+    proxy_url: gh.proxy_mode === 'custom' ? gh.proxy_url.trim() : '',
+  });
+  if (btn) btn.disabled = false;
+
+  const box = $('proxy-test-result');
+  if (box) {
+    const d = res.data || {};
+    const ok = Boolean(res.ok && d.ok !== false);
+    box.className = `proxy-test-result mono ${ok ? 'is-ok' : 'is-danger'}`;
+    const latency = isFiniteNum(d.latency_ms) ? `${Math.round(d.latency_ms)} ms` : '';
+    const proxyUsed = d.proxy_used ? ` · ${d.proxy_used}` : '';
+    box.textContent = `${ok ? t('audit.gate_pass') : t('audit.gate_fail')} ${latency}${proxyUsed} · ${d.detail || d.error || ''}`;
+  }
+}
+
+async function handleTasksAction(install) {
+  if (!install && _ctx.confirmDialog) {
+    const ok = await _ctx.confirmDialog({
+      title: t('confirm.uninstall_tasks_title'),
+      desc: t('confirm.uninstall_tasks_desc'),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  const res = await api.manageTasks(install);
+  if (res.ok) {
+    showToast(install ? t('toast.tasks_installed') : t('toast.tasks_uninstalled'), 'ok');
+    if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+  }
+}
+
+/* ==========================================================================
+   Renderers (Fully Driven by Reactive Store!)
+   ========================================================================== */
+
+export function renderTasks() {
+  const st = store.getState();
+  const osDesc = $('tasks-os-desc');
+  if (osDesc) {
+    const p = String(st.platform || '').toLowerCase();
+    const descKey = p.startsWith('win')
+      ? 'rules.tasks_desc_win'
+      : p.startsWith('darwin')
+        ? 'rules.tasks_desc_mac'
+        : p.startsWith('linux')
+          ? 'rules.tasks_desc_linux'
+          : 'rules.tasks_desc_generic';
+    osDesc.textContent = t(descKey);
+  }
+
+  const list = $('task-list');
+  if (!list) return;
+  clearEl(list);
+  const tasks = Array.isArray(st.tasks) ? st.tasks : [];
+  if (!tasks.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-line mono';
+    empty.textContent = t('rules.tasks_empty');
+    list.appendChild(empty);
+    return;
+  }
+
+  tasks.forEach((tk) => {
+    const row = document.createElement('div');
+    row.className = 'task-item';
+
+    const main = document.createElement('div');
+    main.className = 'task-main';
+    const lbl = document.createElement('span');
+    lbl.className = 'task-label mono';
+    lbl.textContent = tk.name || 'deadman-task';
+    main.appendChild(lbl);
+
+    const meta = document.createElement('div');
+    meta.className = 'task-meta mono';
+    const rawSt = String(tk.state || tk.status || 'unknown');
+    const stLow = rawSt.toLowerCase();
+    const badge = document.createElement('span');
+    badge.className = `tag mono ${
+      stLow === 'ready' || stLow === 'running' || stLow === 'active'
+        ? 'tag-ok'
+        : stLow.includes('error')
+          ? 'tag-danger'
+          : 'tag-neutral'
+    }`;
+    // Fully localized task state (no raw 'Ready' / 'Last:' / 'Next:' in zh!)
+    badge.textContent = localizeTaskState(rawSt);
+    meta.appendChild(badge);
+
+    if (tk.last_run) {
+      const lr = document.createElement('span');
+      lr.textContent = t('task.last_run', { time: tk.last_run });
+      meta.appendChild(lr);
+    }
+    if (tk.next_run) {
+      const nr = document.createElement('span');
+      nr.textContent = t('task.next_run', { time: tk.next_run });
+      meta.appendChild(nr);
+    }
+
+    row.appendChild(main);
+    row.appendChild(meta);
+    list.appendChild(row);
+  });
+}
+
+export function renderRules({ rebuildSegmented = false } = {}) {
+  const st = store.getState();
+  const d = st.draft;
+  const flags = st.serverFlags;
+
+  if (rebuildSegmented) {
+    mountCloudIntervalSegmented();
+    mountSmtpSecuritySegmented();
+    mountProxyModeSegmented();
+    renderProviderGrid();
+    refreshPasswordToggles($('view-rules'));
+    refreshPasswordToggles($('modal-webhook'));
+  }
+
+  // Server read-only credential badges
+  setTag(
+    $('badge-webhook-keepalive-token'),
+    flags.has_webhook_keepalive_token ? t('common.configured') : t('common.not_configured'),
+    flags.has_webhook_keepalive_token ? 'tag-ok' : 'tag-neutral'
+  );
+  setTag(
+    $('crypto-passphrase-badge'),
+    flags.has_archive_passphrase ? t('common.configured') : t('common.not_configured'),
+    flags.has_archive_passphrase ? 'tag-ok' : 'tag-neutral'
+  );
+  setTag(
+    $('email-configured-badge'),
+    flags.has_smtp_password ? t('common.configured') : t('common.not_configured'),
+    flags.has_smtp_password ? 'tag-ok' : 'tag-neutral'
+  );
+
+  // Profile
+  syncInputIfNotFocused($('cfg-brand-name'), d.profile.brand_name);
+  syncInputIfNotFocused($('cfg-bot-name'), d.profile.bot_name);
+
+  // Liveness
+  const setChk = (id, v) => {
+    const el = $(id);
+    if (el) el.checked = Boolean(v);
+  };
+  setChk('cfg-os-idle', d.activity.os_idle_enabled);
+  setChk('cfg-astrbot-chat', d.activity.astrbot_chat_enabled);
+  setDrawerOpen($('astrbot-chat-drawer'), d.activity.astrbot_chat_enabled);
+  syncInputIfNotFocused($('cfg-astrbot-owner-ids'), (d.activity.astrbot_owner_ids || []).join(', '));
+  setChk('cfg-webhook-keepalive', d.activity.webhook_keepalive_enabled);
+
+  // Timing
+  syncInputIfNotFocused($('cfg-backup-interval-days'), d.timing.backup_interval_days);
+  document.querySelectorAll('#backup-interval-presets .preset-btn').forEach((btn) => {
+    btn.classList.toggle('is-selected', Number(btn.dataset.days) === Number(d.timing.backup_interval_days));
+  });
+  syncInputIfNotFocused($('cfg-warning-hours'), d.timing.warning_hours);
+  syncInputIfNotFocused($('cfg-trigger-hours'), d.timing.trigger_hours);
+  const popupMins = Number(d.timing.popup_seconds || 300) / 60;
+  syncInputIfNotFocused($('cfg-popup-minutes'), Number.isInteger(popupMins) ? popupMins : popupMins.toFixed(1));
+  syncInputIfNotFocused($('cfg-cloud-grace-minutes'), d.timing.cloud_grace_minutes);
+
+  const cHours = d.timing.cloud_check_interval_hours || 3;
+  if (_ctx.cloudIntervalSeg) _ctx.cloudIntervalSeg.setValue(String(cHours), { silent: true });
+  const mins = CLOUD_INTERVAL_MINUTES[cHours] || 240;
+  const minsReadout = $('cloud-minutes-readout');
+  if (minsReadout) {
+    minsReadout.textContent = `${t('common.minutes_per_month', { mins })} ${t('common.free_quota_note')}`;
+  }
+  const wdInfo = $('cloud-watchdog-info');
+  if (wdInfo) wdInfo.textContent = t('rules.watchdog_note', { days: d.timing.cloud_watchdog_days || 45 });
+
+  // AEAD Encryption
+  setChk('cfg-encryption-enabled', d.archive.encryption_enabled);
+  setDrawerOpen($('crypto-passphrase-drawer'), d.archive.encryption_enabled);
+  updatePassphraseStrengthUI();
+
+  // Notifications
+  setChk('cfg-astrbot-im-enabled', d.notifications.astrbot_im.enabled);
+  setDrawerOpen($('im-config-drawer'), d.notifications.astrbot_im.enabled);
+  syncInputIfNotFocused($('cfg-im-api-url'), d.notifications.astrbot_im.api_url);
+  syncInputIfNotFocused($('cfg-im-target-umo'), d.notifications.astrbot_im.target_umo);
+
+  setChk('cfg-desktop-notify', d.notifications.desktop.enabled);
+
+  const mail = d.notifications.email;
+  setChk('cfg-email-enabled', mail.enabled);
+  setDrawerOpen($('email-config-drawer'), mail.enabled);
+  syncInputIfNotFocused($('cfg-smtp-host'), mail.smtp_host);
+  syncInputIfNotFocused($('cfg-smtp-port'), mail.smtp_port);
+  syncInputIfNotFocused($('cfg-smtp-user'), mail.username);
+  syncInputIfNotFocused($('cfg-smtp-from'), mail.from_addr);
+  syncInputIfNotFocused($('cfg-email-to'), (mail.to_addrs || []).join(', '));
+  if (_ctx.smtpSecuritySeg) _ctx.smtpSecuritySeg.setValue(mail.security || 'ssl', { silent: true });
+
+  setChk('cfg-cloud-prewarning', d.notifications.cloud_prewarning_enabled);
+  renderWebhookList('webhook');
+  renderWebhookList('contact');
+  syncInputIfNotFocused($('cfg-post-release-emails'), (d.notifications.post_release_emails || []).join(', '));
+
+  // Proxy
+  const pMode = d.github.proxy_mode || 'system';
+  if (_ctx.proxyModeSeg) _ctx.proxyModeSeg.setValue(pMode, { silent: true });
+  const modeLabelKey = pMode === 'custom' ? 'rules.proxy_custom' : pMode === 'direct' ? 'rules.proxy_direct' : 'rules.proxy_system';
+  setTag($('proxy-mode-badge'), t(modeLabelKey), pMode === 'direct' ? 'tag-neutral' : 'tag-ok');
+
+  const customField = $('custom-proxy-field');
+  const proxyUrlInp = $('cfg-github-proxy-url');
+  if (customField) customField.classList.toggle('is-hidden', pMode !== 'custom');
+  if (proxyUrlInp) {
+    proxyUrlInp.disabled = pMode !== 'custom';
+    syncInputIfNotFocused(proxyUrlInp, d.github.proxy_url);
+  }
+
+  const sysProxy = flags.detected_system_proxy || '';
+  const sysLed = $('sys-proxy-led');
+  const sysReadout = $('sys-proxy-readout');
+  if (sysLed) sysLed.className = `led ${sysProxy ? 'led-ok' : 'led-idle'}`;
+  if (sysReadout) {
+    sysReadout.textContent = sysProxy ? t('rules.proxy_sys_detect', { val: sysProxy }) : t('rules.proxy_sys_none');
+  }
+
+  validateRulesUI();
+  updateRailDirtyDots();
+  renderTasks();
+  if (_ctx.scopePicker && rebuildSegmented) _ctx.scopePicker.render();
+}
+
+export function initRules({ onRefresh, confirmDialog } = {}) {
+  _ctx.onRefresh = onRefresh || null;
+  _ctx.confirmDialog = confirmDialog || null;
+
+  mountCloudIntervalSegmented();
+  mountSmtpSecuritySegmented();
+  mountProxyModeSegmented();
+  setupJumpRail();
+
+  // Mount unified Scope Picker in Rules mode
+  _ctx.scopePicker = mountScopePicker($('rules-scope-mount'), {
+    mode: 'rules',
+    onJumpToCrypto: ({ enableEncryption }) => jumpToCrypto({ enableEncryption }),
+  });
+
+  // Wire password eye toggles
+  wirePasswordToggle($('input-archive-passphrase'), $('btn-toggle-passphrase-eye'));
+  wirePasswordToggle($('cfg-smtp-password'), $('btn-toggle-smtp-eye'));
+  wirePasswordToggle($('wh-secret'), $('btn-toggle-wh-secret-eye'));
+
+  // Form submission
+  const form = $('config-form');
+  if (form) form.addEventListener('submit', handleSaveRulesConfig);
+
+  // Bind reactive draft mutations
+  const onInput = (id, fn) => {
+    const el = $(id);
+    if (el) el.addEventListener('input', () => fn(el));
+  };
+  const onChange = (id, fn) => {
+    const el = $(id);
+    if (el) el.addEventListener('change', () => fn(el));
+  };
+
+  onInput('cfg-brand-name', (el) => store.setDraftPath('profile.brand_name', el.value));
+  onInput('cfg-bot-name', (el) => store.setDraftPath('profile.bot_name', el.value));
+
+  onChange('cfg-os-idle', (el) => store.setDraftPath('activity.os_idle_enabled', el.checked));
+  onChange('cfg-astrbot-chat', (el) => store.setDraftPath('activity.astrbot_chat_enabled', el.checked));
+  onInput('cfg-astrbot-owner-ids', (el) => store.setDraftPath('activity.astrbot_owner_ids', parseCsvList(el.value)));
+  onChange('cfg-webhook-keepalive', (el) => store.setDraftPath('activity.webhook_keepalive_enabled', el.checked));
+
+  const copyKaBtn = $('btn-copy-keepalive-endpoint');
+  if (copyKaBtn) {
+    copyKaBtn.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const endpoint = `${window.location.origin}/api/webhooks/keepalive`;
+      const ok = await api.copyText(endpoint);
+      showToast(t(ok ? 'toast.copy_ok' : 'toast.copy_fail'), ok ? 'ok' : 'warn', 2200);
+    });
+  }
+
+  onInput('cfg-backup-interval-days', (el) => store.setDraftPath('timing.backup_interval_days', Number(el.value)));
+  document.querySelectorAll('#backup-interval-presets .preset-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      store.setDraftPath('timing.backup_interval_days', Number(btn.dataset.days) || 7);
+    });
+  });
+  onInput('cfg-warning-hours', (el) => store.setDraftPath('timing.warning_hours', Number(el.value)));
+  onInput('cfg-trigger-hours', (el) => store.setDraftPath('timing.trigger_hours', Number(el.value)));
+  onInput('cfg-popup-minutes', (el) => store.setDraftPath('timing.popup_seconds', Math.round(Number(el.value) * 60)));
+  onInput('cfg-cloud-grace-minutes', (el) => store.setDraftPath('timing.cloud_grace_minutes', Number(el.value)));
+
+  onChange('cfg-encryption-enabled', (el) => store.setDraftPath('archive.encryption_enabled', el.checked));
+  onInput('input-archive-passphrase', updatePassphraseStrengthUI);
+  const btnSavePass = $('btn-save-passphrase');
+  if (btnSavePass) btnSavePass.addEventListener('click', handleSavePassphrase);
+  const btnClearPass = $('btn-clear-passphrase');
+  if (btnClearPass) btnClearPass.addEventListener('click', handleClearPassphrase);
+
+  onChange('cfg-astrbot-im-enabled', (el) => store.setDraftPath('notifications.astrbot_im.enabled', el.checked));
+  onInput('cfg-im-api-url', (el) => store.setDraftPath('notifications.astrbot_im.api_url', el.value));
+  onInput('cfg-im-target-umo', (el) => store.setDraftPath('notifications.astrbot_im.target_umo', el.value));
+  onChange('cfg-desktop-notify', (el) => store.setDraftPath('notifications.desktop.enabled', el.checked));
+  onChange('cfg-email-enabled', (el) => store.setDraftPath('notifications.email.enabled', el.checked));
+  onInput('cfg-smtp-host', (el) => store.setDraftPath('notifications.email.smtp_host', el.value));
+  onInput('cfg-smtp-port', (el) => store.setDraftPath('notifications.email.smtp_port', Number(el.value) || 465));
+  onInput('cfg-smtp-user', (el) => store.setDraftPath('notifications.email.username', el.value));
+  onInput('cfg-smtp-from', (el) => store.setDraftPath('notifications.email.from_addr', el.value));
+  onInput('cfg-email-to', (el) => store.setDraftPath('notifications.email.to_addrs', parseCsvList(el.value)));
+  onInput('cfg-smtp-password', (el) => store.setDraftPath('pendingSmtpPassword', el.value));
+  onChange('cfg-cloud-prewarning', (el) => store.setDraftPath('notifications.cloud_prewarning_enabled', el.checked));
+  onInput('cfg-post-release-emails', (el) => store.setDraftPath('notifications.post_release_emails', parseCsvList(el.value)));
+
+  onInput('cfg-github-proxy-url', (el) => store.setDraftPath('github.proxy_url', el.value));
+  const btnTestGh = $('btn-test-github');
+  if (btnTestGh) btnTestGh.addEventListener('click', handleTestGithub);
+
+  // Tasks
+  const btnInst = $('btn-tasks-install');
+  const btnUninst = $('btn-tasks-uninstall');
+  if (btnInst) btnInst.addEventListener('click', () => handleTasksAction(true));
+  if (btnUninst) btnUninst.addEventListener('click', () => handleTasksAction(false));
+
+  // Webhooks & Contacts Modal
+  const btnAddWh = $('btn-add-webhook');
+  const btnAddCt = $('btn-add-contact');
+  if (btnAddWh) btnAddWh.addEventListener('click', () => openWebhookModal('webhook', -1));
+  if (btnAddCt) btnAddCt.addEventListener('click', () => openWebhookModal('contact', -1));
+
+  const closeWh = () => closeModal('modal-webhook');
+  if ($('btn-close-webhook-modal')) $('btn-close-webhook-modal').addEventListener('click', closeWh);
+  if ($('btn-webhook-modal-cancel')) $('btn-webhook-modal-cancel').addEventListener('click', closeWh);
+
+  const btnWhTest = $('btn-webhook-modal-test');
+  if (btnWhTest) {
+    btnWhTest.addEventListener('click', () => {
+      const { configObj, rawSecret } = buildWebhookFromModal();
+      if (!configObj.url) {
+        showToast(t('err.empty_webhook_url'), 'warn');
+        return;
+      }
+      runSingleWebhookTest(configObj, btnWhTest, $('wh-test-result'), rawSecret);
+    });
+  }
+
+  const btnWhSave = $('btn-webhook-modal-save');
+  if (btnWhSave) {
+    btnWhSave.addEventListener('click', () => {
+      const { configObj, rawSecret } = buildWebhookFromModal();
+      if (!configObj.url) {
+        showToast(t('err.empty_webhook_url'), 'warn');
+        return;
+      }
+      store.updateDraft((d) => {
+        if (rawSecret && configObj.secret_key) {
+          d.pendingSecrets[configObj.secret_key] = rawSecret;
+        }
+        const list = _ctx.whModalMode === 'contact' ? d.notifications.post_release_contacts : d.notifications.webhooks;
+        if (_ctx.whEditIndex >= 0) list[_ctx.whEditIndex] = configObj;
+        else list.push(configObj);
+      });
+      closeModal('modal-webhook');
+    });
+  }
+
+  // Subscribe to store updates so Rules stays 100% reactive
+  store.subscribe(() => {
+    renderRules({ rebuildSegmented: false });
+  }, ['bootstrap', 'draft', 'dirty']);
+}

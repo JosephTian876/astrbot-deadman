@@ -6,6 +6,7 @@
     "astrbot-plugin-video-watch"
   ],
   "display_name": "Video Watch",
+  "display_name_zh": "陪伴刷视频",
   "config_rules": {
     "clear_paths": [
       "cookie",
@@ -118,7 +119,9 @@
           "gate_audit",
           "watchlist",
           "auth_sessions",
-          "cookies",
+          "cookies"
+        ],
+        "truncate_tables_when_stripping_private": [
           "private_subscriptions",
           "watch_history_private"
         ],
@@ -127,19 +130,22 @@
             "table": "subscriptions",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "push_targets",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "watch_history",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [

@@ -6,6 +6,7 @@
     "astrbot-plugin-memory-companion"
   ],
   "display_name": "Memory Companion",
+  "display_name_zh": "记忆伴侣",
   "config_rules": {
     "clear_paths": [
       "api_key",
@@ -13,17 +14,20 @@
       "llm_api_key",
       "owner_id",
       "owner_ids",
-      "admin_ids",
-      "private_whitelist",
-      "private_umos"
+      "admin_ids"
     ],
-    "reset_values": {
+    "reset_values": {},
+    "reset_values_when_stripping_private": {
       "enable_private_memory": false
     },
     "filter_whitelist_groups": [
       "group_whitelist",
       "whitelist_groups",
       "enabled_groups"
+    ],
+    "filter_whitelist_private": [
+      "private_whitelist",
+      "private_umos"
     ]
   },
   "data_rules": {
@@ -55,10 +59,6 @@
       "**/temp/**",
       "logs/**",
       "**/logs/**",
-      "private/**",
-      "**/private/**",
-      "dm/**",
-      "**/dm/**",
       "*.log",
       "*.jsonl",
       "*.bak*",
@@ -66,6 +66,12 @@
       "*-wal",
       "*-shm",
       "*-journal"
+    ],
+    "exclude_globs_when_stripping_private": [
+      "private/**",
+      "**/private/**",
+      "dm/**",
+      "**/dm/**"
     ],
     "reset_json": {},
     "json_transforms": [
@@ -105,10 +111,6 @@
       {
         "path_glob": "memory_companion.db",
         "truncate_tables": [
-          "private_memories",
-          "dm_memories",
-          "user_profiles",
-          "owner_notes",
           "extraction_logs",
           "pending_tasks",
           "injection_logs",
@@ -119,6 +121,12 @@
           "import_batches",
           "shadow_rebuild_dirty"
         ],
+        "truncate_tables_when_stripping_private": [
+          "private_memories",
+          "dm_memories",
+          "user_profiles",
+          "owner_notes"
+        ],
         "delete_where_private": [
           {
             "table": "memories",
@@ -126,7 +134,8 @@
             "scope_column": "scope",
             "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct", "personal"],
             "user_column": "subject_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "memories",
@@ -134,41 +143,50 @@
             "scope_column": "scope_type",
             "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct", "personal"],
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "memory_person_links",
             "scope_column": "scope",
             "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
-            "user_column": "user_id"
+            "user_column": "user_id",
+            "platform_column": "platform"
           },
           {
             "table": "timeline",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "knowledge_nodes",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "knowledge_edges",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "knowledge_node_aliases",
+            "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "relationship_edges",
+            "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "capture_sources",
@@ -178,25 +196,29 @@
             "table": "summary_batches",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "memory_image_assets",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "message_source_tombstones",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "portrait_evidence",
             "umo_column": "session_id",
             "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "platform_column": "platform"
           },
           {
             "table": "portrait_facts",
@@ -210,12 +232,15 @@
           },
           {
             "table": "person_weights",
-            "user_column": "user_id"
+            "user_column": "user_id",
+            "platform_column": "platform"
           },
           {
             "table": "identities",
             "scope_column": "platform",
-            "private_scope_values": ["webchat", "dashboard", "wecom", "weixin_oc", "weixin_official_account"]
+            "private_scope_values": ["webchat", "dashboard", "wecom", "weixin_oc", "weixin_official_account"],
+            "user_column": "user_id",
+            "platform_column": "platform"
           },
           {
             "table": "session_revisions",
@@ -227,7 +252,8 @@
             "scope_column": "scope_type",
             "private_scope_values": ["private", "dm", "friend", "user", "owner"],
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "facts",
@@ -235,7 +261,8 @@
             "scope_column": "scope_type",
             "private_scope_values": ["private", "dm", "friend", "user", "owner"],
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [

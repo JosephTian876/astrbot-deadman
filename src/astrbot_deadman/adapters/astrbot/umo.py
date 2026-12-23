@@ -370,8 +370,14 @@ def extract_group_id(
             candidate = session_id[len(prefix) :]
             return candidate if candidate not in owner_set else None
 
-    # 7. Platform-specific "{sender_id}_{group_id}" unique_session decomposition
-    if ptype in _UNDERSCORE_UNIQUE_SESSION_PLATFORMS and "_" in session_id:
+    # 7. Platform-specific "{sender_id}_{group_id}" unique_session decomposition.
+    # Never split colon-bearing session IDs (prevents nested UMOs or Matrix room IDs
+    # from being sliced into bogus fragments like "qq:GroupMessage:<id>").
+    if (
+        ptype in _UNDERSCORE_UNIQUE_SESSION_PLATFORMS
+        and "_" in session_id
+        and ":" not in session_id
+    ):
         if ptype == "matrix" and session_id.startswith("!"):
             return session_id
         left, right = session_id.split("_", 1)
@@ -429,7 +435,11 @@ def extract_sender_id_from_umo(
     for oid in sorted(owner_set, key=len, reverse=True):
         if session_id.startswith(f"{oid}_"):
             return oid
-    if ptype in _UNDERSCORE_UNIQUE_SESSION_PLATFORMS and "_" in session_id:
+    if (
+        ptype in _UNDERSCORE_UNIQUE_SESSION_PLATFORMS
+        and "_" in session_id
+        and ":" not in session_id
+    ):
         if not session_id.startswith(_NON_COMPOUND_GROUP_PREFIXES):
             return session_id.split("_", 1)[0] or None
     if _DIGITS_PAIR_RE.match(session_id):
@@ -548,6 +558,267 @@ def discover_owner_ids(
     return owners
 
 
+def parse_or_synthesize_group_ref(
+    platform_id: str,
+    raw_user_id: str,
+    platform_types: Optional[Mapping[str, str]] = None,
+    *,
+    owner_ids: Collection[str] = (),
+) -> Optional[Tuple[str, str]]:
+    """Resolve ``(canonical_platform_id, canonical_group_id)`` without double-wrapping UMOs.
+
+    AstrBot 4.30+ writes full UMOs (e.g. ``onebot_qq:GroupMessage:123456``) into
+    ``platform_message_history.user_id``, whereas older rows store bare session/group IDs.
+    This shared helper parses full UMOs directly (returning ``None`` for any private UMO)
+    and only synthesizes ``<platform_id>:GroupMessage:<raw_user_id>`` when ``raw_user_id``
+    is not already a valid UMO.
+    """
+    pid = str(platform_id or "").strip()
+    uid = str(raw_user_id or "").strip()
+    if not uid:
+        return None
+
+    parsed = parse_umo(uid)
+    if parsed is not None:
+        if is_private_umo(parsed, platform_types=platform_types):
+            return None
+        gid = extract_group_id(parsed, owner_ids, platform_types=platform_types)
+        if gid is None:
+            return None
+        return parsed.platform_id, gid
+
+    if not pid or uid.startswith("webchat!"):
+        return None
+    ptype = normalize_platform_type((platform_types or {}).get(pid) or pid)
+    if ptype in PRIVATE_ONLY_PLATFORMS:
+        return None
+
+    synthetic = ParsedUmo(platform_id=pid, message_type=MESSAGE_TYPE_GROUP, session_id=uid)
+    gid = extract_group_id(synthetic, owner_ids, platform_types=platform_types)
+    if gid is None:
+        return None
+    return pid, gid
+
+
+def _mask_token(token: str) -> str:
+    """Mask an opaque identifier while preserving minimal prefix/suffix cues."""
+    s = token.strip()
+    n = len(s)
+    if n == 0:
+        return ""
+    if n <= 2:
+        return "*" * max(n, 2)
+    if n <= 4:
+        return f"{s[0]}{'*' * (n - 1)}"
+    if n <= 6:
+        return f"{s[0]}****{s[-1]}"
+    if n <= 10:
+        return f"{s[:2]}****{s[-2:]}"
+    return f"{s[:3]}****{s[-4:]}"
+
+
+def mask_private_id(session_id: str) -> str:
+    """Produce a screenshot-safe masked display ID for a private session identifier.
+
+    Examples::
+        "15000027"                                  -> "15****27"
+        "webchat!user123!11223344-5566-7788-9f2a"   -> "webchat!u***!9f2a"
+        "chat%abcdef123456"                         -> "chat%abc****3456"
+        "@alice:matrix.example.org"                 -> "@a***:ma***"
+    """
+    raw = str(session_id or "").strip()
+    if not raw:
+        return ""
+
+    parsed = parse_umo(raw)
+    sid = parsed.session_id if parsed is not None else raw
+
+    wc = parse_webchat_session(sid)
+    if wc is not None:
+        user, cid = wc
+        masked_user = f"{user[0]}***" if user else "***"
+        masked_cid = cid[-4:] if len(cid) > 4 else "****"
+        return f"webchat!{masked_user}!{masked_cid}"
+
+    for prefix in ("chat%", "note%"):
+        if sid.startswith(prefix):
+            return f"{prefix}{_mask_token(sid[len(prefix):])}"
+
+    if sid.startswith("wecom_ai_bot_wecomai_"):
+        rest = sid[len("wecom_ai_bot_wecomai_") :]
+        return f"wecom_ai_{_mask_token(rest)}"
+
+    if sid.startswith("@") and ":" in sid:
+        local, host = sid[1:].split(":", 1)
+        m_local = f"{local[0]}***" if local else "***"
+        m_host = f"{host[:2]}***" if len(host) >= 2 else "***"
+        return f"@{m_local}:{m_host}"
+
+    return _mask_token(sid)
+
+
+def is_private_whitelisted(
+    umo_or_sid: Union[str, ParsedUmo],
+    private_whitelist: Collection[str],
+    *,
+    platform_id: str = "",
+    platform_types: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True if a private UMO or session ID matches ``private_whitelist``.
+
+    Forgiving across canonical and hand-edited entries while preventing
+    cross-platform bare-ID collisions when both sides specify a platform:
+    - Exact canonical UMO: ``<platform_id>:<FriendMessage|OtherMessage>:<session_id>``
+    - Platform-qualified shorthand: ``<platform_id>:<session_id>``
+    - Bare ``<session_id>``, bare ``webchat!<user>!<cid>``, bare WebChat ``<cid>``
+    - Normalized sender ID via ``extract_sender_id_from_umo()`` (e.g. Misskey
+      ``chat%<id>``/``note%<id>`` or WeCom AI Bot ``wecom_ai_bot_wecomai_<id>``)
+    """
+    if not private_whitelist:
+        return False
+    wl_items = [str(item).strip() for item in private_whitelist if str(item).strip()]
+    if not wl_items:
+        return False
+
+    ptypes = platform_types or {}
+    parsed = parse_umo(umo_or_sid)
+
+    if parsed is not None:
+        if parsed.is_group and not is_private_umo(parsed, platform_types=ptypes):
+            return False
+        target_pid = parsed.platform_id
+        target_sid = parsed.session_id
+        target_umo = parsed.canonical
+        target_ptype = _resolve_platform_type(parsed, None, ptypes)
+    else:
+        raw_sid = str(umo_or_sid or "").strip()
+        if not raw_sid:
+            return False
+        target_pid = str(platform_id or "").strip()
+        target_sid = raw_sid
+        target_umo = ""
+        if not target_pid and raw_sid.startswith("webchat!"):
+            target_pid = "webchat"
+        target_ptype = (
+            normalize_platform_type(ptypes.get(target_pid) or target_pid)
+            if target_pid
+            else ""
+        )
+
+    # Collect equivalent session-level IDs for the target.
+    target_sids: Set[str] = {target_sid}
+    wc = parse_webchat_session(parsed if parsed is not None else target_sid)
+    if wc is not None:
+        target_sids.add(wc[1])  # bare webchat cid
+    if parsed is not None:
+        sender = extract_sender_id_from_umo(parsed, platform_types=ptypes)
+        if sender and not parsed.is_webchat:
+            target_sids.add(sender)
+    else:
+        if target_sid.startswith(("chat%", "note%")):
+            rest = target_sid.split("%", 1)[1]
+            if rest:
+                target_sids.add(rest)
+        elif target_sid.startswith("wecom_ai_bot_wecomai_"):
+            rest = target_sid[len("wecom_ai_bot_wecomai_") :]
+            if rest:
+                target_sids.add(rest)
+
+    def _platforms_compatible(wl_pid: str) -> bool:
+        if not wl_pid or not target_pid:
+            return True
+        if wl_pid == target_pid:
+            return True
+        wl_ptype = normalize_platform_type(ptypes.get(wl_pid) or wl_pid)
+        return bool(wl_ptype and target_ptype and wl_ptype == target_ptype)
+
+    for wl in wl_items:
+        # 1. Direct canonical UMO match
+        if target_umo and wl == target_umo:
+            return True
+
+        # 2. Whitelist entry is a full UMO
+        wl_parsed = parse_umo(wl)
+        if wl_parsed is not None:
+            if wl_parsed.is_group and not is_private_umo(wl_parsed, platform_types=ptypes):
+                continue
+            if not _platforms_compatible(wl_parsed.platform_id):
+                continue
+            wl_sids: Set[str] = {wl_parsed.session_id}
+            wl_wc = parse_webchat_session(wl_parsed)
+            if wl_wc is not None:
+                wl_sids.add(wl_wc[1])
+            wl_sender = extract_sender_id_from_umo(wl_parsed, platform_types=ptypes)
+            if wl_sender and not wl_parsed.is_webchat:
+                wl_sids.add(wl_sender)
+            if target_sids & wl_sids:
+                return True
+            continue
+
+        # 3. Bare webchat!<user>!<cid> shorthand
+        if wl.startswith("webchat!"):
+            if not _platforms_compatible("webchat"):
+                continue
+            wl_wc = parse_webchat_session(wl)
+            wl_sids = {wl}
+            if wl_wc is not None:
+                wl_sids.add(wl_wc[1])
+            if target_sids & wl_sids:
+                return True
+            continue
+
+        # 4. Bare session/CID/sender ID match
+        if wl in target_sids:
+            return True
+
+        # 5. Platform-qualified shorthand "<platform_id>:<session_id>"
+        #    (skip Matrix "@user:homeserver" which starts with "@").
+        if ":" in wl and not wl.startswith("@"):
+            wl_pid, wl_rest = wl.split(":", 1)
+            wl_pid = wl_pid.strip()
+            wl_rest = wl_rest.strip()
+            if wl_pid and wl_rest and _platforms_compatible(wl_pid):
+                wl_sids = {wl_rest}
+                wl_wc = parse_webchat_session(wl_rest)
+                if wl_wc is not None:
+                    wl_sids.add(wl_wc[1])
+                if target_sids & wl_sids:
+                    return True
+
+    return False
+
+
+def extract_platform_enabled_map(
+    cmd_config: Optional[Mapping[str, Any]],
+) -> dict[str, bool]:
+    """Extract ``{platform_id: enabled_bool}`` from AstrBot config (defaults to True)."""
+    mapping: dict[str, bool] = {}
+    if not isinstance(cmd_config, Mapping):
+        return mapping
+    platforms = cmd_config.get("platform")
+    if not isinstance(platforms, list):
+        return mapping
+    for entry in platforms:
+        if not isinstance(entry, Mapping):
+            continue
+        pid = str(entry.get("id") or "").strip()
+        if not pid:
+            continue
+        raw_enable = entry.get("enable", True)
+        if raw_enable is None:
+            enabled = True
+        elif isinstance(raw_enable, bool):
+            enabled = raw_enable
+        elif isinstance(raw_enable, (int, float)):
+            enabled = bool(raw_enable)
+        elif isinstance(raw_enable, str):
+            enabled = raw_enable.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            enabled = bool(raw_enable)
+        mapping[pid] = enabled
+    return mapping
+
+
 def extract_platform_types_from_config(
     cmd_config: Optional[Mapping[str, Any]],
 ) -> dict[str, str]:
@@ -580,12 +851,16 @@ __all__ = [
     "compute_anon_group_id",
     "discover_owner_ids",
     "extract_group_id",
+    "extract_platform_enabled_map",
     "extract_platform_types_from_config",
     "extract_sender_id_from_umo",
     "extract_webchat_cid",
     "is_group_whitelisted",
     "is_private_umo",
+    "is_private_whitelisted",
+    "mask_private_id",
     "normalize_platform_type",
+    "parse_or_synthesize_group_ref",
     "parse_umo",
     "parse_webchat_session",
     "rewrite_group_umo",

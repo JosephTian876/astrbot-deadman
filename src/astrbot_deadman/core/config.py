@@ -20,7 +20,12 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from astrbot_deadman.core.models import PLUGIN_POLICIES, PluginPolicy
+from astrbot_deadman.core.models import (
+    PLUGIN_POLICIES,
+    PRIVATE_CHAT_POLICIES,
+    PluginPolicy,
+    PrivateChatPolicy,
+)
 from astrbot_deadman.core.runtime import is_frozen, runtime_base_dir
 
 logger = logging.getLogger(__name__)
@@ -79,6 +84,8 @@ FLAT_ENV_ALIASES: Mapping[str, str] = {
     "ASTRBOT_DEADMAN_ARCHIVE_ENCRYPTION_ENABLED": "archive.encryption_enabled",
     "ASTRBOT_DEADMAN_ASTRBOT_DATA_DIR": "archive.astrbot.data_dir",
     "ASTRBOT_DEADMAN_ASTRBOT_APP_DIR": "archive.astrbot.app_dir",
+    "ASTRBOT_DEADMAN_ASTRBOT_PRIVATE_CHAT_POLICY": "archive.astrbot.private_chat_policy",
+    "ASTRBOT_DEADMAN_ASTRBOT_PRIVATE_WHITELIST": "archive.astrbot.private_whitelist",
     "ASTRBOT_DEADMAN_FOLDER_SOURCE_DIR": "archive.folder.source_dir",
     "ASTRBOT_DEADMAN_FOLDER_PII_MODE": "archive.folder.pii_mode",
     "ASTRBOT_DEADMAN_WEB_BIND_HOST": "web.bind_host",
@@ -471,12 +478,14 @@ class GitHubConfig:
 
 @dataclass
 class AstrBotAdapterConfig:
-    """AstrBot-specific archive discovery, group whitelist, and 4-tier plugin policy settings."""
+    """AstrBot archive discovery, group/private scope, and 4-tier plugin policy settings."""
 
     data_dir: str = ""
     app_dir: str = ""
     astrbot_version_override: str = ""
     whitelist_groups: List[str] = field(default_factory=list)
+    private_chat_policy: PrivateChatPolicy = "strip_all"
+    private_whitelist: List[str] = field(default_factory=list)
     plugin_policies: Dict[str, PluginPolicy] = field(default_factory=dict)
     default_unknown_plugin_policy: PluginPolicy = "holdback"
     extra_owner_ids: List[str] = field(default_factory=list)
@@ -490,6 +499,8 @@ class AstrBotAdapterConfig:
             "app_dir": self.app_dir,
             "astrbot_version_override": self.astrbot_version_override,
             "whitelist_groups": list(self.whitelist_groups),
+            "private_chat_policy": self.private_chat_policy,
+            "private_whitelist": list(self.private_whitelist),
             "plugin_policies": dict(self.plugin_policies),
             "default_unknown_plugin_policy": self.default_unknown_plugin_policy,
             "extra_owner_ids": list(self.extra_owner_ids),
@@ -511,6 +522,10 @@ class AstrBotAdapterConfig:
             mapping.get("default_unknown_plugin_policy", defaults.default_unknown_plugin_policy),
             "archive.astrbot.default_unknown_plugin_policy",
         ).strip()
+        private_policy = _as_str(
+            mapping.get("private_chat_policy", defaults.private_chat_policy),
+            "archive.astrbot.private_chat_policy",
+        ).strip()
         return cls(
             data_dir=_as_str(
                 mapping.get("data_dir", defaults.data_dir), "archive.astrbot.data_dir"
@@ -523,6 +538,11 @@ class AstrBotAdapterConfig:
             whitelist_groups=_as_str_list(
                 mapping.get("whitelist_groups", defaults.whitelist_groups),
                 "archive.astrbot.whitelist_groups",
+            ),
+            private_chat_policy=private_policy,  # type: ignore[arg-type]
+            private_whitelist=_as_str_list(
+                mapping.get("private_whitelist", defaults.private_whitelist),
+                "archive.astrbot.private_whitelist",
             ),
             plugin_policies=raw_policies,  # type: ignore[arg-type]
             default_unknown_plugin_policy=default_policy,  # type: ignore[arg-type]
@@ -1122,6 +1142,11 @@ class DeadmanConfig:
         if self.archive.split_size_mib < 1:
             errors.append(
                 f"archive.split_size_mib must be >= 1, got {self.archive.split_size_mib}"
+            )
+        if self.archive.astrbot.private_chat_policy not in PRIVATE_CHAT_POLICIES:
+            errors.append(
+                "archive.astrbot.private_chat_policy must be one of "
+                f"{PRIVATE_CHAT_POLICIES}, got {self.archive.astrbot.private_chat_policy!r}"
             )
         if self.archive.astrbot.default_unknown_plugin_policy not in PLUGIN_POLICIES:
             errors.append(

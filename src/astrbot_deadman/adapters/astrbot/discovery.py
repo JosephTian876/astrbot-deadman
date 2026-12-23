@@ -1,17 +1,21 @@
 """Read-only AstrBot environment and privacy discovery.
 
 Inspects an AstrBot ``data/`` directory (and optional ``app/`` directory) strictly
-read-only to detect the exact AstrBot version, discover multi-platform groups,
-installed plugins, plugin data footprints, multi-profile ``abconf_*.json`` files,
-and recommended 4-tier plugin sanitization policies.
+read-only to detect the exact AstrBot version, discover multi-platform groups
+(deduplicated across legacy bare IDs and AstrBot 4.30+ UMO rows), discover
+18-platform private chats, extract static plugin metadata (``metadata.yaml``,
+``.astrbot-plugin/i18n``, AST ``@register``, ``README.md``), compute sanitized
+plugin data footprints, and emit localized-ready structured warnings.
 
 Security guarantee: ``DiscoverySummary`` NEVER exposes raw owner IDs, secrets,
-or private message text; only ``owner_count`` and safe aggregate metadata are
-returned to callers / UI layers.
+or private message text by default (``include_private_chats=False``); only
+``owner_count``, ``private_chat_count``, and sanitized aggregate metadata are
+returned unless a local authenticated caller explicitly requests private chats.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -29,15 +33,21 @@ from astrbot_deadman.adapters.astrbot.plugin_rules.loader import (
     normalize_plugin_key,
 )
 from astrbot_deadman.adapters.astrbot.umo import (
+    MESSAGE_TYPE_FRIEND,
     PRIVATE_ONLY_PLATFORMS,
+    ParsedUmo,
     discover_owner_ids,
     extract_group_id,
+    extract_platform_enabled_map,
     extract_platform_types_from_config,
     extract_sender_id_from_umo,
     extract_webchat_cid,
     is_group_whitelisted,
     is_private_umo,
+    is_private_whitelisted,
+    mask_private_id,
     normalize_platform_type,
+    parse_or_synthesize_group_ref,
     parse_umo,
 )
 from astrbot_deadman.core.config import AstrBotAdapterConfig, DeadmanConfig
@@ -45,6 +55,7 @@ from astrbot_deadman.core.models import (
     PLUGIN_POLICIES,
     DiscoveredGroup,
     DiscoveredPlugin,
+    DiscoveredPrivateChat,
     DiscoverySummary,
     PluginPolicy,
 )
@@ -52,6 +63,18 @@ from astrbot_deadman.core.models import (
 logger = logging.getLogger(__name__)
 
 _VERSION_RE = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_YAML_TOP_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-]?\d*|\d*[+-]?)(?:\s+#.*)?$")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WEBCHAT_PATH_SEG_RE = re.compile(r"webchat![^/]+", re.IGNORECASE)
+_PRIVATE_UMO_PATH_SEG_RE = re.compile(
+    r"(?:FriendMessage|OtherMessage)[:_][^/]+",
+    re.IGNORECASE,
+)
+
 _IGNORED_SCAN_DIRS = frozenset(
     {
         "__pycache__",
@@ -65,6 +88,51 @@ _IGNORED_SCAN_DIRS = frozenset(
 )
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
+_MAX_META_YAML_BYTES = 1024 * 1024
+_MAX_I18N_JSON_BYTES = 1024 * 1024
+_MAX_AST_PY_BYTES = 256 * 1024
+_MAX_README_BYTES = 128 * 1024
+_DATA_SUMMARY_TOP_FILES = 12
+
+_GENERIC_CONV_TITLES = frozenset(
+    {
+        "new conversation",
+        "new chat",
+        "untitled",
+        "新对话",
+        "默认对话",
+    }
+)
+
+_DB_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3", ".duckdb", ".mdb", ".lmdb", ".faiss"})
+_JSON_EXTENSIONS = frozenset({".json", ".jsonl", ".yaml", ".yml", ".toml"})
+_MEDIA_EXTENSIONS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".ico",
+        ".svg",
+        ".mp3",
+        ".wav",
+        ".ogg",
+        ".flac",
+        ".m4a",
+        ".mp4",
+        ".mkv",
+        ".avi",
+        ".flv",
+        ".mov",
+        ".webm",
+    }
+)
+_ARCHIVE_EXTENSIONS = frozenset(
+    {".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst"}
+)
+
 
 def _is_within_root(candidate: Path, root: Path) -> bool:
     """Return True if ``candidate`` resolves inside ``root`` (blocks symlink escape)."""
@@ -76,17 +144,30 @@ def _is_within_root(candidate: Path, root: Path) -> bool:
         return False
 
 
-def _read_json_file(path: Path) -> Optional[Dict[str, Any]]:
-    """Read a JSON object file safely without modifying it."""
+def _read_text_bounded(path: Path, max_bytes: int) -> Optional[str]:
+    """Read a UTF-8 text file safely up to ``max_bytes`` without modifying it."""
     if not path.is_file():
         return None
     try:
-        raw = path.read_text(encoding="utf-8-sig")
+        size = path.stat().st_size
+        if size > max_bytes:
+            return None
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+
+def _read_json_file(path: Path, max_bytes: int = 8 * 1024 * 1024) -> Optional[Dict[str, Any]]:
+    """Read a JSON object file safely without modifying it."""
+    raw = _read_text_bounded(path, max_bytes)
+    if raw is None:
+        return None
+    try:
         if not raw.strip():
             return {}
         parsed = json.loads(raw)
         return parsed if isinstance(parsed, dict) else None
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError:
         return None
 
 
@@ -110,6 +191,637 @@ def _existing_tables(conn: sqlite3.Connection) -> Set[str]:
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
     rows = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
     return {str(row[1]) for row in rows if len(row) > 1 and row[1]}
+
+
+# ---------------------------------------------------------------------------
+# Universal zero-dependency static plugin metadata extractor
+# ---------------------------------------------------------------------------
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    """Decode a single-line YAML scalar (quoted or unquoted) cleanly."""
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] == '"':
+        out: List[str] = []
+        escaped = False
+        idx = 1
+        while idx < len(val):
+            ch = val[idx]
+            if escaped:
+                esc_map = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+                out.append(esc_map.get(ch, ch))
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return "".join(out).strip()
+            else:
+                out.append(ch)
+            idx += 1
+        return "".join(out).strip()
+    if val[0] == "'":
+        out = []
+        idx = 1
+        while idx < len(val):
+            ch = val[idx]
+            if ch == "'":
+                if idx + 1 < len(val) and val[idx + 1] == "'":
+                    out.append("'")
+                    idx += 2
+                    continue
+                return "".join(out).strip()
+            out.append(ch)
+            idx += 1
+        return "".join(out).strip()
+
+    # Unquoted scalar: strip trailing inline comment preceded by whitespace.
+    for i, ch in enumerate(val):
+        if ch == "#" and i > 0 and val[i - 1].isspace():
+            val = val[:i].rstrip()
+            break
+    if val.lower() in ("null", "~", "none"):
+        return ""
+    return val.strip()
+
+
+def _parse_simple_yaml_metadata(text: str) -> Dict[str, str]:
+    """Pure-stdlib YAML parser for top-level AstrBot ``metadata.yaml`` scalar fields.
+
+    Supports single-line quoted/unquoted values, inline ``#`` comments, and
+    multiline block scalars (``|``, ``>``, ``|-``, ``>-``, ``|+``, ``>+``).
+    Safely ignores nested lists/mappings without requiring PyYAML.
+    """
+    result: Dict[str, str] = {}
+    lines = text.splitlines()
+    i = 0
+    total = len(lines)
+
+    while i < total:
+        line = lines[i]
+        if not line or line[0].isspace() or line.lstrip().startswith("#"):
+            i += 1
+            continue
+
+        match = _YAML_TOP_KEY_RE.match(line)
+        if not match:
+            i += 1
+            continue
+
+        key = match.group(1).strip().lower()
+        rest = match.group(2).strip()
+        i += 1
+
+        block_match = _YAML_BLOCK_SCALAR_RE.match(rest)
+        if block_match:
+            style = block_match.group(1)  # "|" or ">"
+            block_lines: List[str] = []
+            block_indent: Optional[int] = None
+            while i < total:
+                bline = lines[i]
+                if not bline.strip():
+                    block_lines.append("")
+                    i += 1
+                    continue
+                indent = len(bline) - len(bline.lstrip(" "))
+                if indent == 0:
+                    break
+                if block_indent is None:
+                    block_indent = indent
+                strip_n = min(indent, block_indent)
+                block_lines.append(bline[strip_n:])
+                i += 1
+            while block_lines and not block_lines[-1].strip():
+                block_lines.pop()
+            if style == ">":
+                paragraphs: List[str] = []
+                cur: List[str] = []
+                for bl in block_lines:
+                    if not bl.strip():
+                        if cur:
+                            paragraphs.append(" ".join(cur))
+                            cur = []
+                    else:
+                        cur.append(bl.strip())
+                if cur:
+                    paragraphs.append(" ".join(cur))
+                value = "\n".join(paragraphs).strip()
+            else:
+                value = "\n".join(block_lines).strip()
+            if value:
+                result[key] = value
+            continue
+
+        if not rest:
+            # Nested mapping/list or empty value: skip indented child lines.
+            continue
+
+        value = _unquote_yaml_scalar(rest)
+        if value:
+            result[key] = value
+
+    return result
+
+
+def parse_plugin_metadata_yaml(text: str) -> Dict[str, str]:
+    """Parse AstrBot ``metadata.yaml``/``metadata.yml`` safely (PyYAML with stdlib fallback)."""
+    parsed_map: Optional[Mapping[str, Any]] = None
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        loaded = yaml.safe_load(text)
+        if isinstance(loaded, Mapping):
+            parsed_map = loaded
+    except Exception:
+        parsed_map = None
+
+    if parsed_map is not None:
+        out: Dict[str, str] = {}
+        for k in ("name", "display_name", "short_desc", "desc", "description", "author", "version"):
+            raw_v = parsed_map.get(k)
+            if raw_v is None or isinstance(raw_v, (dict, list, bool)):
+                continue
+            cleaned = str(raw_v).strip()
+            if cleaned:
+                out[k] = cleaned
+        return out
+
+    return _parse_simple_yaml_metadata(text)
+
+
+def _clean_description(raw: str, max_len: int = 120) -> str:
+    """Extract a clean, single-line summary description capped at ``max_len`` characters."""
+    if not raw or not raw.strip():
+        return ""
+    # Take the first non-empty paragraph to keep UI rows concise.
+    lines = [ln.strip() for ln in raw.replace("\r\n", "\n").splitlines()]
+    para_lines: List[str] = []
+    for ln in lines:
+        if not ln:
+            if para_lines:
+                break
+            continue
+        para_lines.append(ln)
+    collapsed = re.sub(r"\s+", " ", " ".join(para_lines)).strip()
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _normalize_i18n_locale(stem: str) -> Tuple[str, int]:
+    """Normalize an i18n JSON filename stem to ``(lang_code, priority)``."""
+    norm = stem.strip().lower().replace("_", "-")
+    if norm in ("zh-cn", "zh-hans", "zh"):
+        return "zh", 2
+    if norm.startswith("zh-"):
+        return "zh", 1
+    if norm in ("en-us", "en"):
+        return "en", 2
+    if norm.startswith("en-"):
+        return "en", 1
+    primary = norm.split("-", 1)[0]
+    return primary, 1
+
+
+def _extract_plugin_i18n(code_dir: Path, data_dir: Path) -> Dict[str, Dict[str, str]]:
+    """Read official AstrBot ``.astrbot-plugin/i18n/*.json`` metadata entries safely."""
+    i18n_dir = code_dir / ".astrbot-plugin" / "i18n"
+    if not i18n_dir.is_dir() or not _is_within_root(i18n_dir, data_dir):
+        return {}
+
+    buckets: Dict[str, Tuple[int, Dict[str, str]]] = {}
+    for json_file in sorted(i18n_dir.glob("*.json"), key=lambda p: p.name):
+        if not json_file.is_file() or not _is_within_root(json_file, data_dir):
+            continue
+        payload = _read_json_file(json_file, max_bytes=_MAX_I18N_JSON_BYTES)
+        if not isinstance(payload, Mapping):
+            continue
+        meta_obj = payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {}
+        entry: Dict[str, str] = {}
+
+        def _pick(
+            field_name: str,
+            _meta: Mapping[str, Any] = meta_obj,
+            _payload: Mapping[str, Any] = payload,
+        ) -> str:
+            for src in (_meta, _payload):
+                val = src.get(field_name)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            return ""
+
+        disp = _pick("display_name")
+        if disp:
+            entry["display_name"] = disp
+        desc_raw = _pick("short_desc") or _pick("desc") or _pick("description")
+        if desc_raw:
+            entry["description"] = _clean_description(desc_raw)
+
+        if not entry:
+            continue
+        lang, prio = _normalize_i18n_locale(json_file.stem)
+        if not lang:
+            continue
+        existing = buckets.get(lang)
+        if existing is None or prio > existing[0]:
+            buckets[lang] = (prio, entry)
+
+    return {lang: data for lang, (_prio, data) in buckets.items()}
+
+
+def _ast_const_str(node: ast.AST) -> Optional[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip()
+        return val or None
+    return None
+
+
+def _extract_legacy_ast_metadata(code_dir: Path, data_dir: Path) -> Dict[str, str]:
+    """Statically parse legacy ``@register(...)`` decorators via ``ast.parse`` (never executes)."""
+    candidates = [code_dir / "main.py", code_dir / f"{code_dir.name}.py"]
+    seen_paths: Set[Path] = set()
+    extracted: Dict[str, str] = {}
+
+    for py_path in candidates:
+        if py_path in seen_paths or not py_path.is_file() or not _is_within_root(py_path, data_dir):
+            continue
+        seen_paths.add(py_path)
+        src = _read_text_bounded(py_path, _MAX_AST_PY_BYTES)
+        if not src:
+            continue
+        try:
+            tree = ast.parse(src, filename=py_path.name)
+        except (SyntaxError, ValueError, TypeError):
+            continue
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for dec in node.decorator_list:
+                if not isinstance(dec, ast.Call):
+                    continue
+                func = dec.func
+                dec_name = ""
+                if isinstance(func, ast.Name):
+                    dec_name = func.id
+                elif isinstance(func, ast.Attribute):
+                    dec_name = func.attr
+                if dec_name not in ("register", "register_star"):
+                    continue
+
+                pos_keys = ("name", "author", "desc", "version")
+                for idx, arg in enumerate(dec.args[: len(pos_keys)]):
+                    val = _ast_const_str(arg)
+                    if val and pos_keys[idx] not in extracted:
+                        extracted[pos_keys[idx]] = val
+
+                for kw in dec.keywords:
+                    if not kw.arg:
+                        continue
+                    key_l = kw.arg.strip().lower()
+                    if key_l in (
+                        "name",
+                        "display_name",
+                        "author",
+                        "desc",
+                        "description",
+                        "version",
+                    ):
+                        val = _ast_const_str(kw.value)
+                        if val and key_l not in extracted:
+                            extracted[key_l] = val
+
+            if "desc" not in extracted and "description" not in extracted:
+                base_names = {
+                    (
+                        b.id
+                        if isinstance(b, ast.Name)
+                        else (b.attr if isinstance(b, ast.Attribute) else "")
+                    )
+                    for b in node.bases
+                }
+                if "Star" in base_names:
+                    doc = ast.get_docstring(node)
+                    if doc:
+                        first_line = _clean_description(doc)
+                        if first_line:
+                            extracted["desc"] = first_line
+
+        if extracted:
+            break
+
+    return extracted
+
+
+def _extract_readme_h1(code_dir: Path, data_dir: Path) -> str:
+    """Extract a clean Markdown H1 title from ``README.md`` as a last-resort display_name."""
+    for name in ("README.md", "readme.md", "Readme.md"):
+        readme_path = code_dir / name
+        if not readme_path.is_file() or not _is_within_root(readme_path, data_dir):
+            continue
+        text = _read_text_bounded(readme_path, _MAX_README_BYTES)
+        if not text:
+            continue
+        for line in text.splitlines()[:25]:
+            stripped = line.strip()
+            if not stripped.startswith("# ") and not stripped.startswith("#\t"):
+                continue
+            title = stripped[1:].strip().rstrip("#").strip()
+            title = _MD_IMAGE_RE.sub("", title)
+            title = _HTML_TAG_RE.sub("", title)
+            title = _MD_LINK_RE.sub(r"\1", title)
+            title = title.replace("`", "").replace("**", "").strip(" -|:•·")
+            if not title or len(title) > 60:
+                continue
+            if title.lower().startswith(("http://", "https://")):
+                continue
+            if any(ch.isalnum() or _CJK_RE.match(ch) for ch in title):
+                return title
+    return ""
+
+
+def extract_plugin_metadata(
+    canon_id: str,
+    code_dir: Optional[Path],
+    data_dir: Path,
+    rule: Optional[PluginRule] = None,
+) -> Dict[str, Any]:
+    """Resolve static plugin metadata without ever executing plugin code.
+
+    Priority chain:
+    1. ``metadata.yaml`` / ``metadata.yml``
+    2. ``.astrbot-plugin/i18n/*.json``
+    3. Legacy ``ast.parse`` on ``@register(...)`` (only when YAML is missing/incomplete)
+    4. Clean ``README.md`` H1 fallback (only when ``display_name`` is still absent)
+    5. Built-in rule ``display_name_zh`` / ``display_name`` fallback
+    """
+    yaml_meta: Dict[str, str] = {}
+    i18n_meta: Dict[str, Dict[str, str]] = {}
+
+    if code_dir is not None and code_dir.is_dir() and _is_within_root(code_dir, data_dir):
+        for fname in ("metadata.yaml", "metadata.yml"):
+            mf = code_dir / fname
+            if mf.is_file() and _is_within_root(mf, data_dir):
+                raw_yaml = _read_text_bounded(mf, _MAX_META_YAML_BYTES)
+                if raw_yaml:
+                    yaml_meta = parse_plugin_metadata_yaml(raw_yaml)
+                break
+
+        i18n_meta = _extract_plugin_i18n(code_dir, data_dir)
+
+        need_ast = not yaml_meta or not (
+            (yaml_meta.get("display_name") or yaml_meta.get("name"))
+            and (
+                yaml_meta.get("short_desc")
+                or yaml_meta.get("desc")
+                or yaml_meta.get("description")
+            )
+            and yaml_meta.get("author")
+            and yaml_meta.get("version")
+        )
+        if need_ast:
+            ast_meta = _extract_legacy_ast_metadata(code_dir, data_dir)
+            for k, v in ast_meta.items():
+                yaml_meta.setdefault(k, v)
+
+    zh_i18n_name = i18n_meta.get("zh", {}).get("display_name", "")
+    en_i18n_name = i18n_meta.get("en", {}).get("display_name", "")
+
+    meta_display = yaml_meta.get("display_name", "").strip()
+    meta_name = yaml_meta.get("name", "").strip()
+    rule_zh = rule.display_name_zh.strip() if rule is not None and rule.display_name_zh else ""
+    rule_en = rule.display_name.strip() if rule is not None and rule.display_name else ""
+
+    readme_h1 = ""
+    if (
+        code_dir is not None
+        and not meta_display
+        and not zh_i18n_name
+        and not (_CJK_RE.search(meta_name) if meta_name else False)
+    ):
+        readme_h1 = _extract_readme_h1(code_dir, data_dir)
+
+    # Primary display name: metadata.yaml ALWAYS wins over rule fallback when installed!
+    display_name = (
+        meta_display
+        or zh_i18n_name
+        or (meta_name if meta_name and _CJK_RE.search(meta_name) else "")
+        or readme_h1
+        or rule_zh
+        or meta_name
+        or rule_en
+        or canon_id
+    )
+
+    # English / secondary display name for EN UI mode
+    display_name_en = (
+        en_i18n_name
+        or rule_en
+        or (meta_display if meta_display and not _CJK_RE.search(meta_display) else "")
+        or (meta_name if meta_name and not _CJK_RE.search(meta_name) else "")
+        or canon_id
+    )
+
+    raw_desc = (
+        yaml_meta.get("short_desc")
+        or yaml_meta.get("desc")
+        or yaml_meta.get("description")
+        or i18n_meta.get("zh", {}).get("description")
+        or i18n_meta.get("en", {}).get("description")
+        or ""
+    )
+    description = _clean_description(raw_desc)
+    author = yaml_meta.get("author", "").strip()
+    version = yaml_meta.get("version", "").strip()
+
+    # Build clean merged i18n map so WebUI ZH/EN toggles render localized names seamlessly.
+    merged_i18n: Dict[str, Dict[str, str]] = {
+        lang: dict(vals) for lang, vals in i18n_meta.items() if vals
+    }
+    zh_entry = dict(merged_i18n.get("zh") or {})
+    if "display_name" not in zh_entry:
+        zh_cand = meta_display or (meta_name if _CJK_RE.search(meta_name) else "") or rule_zh
+        if zh_cand:
+            zh_entry["display_name"] = zh_cand
+    if "description" not in zh_entry and description and _CJK_RE.search(description):
+        zh_entry["description"] = description
+    if zh_entry:
+        merged_i18n["zh"] = zh_entry
+
+    en_entry = dict(merged_i18n.get("en") or {})
+    if "display_name" not in en_entry and display_name_en and display_name_en != canon_id:
+        en_entry["display_name"] = display_name_en
+    if "description" not in en_entry and description and not _CJK_RE.search(description):
+        en_entry["description"] = description
+    if en_entry:
+        merged_i18n["en"] = en_entry
+
+    return {
+        "display_name": display_name,
+        "display_name_en": display_name_en,
+        "description": description,
+        "author": author,
+        "version": version,
+        "i18n": merged_i18n,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sanitized plugin data footprint summary builder
+# ---------------------------------------------------------------------------
+
+
+def _classify_data_file_kind(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    if ext in _DB_EXTENSIONS:
+        return "db"
+    if ext in _JSON_EXTENSIONS:
+        return "json"
+    if ext in _MEDIA_EXTENSIONS:
+        return "media"
+    if ext in _ARCHIVE_EXTENSIONS:
+        return "archive"
+    return "other"
+
+
+def _sanitize_summary_rel_path(rel_posix: str, sorted_sensitive_ids: Sequence[str]) -> str:
+    """Mask any owner ID, private session ID, or WebChat UMO inside a relative path."""
+    cleaned = _WEBCHAT_PATH_SEG_RE.sub("<private_id>", rel_posix)
+    cleaned = _PRIVATE_UMO_PATH_SEG_RE.sub("<private_id>", cleaned)
+    if not sorted_sensitive_ids:
+        return cleaned
+
+    segments = cleaned.split("/")
+    out_segments: List[str] = []
+    for seg in segments:
+        s = seg
+        stem = Path(s).stem
+        for sid in sorted_sensitive_ids:
+            if not sid:
+                continue
+            if len(sid) >= 4:
+                if sid in s:
+                    s = s.replace(sid, "<private_id>")
+            elif s == sid or stem == sid:
+                s = s.replace(sid, "<private_id>")
+        out_segments.append(s)
+    return "/".join(out_segments)
+
+
+def _scan_plugin_data_dir_safe(
+    target_dir: Path,
+    root_dir: Path,
+    *,
+    sensitive_ids: Collection[str],
+    on_symlink_skip: Any = None,
+    top_limit: int = _DATA_SUMMARY_TOP_FILES,
+) -> Tuple[int, Dict[str, Any]]:
+    """Walk ``plugin_data/<plugin>/`` once to compute total bytes and sanitized ``data_summary``."""
+    empty_summary: Dict[str, Any] = {
+        "file_count": 0,
+        "db_count": 0,
+        "json_count": 0,
+        "media_count": 0,
+        "archive_count": 0,
+        "other_count": 0,
+        "total_bytes": 0,
+        "top_files": [],
+        "truncated_count": 0,
+    }
+    if not target_dir.is_dir():
+        return 0, empty_summary
+    if not _is_within_root(target_dir, root_dir):
+        if on_symlink_skip is not None:
+            on_symlink_skip(target_dir.name, "dir")
+        return 0, empty_summary
+
+    sorted_sensitive = sorted(
+        {str(x).strip() for x in sensitive_ids if str(x).strip()},
+        key=len,
+        reverse=True,
+    )
+
+    counts = {"db": 0, "json": 0, "media": 0, "archive": 0, "other": 0}
+    file_count = 0
+    total_bytes = 0
+    candidates: List[Tuple[int, str, str]] = []
+
+    stack: List[Tuple[Path, str]] = [(target_dir, "")]
+    while stack:
+        current, rel_prefix = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            try:
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if name in _IGNORED_SCAN_DIRS:
+                    continue
+                sub = current / name
+                if is_link and not _is_within_root(sub, root_dir):
+                    if on_symlink_skip is not None:
+                        on_symlink_skip(name, "dir")
+                    continue
+                next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                stack.append((sub, next_prefix))
+                continue
+
+            if name.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+                continue
+            if is_link:
+                fpath = current / name
+                if not _is_within_root(fpath, root_dir):
+                    if on_symlink_skip is not None:
+                        on_symlink_skip(name, "dir" if fpath.is_dir() else "file")
+                    continue
+                if fpath.is_dir():
+                    continue
+            try:
+                fsize = entry.stat(follow_symlinks=is_link).st_size
+            except OSError:
+                continue
+            kind = _classify_data_file_kind(name)
+            counts[kind] += 1
+            file_count += 1
+            total_bytes += fsize
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+            candidates.append((fsize, rel_posix, kind))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    top_files = [
+        {
+            "name": _sanitize_summary_rel_path(rel_posix, sorted_sensitive),
+            "size_bytes": fsize,
+            "kind": kind,
+        }
+        for fsize, rel_posix, kind in candidates[:top_limit]
+    ]
+
+    summary: Dict[str, Any] = {
+        "file_count": file_count,
+        "db_count": counts["db"],
+        "json_count": counts["json"],
+        "media_count": counts["media"],
+        "archive_count": counts["archive"],
+        "other_count": counts["other"],
+        "total_bytes": total_bytes,
+        "top_files": top_files,
+        "truncated_count": max(0, file_count - len(top_files)),
+    }
+    return total_bytes, summary
+
+
+# ---------------------------------------------------------------------------
+# Version & footprint helpers
+# ---------------------------------------------------------------------------
 
 
 def detect_astrbot_version(
@@ -220,30 +932,44 @@ def _compute_dir_size_safe(
         return 0
 
     total = 0
-    for dirpath, dirnames, filenames in os.walk(target_dir, followlinks=False):
-        current = Path(dirpath)
-        kept_dirs: List[str] = []
-        for d in dirnames:
-            if d in _IGNORED_SCAN_DIRS:
-                continue
-            sub = current / d
-            if sub.is_symlink() and not _is_within_root(sub, root_dir):
-                if warnings is not None:
-                    warnings.append(f"Skipped external symlink directory: {sub.name}")
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in filenames:
-            if fname.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
-                continue
-            fpath = current / fname
-            if fpath.is_symlink() and not _is_within_root(fpath, root_dir):
-                if warnings is not None:
-                    warnings.append(f"Skipped external symlink file: {fpath.name}")
-                continue
+    stack: List[Path] = [target_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
             try:
-                total += fpath.stat().st_size
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                if name in _IGNORED_SCAN_DIRS:
+                    continue
+                sub = current / name
+                if is_link and not _is_within_root(sub, root_dir):
+                    if warnings is not None:
+                        warnings.append(f"Skipped external symlink directory: {name}")
+                    continue
+                stack.append(sub)
+                continue
+            if name.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+                continue
+            if is_link:
+                fpath = current / name
+                if not _is_within_root(fpath, root_dir):
+                    if warnings is not None:
+                        kind_lbl = "directory" if fpath.is_dir() else "file"
+                        warnings.append(f"Skipped external symlink {kind_lbl}: {name}")
+                    continue
+                if fpath.is_dir():
+                    continue
+            try:
+                total += entry.stat(follow_symlinks=is_link).st_size
             except OSError:
                 continue
     return total
@@ -277,43 +1003,63 @@ def _compute_rule_plugin_data_size_safe(
     target_dir: Path,
     root_dir: Path,
     rule: PluginRule,
+    private_chat_policy: str = "strip_all",
 ) -> int:
     """Compute byte size of ONLY the files in ``plugin_data/<plugin>/`` selected by ``rule``."""
     if not target_dir.is_dir() or not _is_within_root(target_dir, root_dir):
         return 0
     data_rule = rule.data_rules
+    effective_excludes = data_rule.effective_exclude_globs(private_chat_policy)
     total = 0
-    for dirpath, dirnames, filenames in os.walk(target_dir, followlinks=False):
-        current = Path(dirpath)
-        kept_dirs: List[str] = []
-        for d in dirnames:
-            dl = d.lower()
-            if d in _IGNORED_SCAN_DIRS or dl in _RULE_SIZE_SKIP_DIRS:
+    stack: List[Tuple[Path, str]] = [(target_dir, "")]
+    while stack:
+        current, rel_prefix = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            try:
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
                 continue
-            sub = current / d
-            if sub.is_symlink() and not _is_within_root(sub, root_dir):
+            if is_dir:
+                if name in _IGNORED_SCAN_DIRS or name.lower() in _RULE_SIZE_SKIP_DIRS:
+                    continue
+                sub = current / name
+                if is_link and not _is_within_root(sub, root_dir):
+                    continue
+                next_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                stack.append((sub, next_prefix))
                 continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in filenames:
-            if fname.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+            if name.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
                 continue
-            fpath = current / fname
-            if fpath.is_symlink() and not _is_within_root(fpath, root_dir):
-                continue
-            rel_posix = fpath.relative_to(target_dir).as_posix()
-            if match_rule_glob(rel_posix, data_rule.exclude_globs, match_basename=True):
+            if is_link:
+                fpath = current / name
+                if not _is_within_root(fpath, root_dir):
+                    continue
+                if fpath.is_dir():
+                    continue
+            rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+            if match_rule_glob(rel_posix, effective_excludes, match_basename=True):
                 continue
             if data_rule.default_action == "deny" and not match_rule_glob(
                 rel_posix, data_rule.include_globs, match_basename=False
             ):
                 continue
             try:
-                total += fpath.stat().st_size
+                total += entry.stat(follow_symlinks=is_link).st_size
             except OSError:
                 continue
     return total
+
+
+# ---------------------------------------------------------------------------
+# Discovery context & entrypoint
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -322,7 +1068,8 @@ class AstrBotDiscoveryContext:
 
     Callers exposing data to Web UI / CLI should return ``ctx.summary`` ONLY.
     ``owner_ids``, ``private_umos``, ``private_session_ids``, ``private_only_session_ids``,
-    and ``webchat_cids`` exist strictly in memory for downstream scrubbers and auditors.
+    ``webchat_cids``, and ``private_chats`` exist strictly in memory for downstream
+    scrubbers, auditors, and opt-in authenticated private-chat pickers.
     """
 
     summary: DiscoverySummary
@@ -332,10 +1079,12 @@ class AstrBotDiscoveryContext:
     version_source: str = "unknown"
     owner_ids: Set[str] = field(default_factory=set)
     platform_types: Dict[str, str] = field(default_factory=dict)
+    platform_enabled: Dict[str, bool] = field(default_factory=dict)
     private_umos: Set[str] = field(default_factory=set)
     private_session_ids: Set[str] = field(default_factory=set)
     private_only_session_ids: Set[str] = field(default_factory=set)
     webchat_cids: Set[str] = field(default_factory=set)
+    private_chats: List[DiscoveredPrivateChat] = field(default_factory=list)
     whitelisted_group_ids: Set[str] = field(default_factory=set)
     whitelisted_group_member_ids: Set[str] = field(default_factory=set)
     cmd_config_path: Optional[Path] = None
@@ -378,11 +1127,24 @@ def _resolve_policy_override(
     return None
 
 
+def _merge_platform_enabled(
+    target: Dict[str, bool],
+    incoming: Mapping[str, bool],
+) -> None:
+    """Merge platform enabled states across configs (True wins if enabled in any profile)."""
+    for pid, enabled in incoming.items():
+        if pid not in target:
+            target[pid] = enabled
+        elif enabled:
+            target[pid] = True
+
+
 def discover_astrbot_context(
     cfg: Union[DeadmanConfig, AstrBotAdapterConfig],
     *,
     registry: Optional[PluginRuleRegistry] = None,
     user_rule_dirs: Sequence[Path] = (),
+    include_private_chats: bool = False,
 ) -> AstrBotDiscoveryContext:
     """Perform comprehensive read-only discovery of an AstrBot installation."""
     ab_cfg, extra_owner_ids, max_single_mib = _extract_adapter_settings(cfg)
@@ -391,16 +1153,31 @@ def discover_astrbot_context(
     rule_registry = registry or PluginRuleRegistry.load_default(user_rule_dirs=user_rule_dirs)
 
     warnings: List[str] = []
+    structured_warnings: List[Dict[str, Any]] = []
+
+    def _add_warning(
+        message: str,
+        code: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        warnings.append(message)
+        structured_warnings.append({"code": code, "params": dict(params or {})})
+
     owner_ids: Set[str] = set()
     platform_types: Dict[str, str] = {}
+    platform_enabled_map: Dict[str, bool] = {}
     private_umos: Set[str] = set()
     raw_private_dm_session_ids: Set[str] = set()
     webchat_cids: Set[str] = set()
     group_senders_by_group: Dict[Tuple[str, str], Set[str]] = {}
-    group_pmh_user_ids: Dict[Tuple[str, str], Set[str]] = {}
+    group_pmh_user_ids: Dict[Tuple[str, str], Set[Tuple[str, str]]] = {}
 
     if not data_dir.is_dir():
-        warnings.append(f"AstrBot data_dir does not exist: {data_dir}")
+        _add_warning(
+            f"AstrBot data_dir does not exist: {data_dir}",
+            "data_dir_missing",
+            {"path": str(data_dir)},
+        )
         summary = DiscoverySummary(
             adapter_id="astrbot",
             source_dir=str(data_dir),
@@ -410,7 +1187,13 @@ def discover_astrbot_context(
             groups=[],
             estimated_size_bytes=0,
             warnings=warnings,
-            raw_metadata={"version_source": "unknown", "exists": False},
+            raw_metadata={
+                "version_source": "unknown",
+                "exists": False,
+                "structured_warnings": structured_warnings,
+            },
+            private_chat_count=0,
+            private_chats=[],
         )
         return AstrBotDiscoveryContext(
             summary=summary,
@@ -427,10 +1210,11 @@ def discover_astrbot_context(
         version_override=ab_cfg.astrbot_version_override,
     )
     if detected_version == "unknown":
-        warnings.append(
+        _add_warning(
             "AstrBot version could not be detected automatically (set "
             "archive.astrbot.astrbot_version_override or app_dir so RESTORE-GUIDE.md "
-            "can pin the exact X.Y Docker tag)."
+            "can pin the exact X.Y Docker tag).",
+            "version_unknown",
         )
 
     # 2. Discover cmd_config.json and multi-profile config/abconf_*.json.
@@ -442,6 +1226,7 @@ def discover_astrbot_context(
     )
     owner_ids.update(discover_owner_ids(cmd_config_data, extra_owner_ids))
     platform_types.update(extract_platform_types_from_config(cmd_config_data))
+    _merge_platform_enabled(platform_enabled_map, extract_platform_enabled_map(cmd_config_data))
 
     config_dir = data_dir / "config"
     abconf_files: List[Path] = []
@@ -455,54 +1240,142 @@ def discover_astrbot_context(
                 ab_data = _read_json_file(cfg_file)
                 owner_ids.update(discover_owner_ids(ab_data))
                 platform_types.update(extract_platform_types_from_config(ab_data))
+                _merge_platform_enabled(
+                    platform_enabled_map, extract_platform_enabled_map(ab_data)
+                )
             else:
                 plugin_config_candidates.append(cfg_file)
 
     if not owner_ids:
-        warnings.append(
+        _add_warning(
             "No owner IDs discovered in admins_id (only placeholder 'astrbot' found). "
-            "Configure archive.astrbot.extra_owner_ids if you want owner-specific scrubbing."
+            "Configure archive.astrbot.extra_owner_ids if you want owner-specific scrubbing.",
+            "no_owner_ids",
         )
 
-    # 3. Inspect data_v4.db read-only for groups, private UMOs, WebChat CIDs, and message counts.
+    # 3. Inspect data_v4.db read-only for groups, private chats, WebChat CIDs, and counts.
     main_db_path = data_dir / "data_v4.db"
     group_records: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    private_records: Dict[str, Dict[str, Any]] = {}
+    webchat_cid_to_umo: Dict[str, str] = {}
+    platform_session_group_names: Dict[Tuple[str, str], str] = {}
 
     def _register_group(
         platform_id: str,
         group_id: str,
         *,
         display_name: str = "",
-        msg_delta: int = 0,
+        display_name_prio: int = 0,
+        pmh_delta: int = 0,
+        conv_event_delta: int = 0,
     ) -> None:
         key = (platform_id, group_id)
         entry = group_records.setdefault(
             key,
-            {"display_name": "", "message_count": 0},
+            {
+                "display_name": "",
+                "display_name_prio": 0,
+                "pmh_count": 0,
+                "conv_event_count": 0,
+            },
         )
-        if display_name and not entry["display_name"]:
-            entry["display_name"] = display_name
-        if msg_delta > 0:
-            entry["message_count"] += msg_delta
+        clean_name = display_name.strip()
+        if clean_name and (
+            not entry["display_name"] or display_name_prio > entry["display_name_prio"]
+        ):
+            entry["display_name"] = clean_name
+            entry["display_name_prio"] = display_name_prio
+        if pmh_delta > 0:
+            entry["pmh_count"] += pmh_delta
+        if conv_event_delta > 0:
+            entry["conv_event_count"] += conv_event_delta
 
-    def _record_umo(raw_umo: str, *, alias_name: str = "") -> None:
-        parsed = parse_umo(raw_umo)
+    def _register_private_chat(
+        parsed: ParsedUmo,
+        *,
+        display_name: str = "",
+        display_name_prio: int = 0,
+        pmh_delta: int = 0,
+        conv_event_delta: int = 0,
+        conv_delta: int = 0,
+    ) -> None:
+        canon = parsed.canonical
+        private_umos.add(canon)
+        cid: Optional[str] = None
+        if parsed.is_webchat:
+            cid = extract_webchat_cid(parsed)
+            if cid:
+                webchat_cids.add(cid)
+                webchat_cid_to_umo.setdefault(cid, canon)
+            else:
+                webchat_cids.add(parsed.session_id)
+                webchat_cid_to_umo.setdefault(parsed.session_id, canon)
+        else:
+            raw_private_dm_session_ids.add(parsed.session_id)
+
+        entry = private_records.setdefault(
+            canon,
+            {
+                "parsed": parsed,
+                "display_name": "",
+                "display_name_prio": 0,
+                "pmh_count": 0,
+                "conv_event_count": 0,
+                "conversation_count": 0,
+            },
+        )
+        clean_name = display_name.strip()
+        # Ignore raw session IDs / CIDs / generic placeholder titles when choosing readable names.
+        if (
+            clean_name
+            and clean_name != parsed.session_id
+            and clean_name != canon
+            and (cid is None or clean_name != cid)
+            and (display_name_prio > 2 or clean_name.lower() not in _GENERIC_CONV_TITLES)
+        ):
+            if not entry["display_name"] or display_name_prio > entry["display_name_prio"]:
+                entry["display_name"] = clean_name
+                entry["display_name_prio"] = display_name_prio
+        if pmh_delta > 0:
+            entry["pmh_count"] += pmh_delta
+        if conv_event_delta > 0:
+            entry["conv_event_count"] += conv_event_delta
+        if conv_delta > 0:
+            entry["conversation_count"] += conv_delta
+
+    def _record_umo(
+        raw_umo: str,
+        *,
+        display_name: str = "",
+        display_name_prio: int = 0,
+        conv_delta: int = 0,
+        conv_event_delta: int = 0,
+    ) -> None:
+        raw_clean = str(raw_umo or "").strip()
+        if not raw_clean:
+            return
+        parsed = parse_umo(raw_clean)
         if parsed is None:
-            if raw_umo.strip().startswith("webchat!"):
-                private_umos.add(raw_umo.strip())
-                cid = extract_webchat_cid(raw_umo)
-                if cid:
-                    webchat_cids.add(cid)
+            if raw_clean.startswith("webchat!"):
+                synth = ParsedUmo("webchat", MESSAGE_TYPE_FRIEND, raw_clean)
+                private_umos.add(raw_clean)
+                _register_private_chat(
+                    synth,
+                    display_name=display_name,
+                    display_name_prio=display_name_prio,
+                    conv_delta=conv_delta,
+                    conv_event_delta=conv_event_delta,
+                )
             return
 
         if is_private_umo(parsed, platform_types=platform_types):
-            private_umos.add(parsed.canonical)
-            if parsed.is_webchat:
-                cid = extract_webchat_cid(parsed)
-                if cid:
-                    webchat_cids.add(cid)
-            else:
-                raw_private_dm_session_ids.add(parsed.session_id)
+            _register_private_chat(
+                parsed,
+                display_name=display_name,
+                display_name_prio=display_name_prio,
+                conv_delta=conv_delta,
+                conv_event_delta=conv_event_delta,
+            )
             return
 
         group_id = extract_group_id(parsed, owner_ids, platform_types=platform_types)
@@ -511,7 +1384,13 @@ def discover_astrbot_context(
             private_umos.add(parsed.canonical)
             raw_private_dm_session_ids.add(parsed.session_id)
             return
-        _register_group(parsed.platform_id, group_id, display_name=alias_name)
+        _register_group(
+            parsed.platform_id,
+            group_id,
+            display_name=display_name,
+            display_name_prio=display_name_prio,
+            conv_event_delta=conv_event_delta,
+        )
         emb_sender = extract_sender_id_from_umo(
             parsed, owner_ids, platform_types=platform_types
         )
@@ -520,47 +1399,31 @@ def discover_astrbot_context(
                 emb_sender
             )
 
+    def _resolve_webchat_umo(sid: str, creator: str = "") -> ParsedUmo:
+        """Resolve a bare WebChat CID or ``webchat!...`` string into its canonical ParsedUmo."""
+        if sid in webchat_cid_to_umo:
+            existing = parse_umo(webchat_cid_to_umo[sid])
+            if existing is not None:
+                return existing
+        if sid.startswith("webchat!"):
+            cid_inner = extract_webchat_cid(sid)
+            if cid_inner and cid_inner in webchat_cid_to_umo:
+                existing = parse_umo(webchat_cid_to_umo[cid_inner])
+                if existing is not None:
+                    return existing
+            return ParsedUmo("webchat", MESSAGE_TYPE_FRIEND, sid)
+        if creator:
+            return ParsedUmo("webchat", MESSAGE_TYPE_FRIEND, f"webchat!{creator}!{sid}")
+        return ParsedUmo("webchat", MESSAGE_TYPE_FRIEND, sid)
+
     has_main_db = main_db_path.is_file() and _is_within_root(main_db_path, data_dir)
     if has_main_db:
         try:
             with closing(_open_sqlite_readonly(main_db_path)) as conn:
                 tables = _existing_tables(conn)
 
-                # 3a. platform_sessions (discover WebChat and private sessions first)
-                if "platform_sessions" in tables:
-                    ps_cols = _table_columns(conn, "platform_sessions")
-                    if {"platform_id", "session_id"}.issubset(ps_cols):
-                        has_is_group = "is_group" in ps_cols
-                        sql = (
-                            "SELECT platform_id, session_id, is_group FROM platform_sessions"
-                            if has_is_group
-                            else "SELECT platform_id, session_id, 0 AS is_group "
-                            "FROM platform_sessions"
-                        )
-                        for row in conn.execute(sql).fetchall():
-                            pid = str(row["platform_id"] or "").strip()
-                            sid = str(row["session_id"] or "").strip()
-                            is_grp = int(row["is_group"] or 0)
-                            if not sid:
-                                continue
-                            if pid.lower() == "webchat":
-                                webchat_cids.add(sid)
-                            elif is_grp == 0:
-                                raw_private_dm_session_ids.add(sid)
-
-                # 3b. webchat_threads
-                if "webchat_threads" in tables:
-                    wt_cols = _table_columns(conn, "webchat_threads")
-                    for col in ("thread_id", "parent_session_id"):
-                        if col in wt_cols:
-                            for row in conn.execute(
-                                f'SELECT "{col}" FROM webchat_threads WHERE "{col}" IS NOT NULL'
-                            ).fetchall():
-                                val = str(row[0]).strip()
-                                if val:
-                                    webchat_cids.add(val)
-
-                # 3c. umo_aliases (prefer user_alias > auto_name)
+                # 3a. umo_aliases first so full canonical UMOs (including webchat!user!cid)
+                #     populate before bare-CID tables. Priority: user_alias (5/3) > auto_name (3/2).
                 if "umo_aliases" in tables:
                     ua_cols = _table_columns(conn, "umo_aliases")
                     if "umo" in ua_cols:
@@ -570,26 +1433,37 @@ def discover_astrbot_context(
                             f"SELECT umo, {sel_auto}, {sel_user} FROM umo_aliases "
                             "WHERE umo IS NOT NULL"
                         ).fetchall():
-                            name = str(row["user_alias"] or row["auto_name"] or "").strip()
-                            _record_umo(str(row["umo"]), alias_name=name)
+                            raw_u = str(row["umo"]).strip()
+                            u_alias = str(row["user_alias"] or "").strip()
+                            a_name = str(row["auto_name"] or "").strip()
+                            if u_alias:
+                                _record_umo(raw_u, display_name=u_alias, display_name_prio=5)
+                            elif a_name:
+                                _record_umo(raw_u, display_name=a_name, display_name_prio=3)
+                            else:
+                                _record_umo(raw_u)
 
-                # 3c-2. umo_senders (discover group members vs private DM users)
+                # 3b. umo_senders (group members + readable private sender_name prio 4)
                 if "umo_senders" in tables:
                     us_cols = _table_columns(conn, "umo_senders")
                     if {"umo", "sender_id"}.issubset(us_cols):
+                        sel_sname = (
+                            "sender_name" if "sender_name" in us_cols else "NULL AS sender_name"
+                        )
                         for row in conn.execute(
-                            "SELECT umo, sender_id FROM umo_senders "
+                            f"SELECT umo, sender_id, {sel_sname} FROM umo_senders "
                             "WHERE umo IS NOT NULL AND sender_id IS NOT NULL"
                         ).fetchall():
                             raw_u = str(row["umo"]).strip()
                             sid = str(row["sender_id"]).strip()
+                            sname = str(row["sender_name"] or "").strip()
                             if not raw_u or not sid:
                                 continue
                             parsed_u = parse_umo(raw_u)
                             if parsed_u is None:
                                 continue
                             if is_private_umo(parsed_u, platform_types=platform_types):
-                                _record_umo(raw_u)
+                                _record_umo(raw_u, display_name=sname, display_name_prio=4)
                                 continue
                             gid_u = extract_group_id(
                                 parsed_u, owner_ids, platform_types=platform_types
@@ -600,29 +1474,136 @@ def discover_astrbot_context(
                                     (parsed_u.platform_id, gid_u), set()
                                 ).add(sid)
 
-                # 3d. conversations_v3
+                # 3c. conversations_v3 + conversation_events (accurate non-PMH counts + titles)
                 if "conversations_v3" in tables:
                     c3_cols = _table_columns(conn, "conversations_v3")
                     if "umo" in c3_cols:
-                        sel_title = "title" if "title" in c3_cols else "NULL AS title"
-                        for row in conn.execute(
-                            f"SELECT umo, {sel_title} FROM conversations_v3 WHERE umo IS NOT NULL"
-                        ).fetchall():
-                            _record_umo(str(row["umo"]))
+                        has_title = "title" in c3_cols
+                        ce_cols = (
+                            _table_columns(conn, "conversation_events")
+                            if "conversation_events" in tables
+                            else set()
+                        )
+                        join_col = (
+                            "conversation_ref"
+                            if "conversation_ref" in ce_cols and "id" in c3_cols
+                            else (
+                                "conversation_id"
+                                if "conversation_id" in ce_cols and "conversation_id" in c3_cols
+                                else None
+                            )
+                        )
+                        c_key_col = "id" if join_col == "conversation_ref" else "conversation_id"
 
-                # 3e. Legacy conversations (AstrBot 4.28 V2)
+                        if join_col and c_key_col in c3_cols:
+                            ev_expr = (
+                                "COALESCE(SUM(CASE WHEN e.type = 'message.appended' "
+                                "THEN 1 ELSE 0 END), 0)"
+                                if "type" in ce_cols
+                                else f"COUNT(e.{join_col})"
+                            )
+                            title_expr = (
+                                "MAX(CASE WHEN c.title IS NOT NULL AND TRIM(c.title) != '' "
+                                "THEN c.title END) AS sample_title"
+                                if has_title
+                                else "NULL AS sample_title"
+                            )
+                            sql_c3 = (
+                                f"SELECT c.umo, COUNT(DISTINCT c.{c_key_col}) AS conv_cnt, "
+                                f"{ev_expr} AS msg_ev_cnt, {title_expr} "
+                                "FROM conversations_v3 c "
+                                f"LEFT JOIN conversation_events e "
+                                f"  ON e.{join_col} = c.{c_key_col} "
+                                "WHERE c.umo IS NOT NULL "
+                                "GROUP BY c.umo"
+                            )
+                            for row in conn.execute(sql_c3).fetchall():
+                                raw_u = str(row["umo"]).strip()
+                                conv_cnt = int(row["conv_cnt"] or 0)
+                                msg_ev_cnt = int(row["msg_ev_cnt"] or 0)
+                                title = str(row["sample_title"] or "").strip()
+                                parsed_c3 = parse_umo(raw_u)
+                                if parsed_c3 is not None and is_private_umo(
+                                    parsed_c3, platform_types=platform_types
+                                ):
+                                    _record_umo(
+                                        raw_u,
+                                        display_name=title,
+                                        display_name_prio=2,
+                                        conv_delta=conv_cnt,
+                                        conv_event_delta=msg_ev_cnt,
+                                    )
+                                else:
+                                    _record_umo(
+                                        raw_u,
+                                        conv_event_delta=msg_ev_cnt,
+                                    )
+                        else:
+                            sel_title = "title" if has_title else "NULL AS title"
+                            for row in conn.execute(
+                                f"SELECT umo, {sel_title} FROM conversations_v3 "
+                                "WHERE umo IS NOT NULL"
+                            ).fetchall():
+                                raw_u = str(row["umo"]).strip()
+                                title = str(row["title"] or "").strip()
+                                parsed_c3 = parse_umo(raw_u)
+                                if parsed_c3 is not None and is_private_umo(
+                                    parsed_c3, platform_types=platform_types
+                                ):
+                                    _record_umo(
+                                        raw_u,
+                                        display_name=title,
+                                        display_name_prio=2,
+                                        conv_delta=1,
+                                    )
+                                else:
+                                    _record_umo(raw_u)
+
+                # 3d. Legacy conversations (AstrBot 4.28 V2)
                 if "conversations" in tables:
                     c2_cols = _table_columns(conn, "conversations")
                     if {"platform_id", "user_id"}.issubset(c2_cols):
+                        sel_title = "title" if "title" in c2_cols else "NULL AS title"
                         for row in conn.execute(
-                            "SELECT platform_id, user_id FROM conversations "
+                            f"SELECT platform_id, user_id, {sel_title} FROM conversations "
                             "WHERE user_id IS NOT NULL"
                         ).fetchall():
+                            pid = str(row["platform_id"] or "").strip()
                             raw_uid = str(row["user_id"]).strip()
-                            if ":" in raw_uid:
-                                _record_umo(raw_uid)
+                            title = str(row["title"] or "").strip()
+                            if not raw_uid:
+                                continue
+                            parsed_c2 = parse_umo(raw_uid)
+                            if parsed_c2 is not None:
+                                if is_private_umo(parsed_c2, platform_types=platform_types):
+                                    _record_umo(
+                                        raw_uid,
+                                        display_name=title,
+                                        display_name_prio=2,
+                                        conv_delta=1,
+                                    )
+                                else:
+                                    _record_umo(raw_uid)
+                                continue
+                            ptype = normalize_platform_type(platform_types.get(pid) or pid)
+                            if ptype == "webchat" or raw_uid.startswith("webchat!"):
+                                wc_umo = _resolve_webchat_umo(raw_uid)
+                                _register_private_chat(
+                                    wc_umo,
+                                    display_name=title,
+                                    display_name_prio=2,
+                                    conv_delta=1,
+                                )
+                            elif ptype in PRIVATE_ONLY_PLATFORMS or raw_uid in owner_ids:
+                                synth = ParsedUmo(pid or ptype, MESSAGE_TYPE_FRIEND, raw_uid)
+                                _register_private_chat(
+                                    synth,
+                                    display_name=title,
+                                    display_name_prio=2,
+                                    conv_delta=1,
+                                )
 
-                # 3f. preferences (scope='umo' or 'umop')
+                # 3e. preferences (scope='umo' or 'umop')
                 if "preferences" in tables:
                     p_cols = _table_columns(conn, "preferences")
                     if {"scope", "scope_id"}.issubset(p_cols):
@@ -632,19 +1613,109 @@ def discover_astrbot_context(
                             if row[0]:
                                 _record_umo(str(row[0]))
 
-                # 3g. platform_message_history message counts
+                # 3f. platform_sessions (merge WebChat/DM display names + group display names)
+                if "platform_sessions" in tables:
+                    ps_cols = _table_columns(conn, "platform_sessions")
+                    if {"platform_id", "session_id"}.issubset(ps_cols):
+                        sel_is_group = (
+                            "is_group" if "is_group" in ps_cols else "0 AS is_group"
+                        )
+                        sel_disp = (
+                            "display_name" if "display_name" in ps_cols else "NULL AS display_name"
+                        )
+                        sel_creator = (
+                            "creator" if "creator" in ps_cols else "NULL AS creator"
+                        )
+                        for row in conn.execute(
+                            f"SELECT platform_id, session_id, {sel_is_group}, "
+                            f"{sel_disp}, {sel_creator} FROM platform_sessions"
+                        ).fetchall():
+                            pid = str(row["platform_id"] or "").strip()
+                            sid = str(row["session_id"] or "").strip()
+                            is_grp = int(row["is_group"] or 0)
+                            disp = str(row["display_name"] or "").strip()
+                            creator = str(row["creator"] or "").strip()
+                            if not sid:
+                                continue
+                            ptype = normalize_platform_type(platform_types.get(pid) or pid)
+                            if ptype == "webchat" or sid.startswith("webchat!"):
+                                webchat_cids.add(sid)
+                                wc_umo = _resolve_webchat_umo(sid, creator=creator)
+                                _register_private_chat(
+                                    wc_umo,
+                                    display_name=disp,
+                                    display_name_prio=1,
+                                )
+                            elif is_grp == 0 or ptype in PRIVATE_ONLY_PLATFORMS:
+                                raw_private_dm_session_ids.add(sid)
+                                parsed_ps = parse_umo(sid)
+                                if parsed_ps is not None and is_private_umo(
+                                    parsed_ps, platform_types=platform_types
+                                ):
+                                    _register_private_chat(
+                                        parsed_ps,
+                                        display_name=disp,
+                                        display_name_prio=1,
+                                    )
+                                elif pid:
+                                    synth = ParsedUmo(pid, MESSAGE_TYPE_FRIEND, sid)
+                                    _register_private_chat(
+                                        synth,
+                                        display_name=disp,
+                                        display_name_prio=1,
+                                    )
+                            elif is_grp == 1 and pid and disp:
+                                ref = parse_or_synthesize_group_ref(
+                                    pid, sid, platform_types, owner_ids=owner_ids
+                                )
+                                if ref is not None:
+                                    platform_session_group_names.setdefault(ref, disp)
+
+                # 3g. webchat_threads
+                if "webchat_threads" in tables:
+                    wt_cols = _table_columns(conn, "webchat_threads")
+                    sel_tid = "thread_id" if "thread_id" in wt_cols else "NULL AS thread_id"
+                    sel_parent = (
+                        "parent_session_id"
+                        if "parent_session_id" in wt_cols
+                        else "NULL AS parent_session_id"
+                    )
+                    sel_creator = "creator" if "creator" in wt_cols else "NULL AS creator"
+                    for row in conn.execute(
+                        f"SELECT {sel_tid}, {sel_parent}, {sel_creator} FROM webchat_threads"
+                    ).fetchall():
+                        tid = str(row["thread_id"] or "").strip()
+                        parent_sid = str(row["parent_session_id"] or "").strip()
+                        creator = str(row["creator"] or "").strip()
+                        if tid:
+                            webchat_cids.add(tid)
+                        if parent_sid:
+                            webchat_cids.add(parent_sid)
+                            wc_umo = _resolve_webchat_umo(parent_sid, creator=creator)
+                            _register_private_chat(wc_umo)
+
+                # 3h. platform_message_history (deduplicates legacy bare + AstrBot 4.30+ UMO rows!)
                 if "platform_message_history" in tables:
                     pmh_cols = _table_columns(conn, "platform_message_history")
                     if {"platform_id", "user_id"}.issubset(pmh_cols):
                         has_sender = "sender_id" in pmh_cols
+                        has_sname = "sender_name" in pmh_cols
+                        sname_expr = (
+                            "MAX(CASE WHEN sender_name IS NOT NULL AND TRIM(sender_name) != '' "
+                            "THEN sender_name END) AS sample_sname"
+                            if has_sname
+                            else "NULL AS sample_sname"
+                        )
                         sql = (
                             "SELECT platform_id, user_id, COUNT(*) AS cnt, "
                             "SUM(CASE WHEN sender_id IS NOT NULL AND sender_id != user_id "
-                            "    THEN 1 ELSE 0 END) AS non_self_cnt "
+                            "    THEN 1 ELSE 0 END) AS non_self_cnt, "
+                            f"{sname_expr} "
                             "FROM platform_message_history "
                             "GROUP BY platform_id, user_id"
                             if has_sender
-                            else "SELECT platform_id, user_id, COUNT(*) AS cnt, 0 AS non_self_cnt "
+                            else "SELECT platform_id, user_id, COUNT(*) AS cnt, "
+                            f"0 AS non_self_cnt, {sname_expr} "
                             "FROM platform_message_history GROUP BY platform_id, user_id"
                         )
                         for row in conn.execute(sql).fetchall():
@@ -652,45 +1723,105 @@ def discover_astrbot_context(
                             uid = str(row["user_id"] or "").strip()
                             cnt = int(row["cnt"] or 0)
                             non_self = int(row["non_self_cnt"] or 0)
+                            sample_sname = str(row["sample_sname"] or "").strip()
                             if not pid or not uid:
                                 continue
 
-                            ptype = normalize_platform_type(platform_types.get(pid) or pid)
-                            if ptype in PRIVATE_ONLY_PLATFORMS or uid.startswith("webchat!"):
-                                if ptype == "webchat" or uid.startswith("webchat!"):
-                                    webchat_cids.add(uid)
-                                else:
-                                    raw_private_dm_session_ids.add(uid)
-                                continue
-                            if uid in webchat_cids or uid in owner_ids:
+                            # Parse full UMO rows first (AstrBot 4.30+ writes full UMO in user_id).
+                            parsed_uid = parse_umo(uid)
+                            if parsed_uid is not None:
+                                if is_private_umo(parsed_uid, platform_types=platform_types):
+                                    _register_private_chat(
+                                        parsed_uid,
+                                        display_name=sample_sname,
+                                        display_name_prio=3,
+                                        pmh_delta=cnt,
+                                    )
+                                    continue
+                                ref = parse_or_synthesize_group_ref(
+                                    pid, uid, platform_types, owner_ids=owner_ids
+                                )
+                                if ref is None:
+                                    private_umos.add(parsed_uid.canonical)
+                                    raw_private_dm_session_ids.add(parsed_uid.session_id)
+                                    continue
+                                canon_pid, canonical_gid = ref
+                                _register_group(canon_pid, canonical_gid, pmh_delta=cnt)
+                                group_pmh_user_ids.setdefault(
+                                    (canon_pid, canonical_gid), set()
+                                ).add((pid, uid))
                                 continue
 
-                            # Normalize compound group IDs (Telegram #topic, Misskey room%, etc.)
-                            synthetic_umo = f"{pid}:GroupMessage:{uid}"
-                            canonical_gid = extract_group_id(
-                                synthetic_umo, owner_ids, platform_types=platform_types
+                            ptype = normalize_platform_type(platform_types.get(pid) or pid)
+                            if (
+                                ptype == "webchat"
+                                or uid.startswith("webchat!")
+                                or uid in webchat_cids
+                            ):
+                                webchat_cids.add(uid)
+                                wc_umo = _resolve_webchat_umo(uid)
+                                _register_private_chat(wc_umo, pmh_delta=cnt)
+                                continue
+                            if ptype in PRIVATE_ONLY_PLATFORMS:
+                                synth = ParsedUmo(pid, MESSAGE_TYPE_FRIEND, uid)
+                                _register_private_chat(
+                                    synth,
+                                    display_name=sample_sname,
+                                    display_name_prio=3,
+                                    pmh_delta=cnt,
+                                )
+                                continue
+                            if uid in owner_ids:
+                                synth = ParsedUmo(pid, MESSAGE_TYPE_FRIEND, uid)
+                                _register_private_chat(
+                                    synth,
+                                    display_name=sample_sname,
+                                    display_name_prio=3,
+                                    pmh_delta=cnt,
+                                )
+                                continue
+
+                            ref = parse_or_synthesize_group_ref(
+                                pid, uid, platform_types, owner_ids=owner_ids
                             )
-                            if canonical_gid is None:
+                            if ref is None:
                                 raw_private_dm_session_ids.add(uid)
                                 continue
+                            canon_pid, canonical_gid = ref
 
-                            if (pid, canonical_gid) in group_records:
-                                _register_group(pid, canonical_gid, msg_delta=cnt)
-                                group_pmh_user_ids.setdefault((pid, canonical_gid), set()).add(uid)
+                            if (canon_pid, canonical_gid) in group_records:
+                                _register_group(canon_pid, canonical_gid, pmh_delta=cnt)
+                                group_pmh_user_ids.setdefault(
+                                    (canon_pid, canonical_gid), set()
+                                ).add((pid, uid))
                             elif uid not in raw_private_dm_session_ids and (
                                 non_self > 0 or "#" in uid or uid.startswith("room%")
                             ):
-                                _register_group(pid, canonical_gid, msg_delta=cnt)
-                                group_pmh_user_ids.setdefault((pid, canonical_gid), set()).add(uid)
+                                _register_group(canon_pid, canonical_gid, pmh_delta=cnt)
+                                group_pmh_user_ids.setdefault(
+                                    (canon_pid, canonical_gid), set()
+                                ).add((pid, uid))
+                            elif uid in raw_private_dm_session_ids or (
+                                has_sender and non_self == 0
+                            ):
+                                synth = ParsedUmo(pid, MESSAGE_TYPE_FRIEND, uid)
+                                _register_private_chat(
+                                    synth,
+                                    display_name=sample_sname,
+                                    display_name_prio=3,
+                                    pmh_delta=cnt,
+                                )
 
-                        # Collect regular group members for whitelisted groups so they are NOT
-                        # misclassified as private-only session IDs in Gates 3/7.
+                        # Collect regular group members for whitelisted groups across both
+                        # legacy bare rows and AstrBot 4.30+ full-UMO rows.
                         if has_sender and group_pmh_user_ids:
                             wl_pmh_uids: Set[str] = set()
                             uid_to_group_keys: Dict[Tuple[str, str], Tuple[str, str]] = {}
-                            for (g_pid, g_id), raw_uids in group_pmh_user_ids.items():
+                            for (g_pid, g_id), raw_pairs in group_pmh_user_ids.items():
                                 disp_name = str(
-                                    group_records.get((g_pid, g_id), {}).get("display_name") or ""
+                                    group_records.get((g_pid, g_id), {}).get("display_name")
+                                    or platform_session_group_names.get((g_pid, g_id))
+                                    or ""
                                 )
                                 if is_group_whitelisted(
                                     g_id,
@@ -698,9 +1829,9 @@ def discover_astrbot_context(
                                     platform_id=g_pid,
                                     display_name=disp_name,
                                 ):
-                                    for r_uid in raw_uids:
+                                    for row_pid, r_uid in raw_pairs:
                                         wl_pmh_uids.add(r_uid)
-                                        uid_to_group_keys[(g_pid, r_uid)] = (g_pid, g_id)
+                                        uid_to_group_keys[(row_pid, r_uid)] = (g_pid, g_id)
                             if wl_pmh_uids:
                                 placeholders = ",".join("?" for _ in wl_pmh_uids)
                                 query = (
@@ -720,22 +1851,34 @@ def discover_astrbot_context(
                                     if gkey and s_sid and s_sid not in owner_ids:
                                         group_senders_by_group.setdefault(gkey, set()).add(s_sid)
         except sqlite3.Error as exc:
-            warnings.append(f"Failed to inspect data_v4.db read-only: {exc}")
+            _add_warning(
+                f"Failed to inspect data_v4.db read-only: {exc}",
+                "main_db_read_failed",
+                {"error": str(exc)},
+            )
 
-    # Build final DiscoveredGroup list with whitelist flags and clean private-session separation.
+    # Apply platform_sessions.display_name fallback (priority 1) to discovered groups.
+    for gkey, ps_name in platform_session_group_names.items():
+        if gkey in group_records:
+            _register_group(gkey[0], gkey[1], display_name=ps_name, display_name_prio=1)
+
+    # Build final DiscoveredGroup list with whitelist, platform_enabled, and is_inactive flags.
     discovered_groups: List[DiscoveredGroup] = []
     whitelisted_group_ids: Set[str] = set()
     whitelisted_group_member_ids: Set[str] = set()
     all_group_ids: Set[str] = set()
     for (pid, gid), info in group_records.items():
         all_group_ids.add(gid)
-        disp = info["display_name"]
+        disp = str(info["display_name"] or "")
+        msg_count = max(int(info["pmh_count"]), int(info["conv_event_count"]))
+        p_enabled = platform_enabled_map.get(pid, True)
         wl = is_group_whitelisted(
             gid,
             ab_cfg.whitelist_groups,
             platform_id=pid,
             display_name=disp,
         )
+        is_inactive = (not p_enabled) or (msg_count == 0 and not disp and not wl)
         if wl:
             whitelisted_group_ids.add(gid)
             whitelisted_group_member_ids.update(group_senders_by_group.get((pid, gid), ()))
@@ -744,11 +1887,15 @@ def discover_astrbot_context(
                 platform_id=pid,
                 group_id=gid,
                 display_name=disp,
-                message_count=int(info["message_count"]),
+                message_count=msg_count,
                 whitelisted=wl,
+                platform_enabled=p_enabled,
+                is_inactive=is_inactive,
             )
         )
-    discovered_groups.sort(key=lambda g: (-g.message_count, g.platform_id, g.group_id))
+    discovered_groups.sort(
+        key=lambda g: (g.is_inactive, -g.message_count, g.platform_id, g.group_id)
+    )
 
     whitelisted_group_member_ids -= owner_ids
     whitelisted_group_member_ids -= webchat_cids
@@ -764,11 +1911,53 @@ def discover_astrbot_context(
     }
     private_session_ids: Set[str] = set(webchat_cids) | private_only_session_ids
 
+    # Build final DiscoveredPrivateChat list (stored in context; surfaced in summary only when
+    # include_private_chats=True so default DiscoverySummary leaks zero raw owner/DM IDs!).
+    discovered_private_chats: List[DiscoveredPrivateChat] = []
+    for canon_umo, info in private_records.items():
+        parsed_p: ParsedUmo = info["parsed"]
+        pid = parsed_p.platform_id
+        sid = parsed_p.session_id
+        ptype = normalize_platform_type(platform_types.get(pid) or pid)
+        sender = extract_sender_id_from_umo(parsed_p, owner_ids, platform_types=platform_types)
+        is_owner = bool(sid in owner_ids or (sender and sender in owner_ids))
+        msg_count = max(int(info["pmh_count"]), int(info["conv_event_count"]))
+        wl_priv = is_private_whitelisted(
+            parsed_p,
+            ab_cfg.private_whitelist,
+            platform_id=pid,
+            platform_types=platform_types,
+        )
+        discovered_private_chats.append(
+            DiscoveredPrivateChat(
+                umo=canon_umo,
+                platform_id=pid,
+                platform_type=ptype,
+                session_id=sid,
+                masked_id=mask_private_id(sid),
+                display_name=str(info["display_name"] or ""),
+                message_count=msg_count,
+                conversation_count=int(info["conversation_count"]),
+                is_owner=is_owner,
+                is_webchat=parsed_p.is_webchat,
+                whitelisted=wl_priv,
+            )
+        )
+    discovered_private_chats.sort(
+        key=lambda c: (
+            not c.is_owner,
+            c.is_webchat,
+            -c.message_count,
+            -c.conversation_count,
+            c.platform_id,
+            c.umo,
+        )
+    )
+
     # 4. Discover installed plugins/, plugin_data/, and config/*_config.json.
     plugins_dir = data_dir / "plugins"
     plugin_data_dir = data_dir / "plugin_data"
 
-    # Bucket entries by canonical plugin_id so plugins/ + plugin_data/ + config/ unify cleanly.
     plugin_buckets: Dict[str, Dict[str, Any]] = {}
     plugin_code_dirs: Dict[str, Path] = {}
     plugin_data_dirs: Dict[str, Path] = {}
@@ -780,15 +1969,11 @@ def discover_astrbot_context(
         if rule is not None:
             return rule.plugin_id, rule
         norm = normalize_plugin_key(raw_name)
-        # Match against already-discovered plugin buckets by stripped suffix if unambiguous.
         for existing_id, bucket in plugin_buckets.items():
             if norm in bucket["aliases"]:
                 return existing_id, bucket["rule"]
             existing_norm = normalize_plugin_key(existing_id)
-            if (
-                existing_norm.endswith(f"_{norm}")
-                or norm.endswith(f"_{existing_norm}")
-            ):
+            if existing_norm.endswith(f"_{norm}") or norm.endswith(f"_{existing_norm}"):
                 bucket["aliases"].add(norm)
                 return existing_id, bucket["rule"]
         return raw_name, None
@@ -803,11 +1988,11 @@ def discover_astrbot_context(
                 matched_rules[canon_id] = rule
             bucket = {
                 "plugin_id": canon_id,
-                "display_name": rule.display_name if rule is not None else canon_id,
                 "has_code": False,
                 "has_config": False,
                 "has_data": False,
                 "data_size_bytes": 0,
+                "data_summary": None,
                 "rule": rule,
                 "aliases": aliases,
             }
@@ -815,6 +2000,25 @@ def discover_astrbot_context(
         else:
             bucket["aliases"].add(normalize_plugin_key(raw_name))
         return canon_id, bucket
+
+    def _on_data_symlink_skip(name: str, kind: str) -> None:
+        _add_warning(
+            f"Skipped external symlink {kind}: {name}",
+            "symlink_skipped",
+            {"name": name, "kind": kind},
+        )
+
+    sensitive_path_ids: Set[str] = {
+        sid
+        for sid in (
+            set(owner_ids)
+            | set(raw_private_dm_session_ids)
+            | {c.session_id for c in discovered_private_chats if c.session_id}
+            | set(webchat_cids)
+        )
+        - all_group_ids
+        if sid and sid.lower() != "astrbot"
+    }
 
     # 4a. Scan data/plugins/
     if plugins_dir.is_dir() and _is_within_root(plugins_dir, data_dir):
@@ -824,13 +2028,17 @@ def discover_astrbot_context(
             if not entry.is_dir():
                 continue
             if not _is_within_root(entry, data_dir):
-                warnings.append(f"Skipped plugin symlink outside data_dir: {entry.name}")
+                _add_warning(
+                    f"Skipped plugin symlink outside data_dir: {entry.name}",
+                    "symlink_skipped",
+                    {"name": entry.name, "kind": "plugin"},
+                )
                 continue
             canon_id, bucket = _ensure_bucket(entry.name)
             bucket["has_code"] = True
             plugin_code_dirs[canon_id] = entry
 
-    # 4b. Scan data/plugin_data/
+    # 4b. Scan data/plugin_data/ (single walk builds data_size_bytes + sanitized data_summary)
     if plugin_data_dir.is_dir() and _is_within_root(plugin_data_dir, data_dir):
         for entry in sorted(plugin_data_dir.iterdir(), key=lambda p: p.name):
             if entry.name.startswith(".") or entry.name in _IGNORED_SCAN_DIRS:
@@ -838,11 +2046,49 @@ def discover_astrbot_context(
             if not entry.is_dir():
                 continue
             if not _is_within_root(entry, data_dir):
-                warnings.append(f"Skipped plugin_data symlink outside data_dir: {entry.name}")
+                _add_warning(
+                    f"Skipped plugin_data symlink outside data_dir: {entry.name}",
+                    "symlink_skipped",
+                    {"name": entry.name, "kind": "plugin_data"},
+                )
                 continue
             canon_id, bucket = _ensure_bucket(entry.name)
             bucket["has_data"] = True
-            bucket["data_size_bytes"] += _compute_dir_size_safe(entry, data_dir, warnings)
+            dir_bytes, dir_summary = _scan_plugin_data_dir_safe(
+                entry,
+                data_dir,
+                sensitive_ids=sensitive_path_ids,
+                on_symlink_skip=_on_data_symlink_skip,
+            )
+            bucket["data_size_bytes"] += dir_bytes
+            prev_summary = bucket["data_summary"]
+            if prev_summary is None:
+                bucket["data_summary"] = dir_summary
+            else:
+                merged_top = sorted(
+                    list(prev_summary["top_files"]) + list(dir_summary["top_files"]),
+                    key=lambda item: (-int(item["size_bytes"]), str(item["name"])),
+                )[:_DATA_SUMMARY_TOP_FILES]
+                total_files = int(prev_summary["file_count"]) + int(dir_summary["file_count"])
+                bucket["data_summary"] = {
+                    "file_count": total_files,
+                    "db_count": int(prev_summary["db_count"]) + int(dir_summary["db_count"]),
+                    "json_count": int(prev_summary["json_count"]) + int(dir_summary["json_count"]),
+                    "media_count": (
+                        int(prev_summary["media_count"]) + int(dir_summary["media_count"])
+                    ),
+                    "archive_count": (
+                        int(prev_summary["archive_count"]) + int(dir_summary["archive_count"])
+                    ),
+                    "other_count": (
+                        int(prev_summary["other_count"]) + int(dir_summary["other_count"])
+                    ),
+                    "total_bytes": (
+                        int(prev_summary["total_bytes"]) + int(dir_summary["total_bytes"])
+                    ),
+                    "top_files": merged_top,
+                    "truncated_count": max(0, total_files - len(merged_top)),
+                }
             plugin_data_dirs[canon_id] = entry
 
     # 4c. Scan data/config/*_config.json (excluding abconf_*.json)
@@ -873,26 +2119,54 @@ def discover_astrbot_context(
         override = _resolve_policy_override(canon_id, bucket["aliases"], ab_cfg.plugin_policies)
         effective: PluginPolicy = override if override is not None else recommended
 
+        has_code = bool(bucket["has_code"])
+        has_config = bool(bucket["has_config"])
+        has_data = bool(bucket["has_data"])
+        is_orphan = bool(has_data and not has_code and not has_config)
+
+        meta = extract_plugin_metadata(
+            canon_id,
+            plugin_code_dirs.get(canon_id),
+            data_dir,
+            rule=rule,
+        )
+
         discovered_plugins.append(
             DiscoveredPlugin(
                 plugin_id=canon_id,
-                display_name=str(bucket["display_name"]),
-                has_code=bool(bucket["has_code"]),
-                has_config=bool(bucket["has_config"]),
-                has_data=bool(bucket["has_data"]),
+                display_name=str(meta["display_name"]),
+                has_code=has_code,
+                has_config=has_config,
+                has_data=has_data,
                 data_size_bytes=int(bucket["data_size_bytes"]),
                 matched_rule=matched_rule_id,
                 recommended_policy=recommended,
                 effective_policy=effective,
+                display_name_en=str(meta["display_name_en"]),
+                description=str(meta["description"]),
+                author=str(meta["author"]),
+                version=str(meta["version"]),
+                i18n=dict(meta["i18n"]),
+                is_orphan_data=is_orphan,
+                data_summary=bucket["data_summary"] if has_data else None,
             )
         )
 
+    orphan_count = sum(1 for p in discovered_plugins if p.is_orphan_data)
     if unknown_with_data:
         listed = ", ".join(unknown_with_data[:8])
-        more = f" (+{len(unknown_with_data) - 8} more)" if len(unknown_with_data) > 8 else ""
-        warnings.append(
+        more_count = max(0, len(unknown_with_data) - 8)
+        more = f" (+{more_count} more)" if more_count > 0 else ""
+        _add_warning(
             f"Unknown plugin(s) with plugin_data/ defaulted to safe 'holdback' policy: "
-            f"{listed}{more}. Review plugin policies before building if you need their data."
+            f"{listed}{more}. Review plugin policies before building if you need their data.",
+            "unknown_plugins_holdback",
+            {
+                "count": len(unknown_with_data),
+                "plugins": unknown_with_data[:8],
+                "more_count": more_count,
+                "orphan_count": orphan_count,
+            },
         )
 
     # 5. Estimate packed footprint strictly over paths that WILL actually be archived
@@ -924,16 +2198,22 @@ def discover_astrbot_context(
                 matched_r = matched_rules.get(pid)
                 if policy == "rule" and matched_r is not None:
                     estimated_size += _compute_rule_plugin_data_size_safe(
-                        pdata_dir, data_dir, matched_r
+                        pdata_dir,
+                        data_dir,
+                        matched_r,
+                        private_chat_policy=ab_cfg.private_chat_policy,
                     )
                 else:
                     estimated_size += _compute_dir_size_safe(pdata_dir, data_dir)
 
     max_single_bytes = max_single_mib * 1024 * 1024
     if estimated_size > max_single_bytes:
-        warnings.append(
-            f"Estimated source size ({estimated_size / (1024 * 1024):.1f} MiB) exceeds "
-            f"{max_single_mib} MiB; archive output may require split volumes."
+        est_mib = round(estimated_size / (1024 * 1024), 1)
+        _add_warning(
+            f"Estimated source size ({est_mib:.1f} MiB) exceeds "
+            f"{max_single_mib} MiB; archive output may require split volumes.",
+            "size_exceeds_single_volume",
+            {"estimated_mib": est_mib, "max_single_mib": max_single_mib},
         )
 
     kb_root = data_dir / "knowledge_base"
@@ -944,6 +2224,8 @@ def discover_astrbot_context(
             for child in kb_root.iterdir()
             if child.is_dir() and not child.name.startswith(".")
         )
+
+    inactive_group_count = sum(1 for g in discovered_groups if g.is_inactive)
 
     summary = DiscoverySummary(
         adapter_id="astrbot",
@@ -961,7 +2243,13 @@ def discover_astrbot_context(
             "abconf_count": len(abconf_files),
             "platform_count": len(platform_types),
             "kb_count": kb_count,
+            "private_chat_count": len(discovered_private_chats),
+            "inactive_group_count": inactive_group_count,
+            "orphan_plugin_count": orphan_count,
+            "structured_warnings": structured_warnings,
         },
+        private_chat_count=len(discovered_private_chats),
+        private_chats=list(discovered_private_chats) if include_private_chats else [],
     )
 
     return AstrBotDiscoveryContext(
@@ -972,10 +2260,12 @@ def discover_astrbot_context(
         version_source=version_source,
         owner_ids=owner_ids,
         platform_types=platform_types,
+        platform_enabled=platform_enabled_map,
         private_umos=private_umos,
         private_session_ids=private_session_ids,
         private_only_session_ids=private_only_session_ids,
         webchat_cids=webchat_cids,
+        private_chats=discovered_private_chats,
         whitelisted_group_ids=whitelisted_group_ids,
         whitelisted_group_member_ids=whitelisted_group_member_ids,
         cmd_config_path=cmd_config_path if cmd_config_data is not None else None,
@@ -993,12 +2283,18 @@ def discover_astrbot(
     *,
     registry: Optional[PluginRuleRegistry] = None,
     user_rule_dirs: Sequence[Path] = (),
+    include_private_chats: bool = False,
 ) -> DiscoverySummary:
-    """Return the safe public ``DiscoverySummary`` for an AstrBot installation."""
+    """Return the safe public ``DiscoverySummary`` for an AstrBot installation.
+
+    By default ``include_private_chats=False`` leaves ``summary.private_chats``
+    empty so zero raw owner/DM identifiers appear in serialized discovery payloads.
+    """
     return discover_astrbot_context(
         cfg,
         registry=registry,
         user_rule_dirs=user_rule_dirs,
+        include_private_chats=include_private_chats,
     ).summary
 
 
@@ -1007,4 +2303,6 @@ __all__ = [
     "detect_astrbot_version",
     "discover_astrbot",
     "discover_astrbot_context",
+    "extract_plugin_metadata",
+    "parse_plugin_metadata_yaml",
 ]

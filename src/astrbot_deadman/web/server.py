@@ -31,10 +31,23 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Deque,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from astrbot_deadman import APP_NAME, __version__
 from astrbot_deadman.adapters.astrbot.discovery import discover_astrbot
+from astrbot_deadman.adapters.astrbot.umo import is_private_whitelisted, mask_private_id
 from astrbot_deadman.adapters.folder import FolderAdapter
 from astrbot_deadman.core.config import (
     CLOUD_CHECK_INTERVALS,
@@ -43,10 +56,7 @@ from astrbot_deadman.core.config import (
     load_config,
     save_config,
 )
-from astrbot_deadman.core.controller import (
-    DeadmanController,
-    resolve_adapter,
-)
+from astrbot_deadman.core.controller import DeadmanController
 from astrbot_deadman.core.github_sync import (
     SECRET_CLOUD_NOTIFY,
     SECRET_POST_RELEASE,
@@ -70,6 +80,7 @@ from astrbot_deadman.core.models import (
     CloudState,
     DiscoveredGroup,
     DiscoveredPlugin,
+    DiscoveredPrivateChat,
     DiscoverySummary,
     HeartbeatState,
     NotifyEvent,
@@ -106,8 +117,89 @@ STATIC_ASSET_TYPES: Mapping[str, str] = {
     "app.js": "application/javascript; charset=utf-8",
     "i18n.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon",
     "manifest.json": "application/json; charset=utf-8",
 }
+
+STATIC_EXTENSION_TYPES: Mapping[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".ico": "image/x-icon",
+    ".png": "image/png",
+}
+
+STATIC_ALLOWED_SUBDIRS: frozenset[str] = frozenset({"css", "js"})
+
+_CONFIG_REPLACE_PATHS: frozenset[Tuple[str, ...]] = frozenset(
+    {
+        ("archive", "astrbot", "plugin_policies"),
+        ("archive", "astrbot", "whitelist_groups"),
+        ("archive", "astrbot", "private_whitelist"),
+    }
+)
+
+
+def get_bundle_ui_dir() -> Path:
+    """Resolve the bundled ``web/ui`` asset root for source and frozen PyInstaller builds."""
+    return bundle_asset_path("web", "ui") if is_frozen() else UI_DIR
+
+
+def _parse_bool_flag(raw: Optional[str]) -> bool:
+    """Parse common truthy query/form flags (``1``, ``true``, ``yes``)."""
+    return (raw or "").strip().lower() in ("1", "true", "yes")
+
+
+def _decode_and_check_static_path(raw_path: str) -> Tuple[Optional[Tuple[str, ...]], int, str]:
+    """Validate and normalize a static asset URL path under ``UI_DIR``.
+
+    Returns ``(segments, 200, "")`` when valid, or ``(None, status, error_code)``
+    where traversal / hidden-segment / drive-escape attempts fail closed with 403
+    and normal missing/disallowed routes fail cleanly with 404.
+    """
+    decoded_stages: List[str] = [raw_path]
+    cur = raw_path
+    for _ in range(3):
+        nxt = urllib.parse.unquote(cur)
+        decoded_stages.append(nxt)
+        if nxt == cur:
+            break
+        cur = nxt
+
+    for stage in decoded_stages:
+        if ".." in stage or "\\" in stage or "\x00" in stage:
+            return None, 403, "path_traversal_blocked"
+
+    unquoted = decoded_stages[1]
+    if not unquoted.startswith("/"):
+        return None, 403, "path_traversal_blocked"
+
+    rel = unquoted.lstrip("/")
+    if not rel or rel.endswith("/"):
+        return None, 404, "not_found"
+
+    segments = rel.split("/")
+    if any(seg == "" for seg in segments):
+        return None, 404, "not_found"
+
+    for seg in segments:
+        if seg in (".", ".."):
+            return None, 403, "path_traversal_blocked"
+        if seg.startswith("."):
+            return None, 403, "forbidden_static_path"
+        if ":" in seg or any(ord(ch) < 32 for ch in seg):
+            return None, 403, "path_traversal_blocked"
+
+    if len(segments) > 1 and segments[0] not in STATIC_ALLOWED_SUBDIRS:
+        return None, 404, "not_found"
+
+    ext = Path(segments[-1]).suffix.lower()
+    if ext not in STATIC_EXTENSION_TYPES:
+        return None, 404, "not_found"
+
+    return tuple(segments), 200, ""
 
 COMPUTED_CONFIG_KEYS = frozenset(
     {
@@ -623,6 +715,7 @@ def discover_source(
     *,
     adapter_id: Optional[str] = None,
     path_override: Optional[str] = None,
+    include_private_chats: bool = False,
 ) -> Tuple[List[str], DiscoverySummary]:
     """Run read-only source discovery for 'astrbot' or 'folder' adapters."""
     chosen_adapter = (adapter_id or cfg.archive.adapter or "astrbot").strip().lower()
@@ -644,11 +737,10 @@ def discover_source(
             if resolved_target not in candidates and Path(resolved_target).is_dir():
                 candidates.insert(0, resolved_target)
             tmp_cfg.archive.astrbot.data_dir = resolved_target
-            try:
-                adapter = resolve_adapter("astrbot", tmp_cfg)
-                summary = adapter.discover(tmp_cfg)
-            except Exception:
-                summary = discover_astrbot(tmp_cfg)
+            summary = discover_astrbot(
+                tmp_cfg,
+                include_private_chats=include_private_chats,
+            )
             return candidates, summary
 
         return candidates, DiscoverySummary(
@@ -659,6 +751,9 @@ def discover_source(
                 "No AstrBot data directory detected automatically. "
                 "Enter the path to your AstrBot data/ directory manually."
             ],
+            raw_metadata={
+                "structured_warnings": [{"code": "data_dir_missing", "params": {"path": ""}}]
+            },
         )
 
     # Generic folder adapter
@@ -777,11 +872,28 @@ def build_cloud_notify_bundle(
     return bundle
 
 
-def _deep_merge_dict(base: Dict[str, Any], overlay: Mapping[str, Any]) -> Dict[str, Any]:
+def _deep_merge_dict(
+    base: Dict[str, Any],
+    overlay: Mapping[str, Any],
+    *,
+    replace_paths: Collection[Tuple[str, ...]] = (),
+    _prefix: Tuple[str, ...] = (),
+) -> Dict[str, Any]:
     merged = copy.deepcopy(base)
+    replace_set = set(replace_paths)
     for key, val in overlay.items():
-        if isinstance(val, Mapping) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_dict(merged[key], val)
+        path = (*_prefix, str(key))
+        if (
+            path not in replace_set
+            and isinstance(val, Mapping)
+            and isinstance(merged.get(key), dict)
+        ):
+            merged[key] = _deep_merge_dict(
+                merged[key],
+                val,
+                replace_paths=replace_set,
+                _prefix=path,
+            )
         else:
             merged[key] = copy.deepcopy(val)
     return merged
@@ -1099,7 +1211,97 @@ class DemoBackend:
             if not self.message_customized:
                 self.message_text = self.default_message_for_language()
 
+    def _build_demo_private_chats(self) -> List[DiscoveredPrivateChat]:
+        priv_wl = list(self.cfg.archive.astrbot.private_whitelist)
+        owner_umo = "onebot_qq:FriendMessage:demo_owner_0001"
+        friend_umo = "telegram:FriendMessage:demo_friend_0002"
+        webchat_sid = "webchat!demo_user!demo_cid_0003"
+        webchat_umo = f"webchat:FriendMessage:{webchat_sid}"
+        return [
+            DiscoveredPrivateChat(
+                umo=owner_umo,
+                platform_id="onebot_qq",
+                platform_type="aiocqhttp",
+                session_id="demo_owner_0001",
+                masked_id=mask_private_id("demo_owner_0001"),
+                display_name=self.tr("主人私聊（演示）", "Owner DM (Demo)"),
+                message_count=2480,
+                conversation_count=14,
+                is_owner=True,
+                is_webchat=False,
+                whitelisted=is_private_whitelisted(
+                    owner_umo, priv_wl, platform_id="onebot_qq"
+                ),
+            ),
+            DiscoveredPrivateChat(
+                umo=friend_umo,
+                platform_id="telegram",
+                platform_type="telegram",
+                session_id="demo_friend_0002",
+                masked_id=mask_private_id("demo_friend_0002"),
+                display_name=self.tr("好友私聊 · 小林（演示）", "Friend DM · Alex (Demo)"),
+                message_count=318,
+                conversation_count=4,
+                is_owner=False,
+                is_webchat=False,
+                whitelisted=is_private_whitelisted(
+                    friend_umo, priv_wl, platform_id="telegram"
+                ),
+            ),
+            DiscoveredPrivateChat(
+                umo=webchat_umo,
+                platform_id="webchat",
+                platform_type="webchat",
+                session_id=webchat_sid,
+                masked_id=mask_private_id("demo_cid_0003"),
+                display_name=self.tr(
+                    "WebChat 网页会话 · 夜间随记（演示）",
+                    "WebChat Thread · Late Notes (Demo)",
+                ),
+                message_count=96,
+                conversation_count=3,
+                is_owner=False,
+                is_webchat=True,
+                whitelisted=is_private_whitelisted(
+                    webchat_umo, priv_wl, platform_id="webchat"
+                ),
+            ),
+        ]
+
     def _mock_audit(self) -> Dict[str, Any]:
+        priv_policy = self.cfg.archive.astrbot.private_chat_policy
+        all_priv = self._build_demo_private_chats()
+        if priv_policy == "keep_all":
+            retained_count = len(all_priv)
+            gate3_detail = self.tr(
+                f"已按私聊策略 keep_all 保留全部 {retained_count} 个私聊会话"
+                "（API 密钥、管理员权限与本机路径仍保持 100% 严格清除）。",
+                f"Private chats intentionally retained by user policy (keep_all, "
+                f"retained={retained_count}); secrets, admin IDs, and OS paths remain 100% strict.",
+            )
+        elif priv_policy == "whitelist_only":
+            retained_count = sum(1 for item in all_priv if item.whitelisted)
+            if retained_count > 0:
+                gate3_detail = self.tr(
+                    f"已按私聊策略 whitelist_only 仅保留 {retained_count} 个白名单私聊，"
+                    "其余非白名单私聊与陌生人标识 0 泄露。",
+                    f"Policy whitelist_only verified: {retained_count} whitelisted private "
+                    "chat(s) retained; zero non-whitelisted private UMOs or stranger IDs leaked.",
+                )
+            else:
+                gate3_detail = self.tr(
+                    "已按私聊策略 whitelist_only 核验（白名单为空，保留 0 个私聊）；"
+                    "未检测到任何私聊 UMO 或主人标识信息。",
+                    "Policy whitelist_only verified (empty whitelist, retained=0); "
+                    "zero private UMOs or owner identifiers detected.",
+                )
+        else:
+            retained_count = 0
+            gate3_detail = self.tr(
+                "未检测到任何私聊 UMO 或主人标识信息（strip_all）。",
+                "Zero private UMOs or owner identifiers detected (strip_all).",
+            )
+
         gates = [
             AuditGateResult(
                 gate_id="gate_manifest_checksums",
@@ -1123,10 +1325,7 @@ class DemoBackend:
                 gate_id="gate_owner_and_private_identity",
                 passed=True,
                 hits=0,
-                detail=self.tr(
-                    "未检测到任何私聊 UMO 或主人标识信息。",
-                    "Zero private UMOs or owner identifiers detected.",
-                ),
+                detail=gate3_detail,
             ),
             AuditGateResult(
                 gate_id="gate_secrets_and_relays",
@@ -1174,6 +1373,8 @@ class DemoBackend:
             archive_sha256=self.last_backup_sha256,
             created_at_utc=format_utc_datetime(self.last_backup_dt),
             encrypted=self.cfg.archive.encryption_enabled,
+            private_chat_policy=priv_policy,
+            retained_private_chat_count=retained_count,
         )
         return {"available": True, **report.to_dict()}
 
@@ -1296,10 +1497,16 @@ class DemoBackend:
                 "active_job": active_job,
             }
 
-    def discover_payload(self, adapter: str = "astrbot") -> Dict[str, Any]:
+    def discover_payload(
+        self,
+        adapter: str = "astrbot",
+        *,
+        include_private: bool = False,
+    ) -> Dict[str, Any]:
         with self._lock:
-            wl = set(self.cfg.archive.astrbot.whitelist_groups)
+            wl = {entry.strip().lower() for entry in self.cfg.archive.astrbot.whitelist_groups}
             policies = self.cfg.archive.astrbot.plugin_policies
+            default_unknown = self.cfg.archive.astrbot.default_unknown_plugin_policy
             if adapter == "folder":
                 summary = DiscoverySummary(
                     adapter_id="folder",
@@ -1315,6 +1522,9 @@ class DemoBackend:
                             "Demo mode: read-only simulated folder inventory.",
                         )
                     ],
+                    raw_metadata={"demo_mode": True, "structured_warnings": []},
+                    private_chat_count=0,
+                    private_chats=[],
                 )
                 return {
                     "ok": True,
@@ -1322,68 +1532,440 @@ class DemoBackend:
                     "discovery": summary.to_dict(),
                 }
 
+            def _is_group_wl(gid: str, zh_name: str, en_name: str) -> bool:
+                return any(
+                    cand.lower() in wl for cand in (gid, zh_name, en_name) if cand
+                )
+
             groups = [
                 DiscoveredGroup(
                     platform_id="telegram",
                     group_id="demo_group_1001",
                     display_name=self.tr("社区学习群", "Community Study Group"),
                     message_count=1284,
-                    whitelisted="demo_group_1001" in wl,
+                    whitelisted=_is_group_wl(
+                        "demo_group_1001", "社区学习群", "Community Study Group"
+                    ),
+                    platform_enabled=True,
+                    is_inactive=False,
                 ),
                 DiscoveredGroup(
                     platform_id="discord",
                     group_id="demo_group_1002",
                     display_name=self.tr("项目开发交流群", "Project Dev Lounge"),
                     message_count=412,
-                    whitelisted="demo_group_1002" in wl,
+                    whitelisted=_is_group_wl(
+                        "demo_group_1002", "项目开发交流群", "Project Dev Lounge"
+                    ),
+                    platform_enabled=True,
+                    is_inactive=False,
+                ),
+                DiscoveredGroup(
+                    platform_id="qq_official_disabled",
+                    group_id="demo_group_legacy_9001",
+                    display_name=self.tr("历史停用测试群", "Archived Disabled Group"),
+                    message_count=0,
+                    whitelisted=_is_group_wl(
+                        "demo_group_legacy_9001",
+                        "历史停用测试群",
+                        "Archived Disabled Group",
+                    ),
+                    platform_enabled=False,
+                    is_inactive=True,
                 ),
             ]
             plugins = [
                 DiscoveredPlugin(
                     plugin_id="memory_companion",
-                    display_name=self.tr("记忆伴侣", "Memory Companion"),
+                    display_name=self.tr("我会牢牢记住你", "Memory Companion"),
+                    display_name_en="Memory Companion",
+                    description=self.tr(
+                        "按人组织的长期记忆（人物卡、关系与对话沉淀）",
+                        "Person-centric long-term memory (profiles, relationships, and context)",
+                    ),
+                    author="StarfallMark",
+                    version="2.6.16",
+                    i18n={
+                        "zh-CN": {
+                            "display_name": "我会牢牢记住你",
+                            "description": "按人组织的长期记忆（人物卡、关系与对话沉淀）",
+                        },
+                        "en-US": {
+                            "display_name": "Memory Companion",
+                            "description": (
+                                "Person-centric long-term memory "
+                                "(profiles, relationships, and context)"
+                            ),
+                        },
+                    },
                     has_code=True,
                     has_config=True,
                     has_data=True,
                     data_size_bytes=8_388_608,
+                    is_orphan_data=False,
+                    data_summary={
+                        "file_count": 5,
+                        "db_count": 2,
+                        "json_count": 2,
+                        "media_count": 1,
+                        "archive_count": 0,
+                        "other_count": 0,
+                        "total_bytes": 8_388_608,
+                        "top_files": [
+                            {
+                                "name": "memory_companion.db",
+                                "size_bytes": 6_291_456,
+                                "kind": "db",
+                            },
+                            {
+                                "name": "embeddings.sqlite3",
+                                "size_bytes": 1_572_864,
+                                "kind": "db",
+                            },
+                            {
+                                "name": "personas.json",
+                                "size_bytes": 393_216,
+                                "kind": "json",
+                            },
+                            {
+                                "name": "relations.json",
+                                "size_bytes": 65_536,
+                                "kind": "json",
+                            },
+                            {
+                                "name": "avatar_card.webp",
+                                "size_bytes": 65_536,
+                                "kind": "media",
+                            },
+                        ],
+                        "truncated_count": 0,
+                    },
                     matched_rule="memory_companion",
                     recommended_policy="rule",
                     effective_policy=policies.get("memory_companion", "rule"),  # type: ignore[arg-type]
                 ),
                 DiscoveredPlugin(
                     plugin_id="custom_notes_plugin",
-                    display_name=self.tr("自定义笔记（未知插件）", "Custom Notes (Unknown)"),
+                    display_name=self.tr("星光备忘笔记", "Starlight Notes"),
+                    display_name_en="Starlight Notes",
+                    description=self.tr(
+                        "群聊与日常随手记、待办提醒与关键词检索",
+                        "Group memos, to-do reminders, and keyword lookup",
+                    ),
+                    author="CommunityDev",
+                    version="1.4.2",
+                    i18n={
+                        "zh-CN": {
+                            "display_name": "星光备忘笔记",
+                            "description": "群聊与日常随手记、待办提醒与关键词检索",
+                        },
+                        "en-US": {
+                            "display_name": "Starlight Notes",
+                            "description": "Group memos, to-do reminders, and keyword lookup",
+                        },
+                    },
                     has_code=True,
                     has_config=True,
                     has_data=True,
                     data_size_bytes=2_097_152,
+                    is_orphan_data=False,
+                    data_summary={
+                        "file_count": 4,
+                        "db_count": 1,
+                        "json_count": 2,
+                        "media_count": 0,
+                        "archive_count": 0,
+                        "other_count": 1,
+                        "total_bytes": 2_097_152,
+                        "top_files": [
+                            {"name": "notes.db", "size_bytes": 1_835_008, "kind": "db"},
+                            {"name": "tags.json", "size_bytes": 131_072, "kind": "json"},
+                            {
+                                "name": "settings_cache.json",
+                                "size_bytes": 65_536,
+                                "kind": "json",
+                            },
+                            {"name": "index.bin", "size_bytes": 65_536, "kind": "other"},
+                        ],
+                        "truncated_count": 0,
+                    },
                     matched_rule=None,
                     recommended_policy="holdback",
-                    effective_policy=policies.get("custom_notes_plugin", "holdback"),  # type: ignore[arg-type]
+                    effective_policy=policies.get("custom_notes_plugin", default_unknown),  # type: ignore[arg-type]
                 ),
                 DiscoveredPlugin(
                     plugin_id="weather_widget",
-                    display_name=self.tr("天气小组件", "Weather Widget"),
+                    display_name=self.tr("晴雨天气卡片", "Weather Widget"),
+                    display_name_en="Weather Widget",
+                    description=self.tr(
+                        "多城市天气预报与群内定时早报卡片",
+                        "Multi-city weather forecasts and scheduled morning cards",
+                    ),
+                    author="SkylineLabs",
+                    version="1.1.0",
+                    i18n={
+                        "zh-CN": {
+                            "display_name": "晴雨天气卡片",
+                            "description": "多城市天气预报与群内定时早报卡片",
+                        },
+                        "en-US": {
+                            "display_name": "Weather Widget",
+                            "description": (
+                                "Multi-city weather forecasts and scheduled morning cards"
+                            ),
+                        },
+                    },
                     has_code=True,
                     has_config=True,
                     has_data=True,
                     data_size_bytes=524_288,
+                    is_orphan_data=False,
+                    data_summary={
+                        "file_count": 3,
+                        "db_count": 0,
+                        "json_count": 2,
+                        "media_count": 1,
+                        "archive_count": 0,
+                        "other_count": 0,
+                        "total_bytes": 524_288,
+                        "top_files": [
+                            {
+                                "name": "city_subscriptions.json",
+                                "size_bytes": 262_144,
+                                "kind": "json",
+                            },
+                            {
+                                "name": "forecast_cache.json",
+                                "size_bytes": 131_072,
+                                "kind": "json",
+                            },
+                            {"name": "card_bg.png", "size_bytes": 131_072, "kind": "media"},
+                        ],
+                        "truncated_count": 0,
+                    },
                     matched_rule=None,
                     recommended_policy="holdback",
-                    effective_policy=policies.get("weather_widget", "generic_scrub"),  # type: ignore[arg-type]
+                    effective_policy=policies.get("weather_widget", default_unknown),  # type: ignore[arg-type]
                 ),
                 DiscoveredPlugin(
                     plugin_id="private_vault_plugin",
-                    display_name=self.tr("私密保险库插件", "Private Vault Plugin"),
+                    display_name=self.tr("本地私密保险箱", "Private Vault Plugin"),
+                    display_name_en="Private Vault Plugin",
+                    description=self.tr(
+                        "含本地个人凭证与私密收藏夹，建议彻底排除",
+                        "Stores personal local secrets and bookmarks; exclude from public archive",
+                    ),
+                    author="VaultOps",
+                    version="0.9.5",
+                    i18n={
+                        "zh-CN": {
+                            "display_name": "本地私密保险箱",
+                            "description": "含本地个人凭证与私密收藏夹，建议彻底排除",
+                        },
+                        "en-US": {
+                            "display_name": "Private Vault Plugin",
+                            "description": (
+                                "Stores personal local secrets and bookmarks; "
+                                "exclude from public archive"
+                            ),
+                        },
+                    },
                     has_code=True,
                     has_config=True,
                     has_data=True,
                     data_size_bytes=1_048_576,
+                    is_orphan_data=False,
+                    data_summary={
+                        "file_count": 2,
+                        "db_count": 1,
+                        "json_count": 1,
+                        "media_count": 0,
+                        "archive_count": 0,
+                        "other_count": 0,
+                        "total_bytes": 1_048_576,
+                        "top_files": [
+                            {"name": "vault.sqlite3", "size_bytes": 917_504, "kind": "db"},
+                            {"name": "bookmarks.json", "size_bytes": 131_072, "kind": "json"},
+                        ],
+                        "truncated_count": 0,
+                    },
                     matched_rule=None,
                     recommended_policy="holdback",
-                    effective_policy=policies.get("private_vault_plugin", "exclude"),  # type: ignore[arg-type]
+                    effective_policy=policies.get("private_vault_plugin", default_unknown),  # type: ignore[arg-type]
+                ),
+                DiscoveredPlugin(
+                    plugin_id="legacy_livingmemory_orphan",
+                    display_name=self.tr(
+                        "旧版记忆残留 (legacy_livingmemory_orphan)",
+                        "Legacy Memory Leftover (legacy_livingmemory_orphan)",
+                    ),
+                    display_name_en="Legacy Memory Leftover",
+                    description=self.tr(
+                        "已卸载插件残留的 plugin_data 目录，建议排除",
+                        "Uninstalled plugin leftover directory in plugin_data/; safe to exclude",
+                    ),
+                    author="",
+                    version="",
+                    i18n={
+                        "zh-CN": {
+                            "display_name": "旧版记忆残留",
+                            "description": "已卸载插件残留的 plugin_data 目录，建议排除",
+                        },
+                        "en-US": {
+                            "display_name": "Legacy Memory Leftover",
+                            "description": (
+                                "Uninstalled plugin leftover directory in plugin_data/; "
+                                "safe to exclude"
+                            ),
+                        },
+                    },
+                    has_code=False,
+                    has_config=False,
+                    has_data=True,
+                    data_size_bytes=15_728_640,
+                    is_orphan_data=True,
+                    data_summary={
+                        "file_count": 4,
+                        "db_count": 2,
+                        "json_count": 1,
+                        "media_count": 0,
+                        "archive_count": 1,
+                        "other_count": 0,
+                        "total_bytes": 15_728_640,
+                        "top_files": [
+                            {
+                                "name": "old_memories.db",
+                                "size_bytes": 10_485_760,
+                                "kind": "db",
+                            },
+                            {
+                                "name": "vector_index.db",
+                                "size_bytes": 4_194_304,
+                                "kind": "db",
+                            },
+                            {
+                                "name": "snapshot.zip",
+                                "size_bytes": 786_432,
+                                "kind": "archive",
+                            },
+                            {"name": "state.json", "size_bytes": 262_144, "kind": "json"},
+                        ],
+                        "truncated_count": 0,
+                    },
+                    matched_rule=None,
+                    recommended_policy="holdback",
+                    effective_policy=policies.get("legacy_livingmemory_orphan", default_unknown),  # type: ignore[arg-type]
+                ),
+                DiscoveredPlugin(
+                    plugin_id="retired_imagehub_orphan",
+                    display_name=self.tr(
+                        "旧图床缓存残留 (retired_imagehub_orphan)",
+                        "Retired ImageHub Leftover (retired_imagehub_orphan)",
+                    ),
+                    display_name_en="Retired ImageHub Leftover",
+                    description=self.tr(
+                        "已卸载图床插件遗留的媒体缓存目录",
+                        "Leftover media cache directory from an uninstalled plugin",
+                    ),
+                    author="",
+                    version="",
+                    i18n={
+                        "zh-CN": {
+                            "display_name": "旧图床缓存残留",
+                            "description": "已卸载图床插件遗留的媒体缓存目录",
+                        },
+                        "en-US": {
+                            "display_name": "Retired ImageHub Leftover",
+                            "description": (
+                                "Leftover media cache directory from an uninstalled plugin"
+                            ),
+                        },
+                    },
+                    has_code=False,
+                    has_config=False,
+                    has_data=True,
+                    data_size_bytes=3_670_016,
+                    is_orphan_data=True,
+                    data_summary={
+                        "file_count": 18,
+                        "db_count": 0,
+                        "json_count": 1,
+                        "media_count": 17,
+                        "archive_count": 0,
+                        "other_count": 0,
+                        "total_bytes": 3_670_016,
+                        "top_files": [
+                            {
+                                "name": "cache_01.webp",
+                                "size_bytes": 629_145,
+                                "kind": "media",
+                            },
+                            {
+                                "name": "cache_02.png",
+                                "size_bytes": 524_288,
+                                "kind": "media",
+                            },
+                            {"name": "manifest.json", "size_bytes": 32_768, "kind": "json"},
+                        ],
+                        "truncated_count": 15,
+                    },
+                    matched_rule=None,
+                    recommended_policy="holdback",
+                    effective_policy=policies.get("retired_imagehub_orphan", default_unknown),  # type: ignore[arg-type]
                 ),
             ]
+            all_priv = self._build_demo_private_chats()
+            orphan_plugins = [p for p in plugins if p.is_orphan_data]
+            orphan_mib = round(
+                sum(p.data_size_bytes for p in orphan_plugins) / (1024 * 1024), 1
+            )
+            holdback_unknown = [
+                p.plugin_id
+                for p in plugins
+                if p.matched_rule is None and p.has_data and p.effective_policy == "holdback"
+            ]
+            structured_warnings: List[Dict[str, Any]] = []
+            warnings: List[str] = []
+            if holdback_unknown:
+                warnings.append(
+                    self.tr(
+                        f"发现 {len(holdback_unknown)} 个含存档数据的未知插件，已默认采用安全"
+                        "「仅留插件」策略（演示模式）。",
+                        f"{len(holdback_unknown)} unknown plugin(s) with runtime data defaulted "
+                        "to safe 'holdback' policy (Demo Mode).",
+                    )
+                )
+                structured_warnings.append(
+                    {
+                        "code": "unknown_plugins_holdback",
+                        "params": {
+                            "count": len(holdback_unknown),
+                            "plugins": holdback_unknown[:8],
+                            "more_count": max(0, len(holdback_unknown) - 8),
+                            "orphan_count": len(orphan_plugins),
+                        },
+                    }
+                )
+            if orphan_plugins:
+                warnings.append(
+                    self.tr(
+                        f"检测到 {len(orphan_plugins)} 个已卸载插件的残留数据目录"
+                        f"（共 {orphan_mib:.1f} MiB，演示模式）。",
+                        f"Found {len(orphan_plugins)} uninstalled leftover plugin_data/ "
+                        f"folder(s) ({orphan_mib:.1f} MiB, Demo Mode).",
+                    )
+                )
+                structured_warnings.append(
+                    {
+                        "code": "orphan_plugin_data",
+                        "params": {
+                            "count": len(orphan_plugins),
+                            "size": f"{orphan_mib:.1f} MiB",
+                            "total_bytes": sum(p.data_size_bytes for p in orphan_plugins),
+                        },
+                    }
+                )
+
             summary = DiscoverySummary(
                 adapter_id="astrbot",
                 source_dir=self.cfg.archive.astrbot.data_dir or "/demo/astrbot/data",
@@ -1392,15 +1974,18 @@ class DemoBackend:
                 plugins=plugins,
                 groups=groups,
                 estimated_size_bytes=42_860_544,
-                warnings=[
-                    self.tr(
-                        "未知插件 'custom_notes_plugin' 已默认采用安全 'holdback' "
-                        "策略（演示模式）。",
-                        "Unknown plugin 'custom_notes_plugin' defaulted to safe 'holdback' "
-                        "policy (Demo Mode).",
-                    )
-                ],
-                raw_metadata={"demo_mode": True, "platform_count": 2, "abconf_count": 1},
+                warnings=warnings,
+                raw_metadata={
+                    "demo_mode": True,
+                    "platform_count": 3,
+                    "abconf_count": 1,
+                    "private_chat_count": len(all_priv),
+                    "inactive_group_count": sum(1 for g in groups if g.is_inactive),
+                    "orphan_plugin_count": len(orphan_plugins),
+                    "structured_warnings": structured_warnings,
+                },
+                private_chat_count=len(all_priv),
+                private_chats=all_priv if include_private else [],
             )
             return {
                 "ok": True,
@@ -1659,23 +2244,29 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, content, "text/html; charset=utf-8", is_static_or_html=True)
 
     def _serve_static_asset(self, raw_path: str) -> None:
-        unquoted = urllib.parse.unquote(raw_path)
-        if (
-            ".." in raw_path
-            or ".." in unquoted
-            or "\\" in raw_path
-            or "\\" in unquoted
-            or "\x00" in unquoted
-        ):
+        segments, err_status, err_code = _decode_and_check_static_path(raw_path)
+        if segments is None:
+            self._send_json(err_status, {"ok": False, "error": err_code})
+            return
+
+        base_resolved = self.app.ui_dir.resolve()
+        candidate_raw = base_resolved.joinpath(*segments)
+        try:
+            candidate = candidate_raw.resolve()
+        except OSError:
             self._send_json(403, {"ok": False, "error": "path_traversal_blocked"})
             return
-        name = unquoted.lstrip("/")
-        if "/" in name or name not in STATIC_ASSET_TYPES:
+
+        if not candidate.is_relative_to(base_resolved):
+            self._send_json(403, {"ok": False, "error": "path_traversal_blocked"})
+            return
+        if not candidate.is_file():
             self._send_json(404, {"ok": False, "error": "not_found"})
             return
-        base_resolved = self.app.ui_dir.resolve()
-        candidate = (base_resolved / name).resolve()
-        if not candidate.is_relative_to(base_resolved) or not candidate.is_file():
+
+        ext = candidate.suffix.lower()
+        content_type = STATIC_EXTENSION_TYPES.get(ext)
+        if content_type is None:
             self._send_json(404, {"ok": False, "error": "not_found"})
             return
         try:
@@ -1683,7 +2274,7 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_json(404, {"ok": False, "error": "not_found"})
             return
-        self._send_bytes(200, data, STATIC_ASSET_TYPES[name], is_static_or_html=True)
+        self._send_bytes(200, data, content_type, is_static_or_html=True)
 
     def _handle_sse_job_stream(self, job_id: str) -> None:
         if self.app.is_headless_auth_required() and self._get_session_from_cookie() is None:
@@ -1792,11 +2383,7 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/bootstrap":
-                refresh = (qs.get("refresh", ["0"])[0] or "").strip().lower() in (
-                    "1",
-                    "true",
-                    "yes",
-                )
+                refresh = _parse_bool_flag(qs.get("refresh", ["0"])[0])
                 session = self._get_session_from_cookie()
                 extra_headers: List[Tuple[str, str]] = []
                 if session is None:
@@ -1816,8 +2403,17 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
                 adapter = (qs.get("adapter", [""])[0] or "").strip() or None
-                src_path = (qs.get("path", [""])[0] or "").strip() or None
-                status, payload = self.app.handle_discover(adapter=adapter, path=src_path)
+                src_path = (
+                    (qs.get("path", [""])[0] or "").strip()
+                    or (qs.get("data_dir", [""])[0] or "").strip()
+                    or None
+                )
+                include_private = _parse_bool_flag(qs.get("include_private", ["0"])[0])
+                status, payload = self.app.handle_discover(
+                    adapter=adapter,
+                    path=src_path,
+                    include_private=include_private,
+                )
                 self._send_json(status, payload)
                 return
 
@@ -1993,11 +2589,7 @@ class DeadmanWebServer:
         ).strip() or "127.0.0.1"
         self._requested_port: int = int(port if port is not None else cfg.web.port)
         self.allowed_hosts: frozenset[str] = build_allowed_hosts(cfg, bind_host=self.bind_host)
-        self.ui_dir: Path = (
-            Path(ui_dir)
-            if ui_dir is not None
-            else (bundle_asset_path("web", "ui") if is_frozen() else UI_DIR)
-        )
+        self.ui_dir: Path = Path(ui_dir) if ui_dir is not None else get_bundle_ui_dir()
         self.write_meta_file: bool = bool(write_meta_file)
 
         self._github_transport = github_transport
@@ -2209,6 +2801,8 @@ class DeadmanWebServer:
             "scanned_files": 0,
             "scanned_sqlite_files": 0,
             "encrypted": False,
+            "private_chat_policy": self.cfg.archive.astrbot.private_chat_policy,
+            "retained_private_chat_count": 0,
             "gates": [],
             "created_at_utc": None,
         }
@@ -2390,6 +2984,7 @@ class DeadmanWebServer:
         *,
         adapter: Optional[str] = None,
         path: Optional[str] = None,
+        include_private: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
         if self.demo is not None:
             chosen = (adapter or self.demo.cfg.archive.adapter or "astrbot").strip().lower()
@@ -2399,10 +2994,18 @@ class DeadmanWebServer:
                     "error": "invalid_adapter",
                     "detail": f"Unsupported adapter: {chosen}",
                 }
-            return 200, self.demo.discover_payload(adapter=chosen)
+            return 200, self.demo.discover_payload(
+                adapter=chosen,
+                include_private=include_private,
+            )
 
         try:
-            candidates, summary = discover_source(self.cfg, adapter_id=adapter, path_override=path)
+            candidates, summary = discover_source(
+                self.cfg,
+                adapter_id=adapter,
+                path_override=path,
+                include_private_chats=include_private,
+            )
         except ValueError as exc:
             return 400, {"ok": False, "error": "invalid_adapter", "detail": str(exc)}
         return 200, {
@@ -2520,6 +3123,8 @@ class DeadmanWebServer:
         }
 
     def dispatch_api_post(self, path: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        if path == "/api/discover":
+            return self._handle_post_discover(body)
         if path == "/api/config":
             return self._handle_post_config(body)
         if path == "/api/message":
@@ -2562,6 +3167,23 @@ class DeadmanWebServer:
 
     # --- Individual POST Handlers ---
 
+    def _handle_post_discover(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        adapter = str(body.get("adapter") or "").strip() or None
+        src_path = (
+            str(body.get("path") or "").strip()
+            or str(body.get("data_dir") or "").strip()
+            or None
+        )
+        raw_inc = body.get("include_private", False)
+        include_private = (
+            raw_inc if isinstance(raw_inc, bool) else _parse_bool_flag(str(raw_inc))
+        )
+        return self.handle_discover(
+            adapter=adapter,
+            path=src_path,
+            include_private=include_private,
+        )
+
     def _handle_post_config(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         sync_cloud = bool(body.get("sync_cloud", False))
 
@@ -2589,7 +3211,11 @@ class DeadmanWebServer:
             }
 
         target_cfg = self.demo.cfg if self.demo is not None else self.cfg
-        merged_dict = _deep_merge_dict(target_cfg.to_dict(), clean_patch)
+        merged_dict = _deep_merge_dict(
+            target_cfg.to_dict(),
+            clean_patch,
+            replace_paths=_CONFIG_REPLACE_PATHS,
+        )
         try:
             new_cfg = DeadmanConfig.from_dict(merged_dict, base_dir=target_cfg.base_dir)
             new_cfg.validate()
@@ -3642,6 +4268,9 @@ __all__ = [
     "DemoBackend",
     "JobManager",
     "SESSION_COOKIE_NAME",
+    "STATIC_ALLOWED_SUBDIRS",
+    "STATIC_ASSET_TYPES",
+    "STATIC_EXTENSION_TYPES",
     "SessionManager",
     "SessionRecord",
     "SlidingWindowRateLimiter",
@@ -3653,6 +4282,7 @@ __all__ = [
     "build_cloud_notify_bundle",
     "create_web_server",
     "discover_source",
+    "get_bundle_ui_dir",
     "is_host_allowed",
     "render_vault_readme",
 ]

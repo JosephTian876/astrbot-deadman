@@ -1,0 +1,856 @@
+/**
+ * AstrBot Deadman · Overview Cockpit View
+ *
+ * Live 1s countdown clock w/ breathing colons & semantic ambient glow,
+ * pixel-exact vernier lifeline ruler, enhanced 3D polycarbonate safety cover,
+ * archive snapshot bay, and silky 0fr->1fr SSE terminal w/ 4-stage pipeline pills.
+ * Pure DOM APIs (no raw HTML injection).
+ */
+
+import * as api from '../api.js';
+import * as store from '../store.js';
+import { t } from '../i18n.js';
+import { mountIcon } from '../icons.js';
+import { setDrawerOpen } from '../ui/drawer.js';
+import { showToast } from '../ui/toast.js';
+import {
+  clearEl,
+  clamp,
+  isFiniteNum,
+  setSafeHref,
+  formatBytes,
+  formatClock,
+  formatLocalDateTime,
+  formatBigHMSParts,
+  formatCompactCountdown,
+  formatIdleCompact,
+  formatPopupShort,
+  mapAliveSource,
+  setTag,
+} from '../format.js';
+
+const $ = (id) => document.getElementById(id);
+
+const PIPELINE_STAGES = ['scan', 'pack', 'audit', 'upload'];
+
+const _ctx = {
+  onRefresh: null,
+  onOpenArmModal: null,
+  onRequestDisarm: null,
+  logStatus: 'idle',
+  currentJobId: null,
+  jobStream: null,
+  jobRunning: false,
+  jobTargetLog: 'main',
+  onWizardJobDone: null,
+  lastStatusMsg: '',
+};
+
+function inferPipelineStage(stageRaw, msgRaw) {
+  const s = `${String(stageRaw || '')} ${String(msgRaw || '')}`.toLowerCase();
+  if (s.includes('upload') || s.includes('release') || s.includes('github') || s.includes('sync') || s.includes('push') || s.includes('上传')) {
+    return 'upload';
+  }
+  if (s.includes('audit') || s.includes('gate') || s.includes('verify') || s.includes('核验') || s.includes('审计')) {
+    return 'audit';
+  }
+  if (s.includes('pack') || s.includes('scrub') || s.includes('zip') || s.includes('encrypt') || s.includes('build') || s.includes('脱敏') || s.includes('打包')) {
+    return 'pack';
+  }
+  if (s.includes('scan') || s.includes('discover') || s.includes('init') || s.includes('start') || s.includes('扫描') || s.includes('发现')) {
+    return 'scan';
+  }
+  return null;
+}
+
+/**
+ * Update a 4-stage pipeline pill strip (`#log-pipeline` or `#wiz-pipeline`).
+ * @param {HTMLElement | null} pipelineEl
+ * @param {'reset' | 'scan' | 'pack' | 'audit' | 'upload' | 'done' | 'failed'} stage
+ * @param {string | null} [failedStage]
+ */
+export function updatePipelineStage(pipelineEl, stage, failedStage = null) {
+  if (!pipelineEl) return;
+  const steps = Array.from(pipelineEl.querySelectorAll('.pipeline-step'));
+  if (stage === 'reset') {
+    steps.forEach((el) => el.classList.remove('is-active', 'is-done', 'is-failed'));
+    return;
+  }
+  if (stage === 'done') {
+    steps.forEach((el) => {
+      el.classList.remove('is-active', 'is-failed');
+      el.classList.add('is-done');
+    });
+    return;
+  }
+  if (stage === 'failed') {
+    const failIdx = failedStage ? PIPELINE_STAGES.indexOf(failedStage) : -1;
+    steps.forEach((el, idx) => {
+      el.classList.remove('is-active');
+      if (failIdx >= 0 && idx < failIdx) {
+        el.classList.add('is-done');
+        el.classList.remove('is-failed');
+      } else if (failIdx >= 0 && idx === failIdx) {
+        el.classList.remove('is-done');
+        el.classList.add('is-failed');
+      } else if (failIdx < 0 && el.classList.contains('is-active')) {
+        el.classList.add('is-failed');
+      }
+    });
+    return;
+  }
+  const activeIdx = PIPELINE_STAGES.indexOf(stage);
+  if (activeIdx < 0) return;
+  steps.forEach((el, idx) => {
+    el.classList.remove('is-failed');
+    el.classList.toggle('is-done', idx < activeIdx);
+    el.classList.toggle('is-active', idx === activeIdx);
+  });
+}
+
+export function renderLogStatusBadge() {
+  const badge = $('log-status-badge');
+  if (!badge) return;
+  const map = {
+    idle: { key: 'log.idle', cls: 'tag-neutral' },
+    running: { key: 'log.running', cls: 'tag-warn' },
+    done: { key: 'log.done', cls: 'tag-ok' },
+    failed: { key: 'log.failed', cls: 'tag-danger' },
+  };
+  const entry = map[_ctx.logStatus] || map.idle;
+  setTag(badge, t(entry.key), entry.cls);
+}
+
+function setLogStatus(status) {
+  _ctx.logStatus = ['idle', 'running', 'done', 'failed'].includes(status) ? status : 'idle';
+  renderLogStatusBadge();
+}
+
+export function setLogDrawerOpen(open) {
+  setDrawerOpen($('log-body'), open, $('btn-toggle-log'));
+}
+
+export function setStatusLine(msg) {
+  _ctx.lastStatusMsg = msg || '';
+  const el = $('status-line');
+  if (!el) return;
+  el.textContent = `${formatClock(new Date())} · ${msg}`;
+}
+
+export function setCoverOpen(open) {
+  store.setCoverOpen(Boolean(open));
+  const isOpen = store.getState().coverOpen;
+  const cover = $('safety-cover');
+  const closeBtn = $('btn-close-cover');
+  if (cover) {
+    cover.classList.toggle('is-open', isOpen);
+    cover.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  }
+  if (closeBtn) {
+    closeBtn.classList.toggle('is-hidden', !isOpen);
+  }
+}
+
+function appendTerminalLine(container, message, level = '') {
+  if (!container) return;
+  const emptyNode = container.querySelector('.log-empty');
+  if (emptyNode) emptyNode.remove();
+  const line = document.createElement('div');
+  line.className = `log-line${level ? ` is-${level}` : ''}`;
+  line.textContent = `[${formatClock(new Date())}] ${message}`;
+  container.appendChild(line);
+  container.scrollTop = container.scrollHeight;
+}
+
+function closeJobStream() {
+  if (_ctx.jobStream) {
+    _ctx.jobStream.close();
+    _ctx.jobStream = null;
+  }
+  _ctx.jobRunning = false;
+}
+
+export function isJobRunning() {
+  return _ctx.jobRunning;
+}
+
+export function getCurrentJobId() {
+  return _ctx.currentJobId;
+}
+
+/**
+ * Attach to an active SSE background backup-sync job.
+ * Updates both the main terminal drawer and (when `target === 'wizard'`) Wizard Step 3!
+ */
+export function attachJobStream(jobId, target = 'main', handlers = {}) {
+  closeJobStream();
+  _ctx.currentJobId = jobId;
+  _ctx.jobRunning = true;
+  _ctx.jobTargetLog = target;
+
+  const mainTerm = $('log-output');
+  const wizTerm = $('wiz-log-output');
+  const mainPipe = $('log-pipeline');
+  const wizPipe = $('wiz-pipeline');
+  const primaryTerm = target === 'wizard' ? wizTerm : mainTerm;
+
+  let activeStage = 'scan';
+  if (target === 'main') {
+    setLogDrawerOpen(true);
+    setLogStatus('running');
+    const jobEl = $('log-job-id');
+    if (jobEl) jobEl.textContent = jobId;
+    updatePipelineStage(mainPipe, 'scan');
+  } else {
+    updatePipelineStage(wizPipe, 'scan');
+    updatePipelineStage(mainPipe, 'scan');
+    if (typeof handlers.onStart === 'function') handlers.onStart();
+  }
+
+  const syncButtonsDisabled = (dis) => {
+    const b1 = $('btn-backup-sync');
+    const b2 = $('wiz-btn-dryrun');
+    const b3 = $('btn-rerun-audit');
+    if (b1) b1.disabled = dis;
+    if (b2) b2.disabled = dis;
+    if (b3) b3.disabled = dis;
+  };
+  syncButtonsDisabled(true);
+
+  const handleLogLine = (d) => {
+    const stageStr = d && d.stage ? `[${d.stage}] ` : '';
+    const text = (d && (d.message || d.raw)) || JSON.stringify(d || {});
+    const inferred = inferPipelineStage(d && d.stage, text);
+    if (inferred) {
+      activeStage = inferred;
+      updatePipelineStage(mainPipe, activeStage);
+      if (target === 'wizard') updatePipelineStage(wizPipe, activeStage);
+    }
+    appendTerminalLine(primaryTerm, `${stageStr}${text}`);
+    if (target === 'wizard' && mainTerm) {
+      appendTerminalLine(mainTerm, `${stageStr}${text}`);
+    }
+  };
+
+  _ctx.jobStream = api.openJobStream(jobId, {
+    onLog: handleLogLine,
+    onProgress: handleLogLine,
+    async onDone(payload) {
+      closeJobStream();
+      const ok = Boolean(payload && payload.ok);
+      const detail = (payload && payload.result && payload.result.detail)
+        || (payload && payload.error)
+        || (ok ? t('log.done') : t('log.failed'));
+
+      appendTerminalLine(primaryTerm, detail, ok ? 'ok' : 'error');
+      if (target === 'wizard' && mainTerm) {
+        appendTerminalLine(mainTerm, detail, ok ? 'ok' : 'error');
+      }
+
+      if (target === 'main') {
+        setLogStatus(ok ? 'done' : 'failed');
+        updatePipelineStage(mainPipe, ok ? 'done' : 'failed', activeStage);
+      } else {
+        updatePipelineStage(wizPipe, ok ? 'done' : 'failed', activeStage);
+        updatePipelineStage(mainPipe, ok ? 'done' : 'failed', activeStage);
+      }
+      syncButtonsDisabled(false);
+
+      if (typeof _ctx.onRefresh === 'function') {
+        await _ctx.onRefresh(true, true);
+      }
+      if (typeof handlers.onDone === 'function') {
+        handlers.onDone(ok, payload);
+      }
+      showToast(detail, ok ? 'ok' : 'danger');
+    },
+    onError() {
+      if (!_ctx.jobRunning) return;
+      closeJobStream();
+      setLogStatus('idle');
+      syncButtonsDisabled(false);
+      if (typeof _ctx.onRefresh === 'function') {
+        _ctx.onRefresh(true, true);
+      }
+    },
+  });
+}
+
+export async function triggerBackupSync(target = 'main', handlers = {}) {
+  if (_ctx.jobRunning) return;
+  const wizTerm = $('wiz-log-output');
+  if (target === 'wizard' && wizTerm) clearEl(wizTerm);
+
+  const b1 = $('btn-backup-sync');
+  const b2 = $('wiz-btn-dryrun');
+  const b3 = $('btn-rerun-audit');
+  if (b1) b1.disabled = true;
+  if (b2) b2.disabled = true;
+  if (b3) b3.disabled = true;
+
+  const res = await api.postAction('backup-sync', { force: true });
+  if (res.ok && res.data && res.data.job_id) {
+    attachJobStream(res.data.job_id, target, handlers);
+    return;
+  }
+  if (res.status === 409 && res.data && res.data.active_job && res.data.active_job.job_id) {
+    attachJobStream(res.data.active_job.job_id, target, handlers);
+    return;
+  }
+  if (b1) b1.disabled = false;
+  if (b2) b2.disabled = false;
+  if (b3) b3.disabled = false;
+  showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+}
+
+/* ==========================================================================
+   Action Handlers
+   ========================================================================== */
+
+async function handleKeepalive() {
+  const btn = $('btn-keepalive');
+  if (btn) btn.disabled = true;
+  const res = await api.postAction('keepalive', {});
+  if (btn) btn.disabled = false;
+  if (res.ok) {
+    const bay = $('clock-bay');
+    if (bay) {
+      bay.classList.remove('flash-ring');
+      void bay.offsetWidth;
+      bay.classList.add('flash-ring');
+    }
+    showToast(t('toast.keepalive_ok'), 'ok');
+    if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+  }
+}
+
+export async function handlePauseResume(forcePause) {
+  const st = store.getState().status || {};
+  const currentlyPaused = Boolean(st.paused);
+  const nextPaused = typeof forcePause === 'boolean' ? forcePause : !currentlyPaused;
+  const res = await api.postAction(nextPaused ? 'pause' : 'resume', {});
+  if (res.ok) {
+    showToast(nextPaused ? t('toast.paused_ok') : t('toast.resumed_ok'), nextPaused ? 'warn' : 'ok');
+    if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+  }
+}
+
+export async function handlePreviewPopup() {
+  const res = await api.postAction('preview-popup', { seconds: 15 });
+  if (res.ok) {
+    showToast((res.data && res.data.detail) || t('toast.popup_ok'), 'ok');
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
+  }
+}
+
+export async function handleTestNotify() {
+  const btn = $('btn-test-notify');
+  if (btn) btn.disabled = true;
+  const res = await api.postAction('test-notify', {});
+  if (btn) btn.disabled = false;
+  if (res.ok) {
+    showToast((res.data && res.data.detail) || t('toast.notify_ok'), 'ok');
+  } else {
+    showToast((res.data && res.data.detail) || t('log.failed'), 'warn');
+  }
+}
+
+/* ==========================================================================
+   Rendering: Overview, Interlock, Archive Bay & 1-Second Clock Tick
+   ========================================================================== */
+
+function renderLivenessSignals(signals, actCfg) {
+  const bar = $('liveness-signals-bar');
+  if (!bar) return;
+  clearEl(bar);
+
+  const findSig = (needle) => signals.find((s) => String(s.source || '').toLowerCase().includes(needle));
+  const osSig = findSig('os_idle') || findSig('win32') || findSig('darwin') || findSig('linux');
+  const chatSig = findSig('astrbot') || findSig('chat');
+  const manualSig = findSig('manual') || findSig('keepalive');
+
+  const pills = [
+    { label: t('overview.signal_os'), enabled: actCfg.os_idle_enabled !== false, sig: osSig },
+    { label: t('overview.signal_chat'), enabled: Boolean(actCfg.astrbot_chat_enabled), sig: chatSig },
+    { label: t('overview.signal_mobile'), enabled: true, sig: manualSig },
+    { label: t('overview.signal_webhook'), enabled: Boolean(actCfg.webhook_keepalive_enabled), sig: findSig('webhook') },
+  ];
+
+  pills.forEach((p) => {
+    const chip = document.createElement('span');
+    const led = document.createElement('span');
+    led.setAttribute('aria-hidden', 'true');
+    let meta = '';
+    if (!p.enabled) {
+      chip.className = 'signal-pill mono';
+      led.className = 'led led-idle';
+      meta = t('overview.signal_off');
+    } else if (p.sig && p.sig.healthy === false) {
+      chip.className = 'signal-pill is-warn mono';
+      led.className = 'led led-warn';
+      meta = t('overview.signal_unhealthy');
+    } else {
+      chip.className = 'signal-pill is-active mono';
+      led.className = 'led led-ok';
+      if (p.sig && isFiniteNum(p.sig.idle_seconds)) {
+        meta = t('overview.signal_idle_s', { idle: formatIdleCompact(p.sig.idle_seconds) });
+      } else {
+        meta = t('overview.signal_healthy');
+      }
+    }
+    const lbl = document.createElement('span');
+    lbl.textContent = `${p.label} · ${meta}`;
+    chip.appendChild(led);
+    chip.appendChild(lbl);
+    bar.appendChild(chip);
+  });
+}
+
+export function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
+  const rulerLabels = document.querySelector('.ruler-labels');
+  const startLabel = document.querySelector('.ruler-lbl-start');
+  const warnLabel = $('ruler-warn-label');
+  const trigLabel = $('ruler-trigger-label');
+  const endLabel = document.querySelector('.ruler-lbl-end');
+
+  const popupShort = formatPopupShort(popupSec);
+  const containerW = rulerLabels ? rulerLabels.clientWidth : 0;
+  const isNarrow = (containerW > 0 && containerW < 460) || (containerW === 0 && window.innerWidth <= 520);
+
+  if (warnLabel) warnLabel.textContent = t('overview.ruler_warn', { h: warnH });
+  if (trigLabel) {
+    trigLabel.textContent = t(
+      isNarrow ? 'overview.ruler_trigger_compact' : 'overview.ruler_trigger',
+      { h: trigH, p: popupShort }
+    );
+  }
+  if (!warnLabel || !trigLabel) return;
+
+  if (containerW <= 0) {
+    const safeTrigPct = isNarrow ? clamp(trigPct, 66, 70) : clamp(trigPct, 68, 78);
+    const safeWarnPct = clamp(warnPct, 18, safeTrigPct - 16);
+    warnLabel.style.left = `${safeWarnPct}%`;
+    warnLabel.style.transform = 'translateX(-50%)';
+    trigLabel.style.left = `${safeTrigPct}%`;
+    trigLabel.style.transform = 'translateX(-100%)';
+    return;
+  }
+
+  const gap = 12;
+  const wStart = startLabel ? startLabel.offsetWidth : 0;
+  const wWarn = warnLabel.offsetWidth;
+  const wTrig = trigLabel.offsetWidth;
+  const wEnd = endLabel ? endLabel.offsetWidth : 0;
+
+  const maxTrigLeft = Math.max(0, containerW - wEnd - gap - wTrig);
+  const minTrigLeft = Math.min(maxTrigLeft, wStart + gap + wWarn + gap);
+  const desiredTrigLeft = (trigPct / 100) * containerW - wTrig;
+  const trigLeft = clamp(desiredTrigLeft, minTrigLeft, maxTrigLeft);
+
+  const maxWarnLeft = Math.max(0, trigLeft - gap - wWarn);
+  const minWarnLeft = Math.min(maxWarnLeft, wStart + gap);
+  const desiredWarnLeft = (warnPct / 100) * containerW - wWarn / 2;
+  const warnLeft = clamp(desiredWarnLeft, minWarnLeft, maxWarnLeft);
+
+  warnLabel.style.left = `${warnLeft.toFixed(1)}px`;
+  warnLabel.style.transform = 'none';
+  trigLabel.style.left = `${trigLeft.toFixed(1)}px`;
+  trigLabel.style.transform = 'none';
+}
+
+export function tickOverviewClock() {
+  const st = store.getState();
+  const b = st.bootstrap;
+  if (!b || !b.status) return;
+  const status = b.status;
+
+  const warnH = isFiniteNum(status.warning_hours) && status.warning_hours > 0 ? status.warning_hours : 48;
+  const trigH = isFiniteNum(status.trigger_hours) && status.trigger_hours > warnH ? status.trigger_hours : 72;
+  const popupSec = isFiniteNum(status.popup_seconds) ? status.popup_seconds : 300;
+  const graceMin = isFiniteNum(status.cloud_grace_minutes) ? status.cloud_grace_minutes : 15;
+  const extraH = Math.max(popupSec / 3600, graceMin / 60, trigH * 0.06);
+  const totalScaleH = trigH + extraH;
+
+  const warnPct = clamp((warnH / totalScaleH) * 100, 10, 80);
+  const trigPct = clamp((trigH / totalScaleH) * 100, warnPct + 6, 95);
+  layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct);
+
+  const warnZone = $('ruler-warn-zone');
+  const finalZone = $('ruler-final-zone');
+  if (warnZone) {
+    warnZone.style.left = `${warnPct}%`;
+    warnZone.style.width = `${Math.max(0, trigPct - warnPct)}%`;
+  }
+  if (finalZone) {
+    finalZone.style.left = `${trigPct}%`;
+    finalZone.style.width = `${Math.max(0, 100 - trigPct)}%`;
+  }
+
+  const elapsedSecSinceSync = st.lastSyncLocalMs > 0 ? Math.max(0, (Date.now() - st.lastSyncLocalMs) / 1000) : 0;
+  const baseIdleSec = isFiniteNum(status.idle_hours) ? status.idle_hours * 3600 : 0;
+  const liveIdleSec = (status.paused || status.trigger_locked) ? baseIdleSec : baseIdleSec + elapsedSecSinceSync;
+  const liveIdleH = liveIdleSec / 3600;
+  const remTriggerSec = Math.max(0, trigH * 3600 - liveIdleSec);
+  const remWarnH = Math.max(0, warnH - liveIdleH);
+  const remTrigH = remTriggerSec / 3600;
+
+  // Breathing colon clock parts + semantic stage glow on #clock-well
+  const parts = status.trigger_locked
+    ? { h: '00', m: '00', s: '00' }
+    : formatBigHMSParts(remTriggerSec);
+  const elH = $('clock-h');
+  const elM = $('clock-m');
+  const elS = $('clock-s');
+  if (elH) elH.textContent = parts.h;
+  if (elM) elM.textContent = parts.m;
+  if (elS) elS.textContent = parts.s;
+
+  const bigClock = $('big-clock');
+  const clockWell = $('clock-well');
+  let stageName = 'normal';
+  if (status.trigger_locked) {
+    stageName = 'locked';
+    if (bigClock) bigClock.className = 'big-clock mono is-danger is-locked';
+  } else if (status.paused) {
+    stageName = 'paused';
+    if (bigClock) bigClock.className = 'big-clock mono is-muted is-paused';
+  } else if (liveIdleH >= trigH) {
+    stageName = 'danger';
+    if (bigClock) bigClock.className = 'big-clock mono is-danger';
+  } else if (liveIdleH >= warnH) {
+    stageName = 'warn';
+    if (bigClock) bigClock.className = 'big-clock mono is-warn';
+  } else {
+    stageName = 'normal';
+    if (bigClock) bigClock.className = 'big-clock mono';
+  }
+  if (clockWell) clockWell.dataset.stage = stageName;
+
+  const modeTag = $('clock-mode-tag');
+  if (modeTag) {
+    modeTag.textContent = status.trigger_locked
+      ? 'LOCKED'
+      : status.paused
+        ? 'PAUSED'
+        : status.armed
+          ? 'ARMED'
+          : 'DRILL';
+  }
+
+  const lastAliveStr = formatLocalDateTime(status.last_alive_utc, true);
+  const srcStr = mapAliveSource(status.last_alive_source);
+  const clockSub = $('clock-sub');
+  if (clockSub) {
+    if (status.trigger_locked) {
+      clockSub.textContent = t('overview.clock_sub_locked');
+    } else if (status.paused) {
+      clockSub.textContent = t('overview.clock_sub_paused', { last: lastAliveStr });
+    } else {
+      clockSub.textContent = t('overview.clock_sub_tpl', {
+        idle: formatIdleCompact(liveIdleSec),
+        last: lastAliveStr,
+        source: srcStr,
+      });
+    }
+  }
+
+  const stateLed = $('state-led');
+  const stateHeading = $('state-heading');
+  const nextChip = $('next-stage-chip');
+  const phaseCap = $('phase-caption');
+
+  if (status.trigger_locked) {
+    if (stateLed) stateLed.className = 'led led-danger led-pulse';
+    if (stateHeading) stateHeading.textContent = t('overview.stage_locked');
+    if (nextChip) nextChip.textContent = t('overview.next_locked');
+    if (phaseCap) phaseCap.textContent = t('overview.phase_locked');
+  } else if (status.paused) {
+    if (stateLed) stateLed.className = 'led led-idle';
+    if (stateHeading) stateHeading.textContent = t('overview.stage_paused');
+    if (nextChip) nextChip.textContent = t('overview.next_paused');
+    if (phaseCap) phaseCap.textContent = t('overview.phase_paused');
+  } else if (liveIdleH >= trigH) {
+    if (stateLed) stateLed.className = 'led led-danger led-pulse';
+    if (stateHeading) stateHeading.textContent = t('overview.stage_confirm');
+    if (nextChip) nextChip.textContent = t('overview.next_trigger', { time: formatCompactCountdown(0) });
+    if (phaseCap) phaseCap.textContent = t('overview.phase_final');
+  } else if (liveIdleH >= warnH) {
+    if (stateLed) stateLed.className = 'led led-warn led-pulse';
+    if (stateHeading) stateHeading.textContent = t('overview.stage_warning');
+    if (nextChip) nextChip.textContent = t('overview.next_trigger', { time: formatCompactCountdown(remTrigH) });
+    if (phaseCap) phaseCap.textContent = t('overview.phase_warn');
+  } else {
+    if (stateLed) stateLed.className = 'led led-ok led-pulse';
+    if (stateHeading) stateHeading.textContent = status.snoozed ? t('overview.stage_snoozed') : t('overview.stage_active');
+    if (nextChip) nextChip.textContent = t('overview.next_warn', { time: formatCompactCountdown(remWarnH) });
+    if (phaseCap) phaseCap.textContent = t('overview.phase_normal');
+  }
+
+  const fillPct = status.trigger_locked ? 100 : clamp((liveIdleH / totalScaleH) * 100, 0, 100);
+  const scaleFill = $('scale-fill');
+  const scaleNeedle = $('scale-needle');
+  if (scaleFill) {
+    scaleFill.style.width = `${fillPct.toFixed(2)}%`;
+    scaleFill.className = `scale-fill${fillPct >= trigPct ? ' is-danger' : fillPct >= warnPct ? ' is-warn' : ''}`;
+  }
+  if (scaleNeedle) {
+    scaleNeedle.style.left = `${clamp(fillPct, 0, 99.6).toFixed(2)}%`;
+  }
+}
+
+function renderInterlock(b) {
+  const status = b.status || {};
+  const locked = Boolean(status.trigger_locked);
+  const armed = Boolean(status.armed);
+
+  const toggle = $('metal-toggle');
+  const cover = $('safety-cover');
+  if (toggle) {
+    toggle.classList.toggle('is-armed', armed);
+    toggle.disabled = locked;
+  }
+  if (cover) cover.disabled = locked;
+  if (locked && store.getState().coverOpen) setCoverOpen(false);
+
+  const armLed = $('arm-led');
+  const armLedText = $('arm-led-text');
+  const armTitle = $('arm-title');
+  const armDesc = $('arm-desc');
+
+  if (locked) {
+    if (armLed) armLed.className = 'led led-danger led-pulse';
+    if (armLedText) {
+      armLedText.textContent = t('interlock.locked_label');
+      armLedText.className = 'mono interlock-led-label is-armed';
+    }
+    if (armTitle) armTitle.textContent = t('interlock.title_locked');
+    if (armDesc) armDesc.textContent = t('interlock.desc_locked');
+  } else if (armed) {
+    if (armLed) armLed.className = 'led led-armed led-pulse';
+    if (armLedText) {
+      armLedText.textContent = t('interlock.armed_label');
+      armLedText.className = 'mono interlock-led-label is-armed';
+    }
+    if (armTitle) armTitle.textContent = t('interlock.title_armed');
+    if (armDesc) armDesc.textContent = t('interlock.desc_armed');
+  } else {
+    if (armLed) armLed.className = 'led led-safe';
+    if (armLedText) {
+      armLedText.textContent = t('interlock.safe_label');
+      armLedText.className = 'mono interlock-led-label';
+    }
+    if (armTitle) armTitle.textContent = t('interlock.title_safe');
+    if (armDesc) armDesc.textContent = t('interlock.desc_safe');
+  }
+}
+
+function renderArchiveBay(b) {
+  const status = b.status || {};
+  const repo = b.repo || {};
+  const audit = b.audit || {};
+  const cfg = b.config || {};
+  const archCfg = cfg.archive || {};
+
+  const encBadge = $('backup-encrypted-badge');
+  const encrypted = Boolean(audit.encrypted || archCfg.encryption_enabled);
+  if (encBadge) encBadge.classList.toggle('is-hidden', !encrypted);
+
+  const auditBadge = $('backup-audit-badge');
+  if (audit.available) {
+    setTag(
+      auditBadge,
+      audit.passed ? t('archive.audit_pass') : t('archive.audit_fail'),
+      audit.passed ? 'tag-ok' : 'tag-danger'
+    );
+  } else {
+    setTag(auditBadge, t('archive.audit_none'), 'tag-neutral');
+  }
+
+  const setText = (id, val) => {
+    const el = $(id);
+    if (el) el.textContent = val;
+  };
+  setText('val-backup-size', formatBytes(status.last_backup_size_bytes));
+  setText('val-backup-cycle', t('archive.cycle_fmt', { days: status.backup_interval_days || 7 }));
+  setText('val-last-backup', formatLocalDateTime(status.last_backup_utc, true));
+
+  // Fully localized adapter scope readout (zero raw English 'WL' or 'scan_only' in zh!)
+  if (archCfg.adapter === 'folder') {
+    const piiMode = (archCfg.folder && archCfg.folder.pii_mode) === 'scrub_and_audit'
+      ? t('archive.scope_folder_scrub')
+      : t('archive.scope_folder_scan');
+    setText('val-archive-scope', t('archive.scope_folder', { mode: piiMode }));
+  } else {
+    const ab = archCfg.astrbot || {};
+    const wlCount = Array.isArray(ab.whitelist_groups) ? ab.whitelist_groups.length : 0;
+    const privPol = ab.private_chat_policy || 'strip_all';
+    if (privPol === 'strip_all') {
+      setText('val-archive-scope', t('archive.scope_astrbot', { wl: wlCount }));
+    } else {
+      const privLabel = t(`private.mode.${privPol}_short`);
+      setText('val-archive-scope', t('archive.scope_astrbot_priv', { wl: wlCount, priv: privLabel }));
+    }
+  }
+
+  const leakEl = $('val-leak-summary');
+  if (leakEl) {
+    if (!audit.available) {
+      leakEl.textContent = '--';
+      leakEl.className = 'mono';
+    } else if (audit.passed) {
+      const gates = Array.isArray(audit.gates) ? audit.gates : [];
+      const passed = gates.filter((g) => g.passed).length;
+      leakEl.textContent = t('archive.leaks_clean', { passed, total: gates.length || 7 });
+      leakEl.className = 'mono is-ok';
+    } else {
+      leakEl.textContent = t('archive.leaks_hits', { hits: audit.total_hits || 0 });
+      leakEl.className = 'mono is-danger';
+    }
+  }
+
+  const sha = status.last_backup_sha256 || audit.archive_sha256 || '';
+  const shaEl = $('val-backup-sha');
+  if (shaEl) {
+    shaEl.textContent = sha ? `${sha.slice(0, 12)}…` : '--';
+    if (sha) shaEl.setAttribute('data-tooltip', sha);
+    else shaEl.removeAttribute('data-tooltip');
+  }
+  const copyBtn = $('btn-copy-sha-mini');
+  if (copyBtn) {
+    copyBtn.disabled = !sha;
+    copyBtn.dataset.sha = sha;
+  }
+
+  const slug = (repo.slug || '').trim();
+  const repoUrl = slug ? `https://github.com/${slug}` : '';
+  setSafeHref($('link-repo'), repoUrl);
+  setSafeHref($('link-releases'), repoUrl ? `${repoUrl}/releases` : '');
+  setSafeHref($('link-actions'), repoUrl ? `${repoUrl}/actions` : '');
+}
+
+export function renderOverview() {
+  const b = store.getState().bootstrap;
+  if (!b) return;
+  const status = b.status || {};
+  const cfg = b.config || {};
+  const actCfg = cfg.activity || {};
+  const popupShort = formatPopupShort(status.popup_seconds);
+
+  const popupSub = $('popup-sub');
+  if (popupSub) popupSub.textContent = t('overview.btn_popup_sub', { p: popupShort });
+
+  const pauseTitle = $('pause-title');
+  const pauseSub = $('pause-sub');
+  const pauseIcon = $('pause-icon-slot');
+  if (pauseTitle && pauseSub) {
+    if (status.paused) {
+      pauseTitle.textContent = t('overview.btn_resume');
+      pauseSub.textContent = t('overview.btn_resume_sub');
+      if (pauseIcon) mountIcon(pauseIcon, 'play', { size: 14 });
+    } else {
+      pauseTitle.textContent = t('overview.btn_pause');
+      pauseSub.textContent = t('overview.btn_pause_sub');
+      if (pauseIcon) mountIcon(pauseIcon, 'pause', { size: 14 });
+    }
+  }
+
+  const btnKa = $('btn-keepalive');
+  const btnPause = $('btn-pause-resume');
+  if (btnKa) btnKa.disabled = Boolean(status.trigger_locked);
+  if (btnPause) btnPause.disabled = Boolean(status.trigger_locked);
+
+  renderLivenessSignals(status.activity_signals || [], actCfg);
+  renderInterlock(b);
+  renderArchiveBay(b);
+  renderLogStatusBadge();
+
+  const msgText = (b.message && b.message.text) ? b.message.text.trim() : '';
+  const firstLine = (msgText.split(/\r?\n/).find((l) => l.trim()) || '--').replace(/^#+\s*/, '');
+  const quoteEl = $('sealed-note-quote');
+  if (quoteEl) quoteEl.textContent = firstLine;
+
+  tickOverviewClock();
+}
+
+export function initOverview(callbacks = {}) {
+  _ctx.onRefresh = callbacks.onRefresh || null;
+  _ctx.onOpenArmModal = callbacks.onOpenArmModal || null;
+  _ctx.onRequestDisarm = callbacks.onRequestDisarm || null;
+
+  const bind = (id, fn) => {
+    const el = $(id);
+    if (el) el.addEventListener('click', fn);
+  };
+
+  bind('btn-keepalive', handleKeepalive);
+  bind('btn-pause-resume', () => handlePauseResume());
+  bind('btn-preview-popup', handlePreviewPopup);
+  bind('btn-backup-sync', () => triggerBackupSync('main'));
+  bind('btn-test-notify', handleTestNotify);
+  bind('btn-copy-sha-mini', async () => {
+    const btn = $('btn-copy-sha-mini');
+    const ok = await api.copyText(btn && btn.dataset.sha);
+    showToast(t(ok ? 'toast.copy_ok' : 'toast.copy_fail'), ok ? 'ok' : 'warn', 2200);
+  });
+
+  // 3D Safety Cover Interlock
+  bind('safety-cover', () => {
+    const st = store.getState().status || {};
+    if (st.trigger_locked) return;
+    setCoverOpen(true);
+  });
+  bind('btn-close-cover', () => setCoverOpen(false));
+  bind('switch-footer-zone', () => {
+    if (store.getState().coverOpen) setCoverOpen(false);
+  });
+  bind('metal-toggle', () => {
+    const st = store.getState().status || {};
+    if (st.trigger_locked) return;
+    if (!store.getState().coverOpen) {
+      const housing = $('guard-housing');
+      if (housing) {
+        housing.classList.remove('is-shaking');
+        void housing.offsetWidth;
+        housing.classList.add('is-shaking');
+      }
+      showToast(t('interlock.toast_open_cover_first'), 'warn', 2400);
+      return;
+    }
+    if (st.armed) {
+      if (typeof _ctx.onRequestDisarm === 'function') _ctx.onRequestDisarm();
+    } else if (typeof _ctx.onOpenArmModal === 'function') {
+      _ctx.onOpenArmModal();
+    }
+  });
+
+  // SSE Log Drawer
+  bind('btn-toggle-log', () => {
+    const btn = $('btn-toggle-log');
+    const isOpen = btn && btn.getAttribute('aria-expanded') === 'true';
+    setLogDrawerOpen(!isOpen);
+  });
+  bind('btn-clear-log', () => {
+    const out = $('log-output');
+    if (!out) return;
+    clearEl(out);
+    const empty = document.createElement('div');
+    empty.className = 'log-empty';
+    empty.setAttribute('data-i18n', 'log.empty');
+    empty.textContent = t('log.empty');
+    out.appendChild(empty);
+    updatePipelineStage($('log-pipeline'), 'reset');
+  });
+
+  window.addEventListener('resize', () => {
+    if (store.getState().activeView === 'overview' && store.getState().bootstrap) {
+      tickOverviewClock();
+    }
+  });
+
+  renderLogStatusBadge();
+}

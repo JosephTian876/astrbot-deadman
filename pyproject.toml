@@ -70,6 +70,11 @@ astrbot_deadman = [
   "adapters/astrbot/plugin_rules/*.json",
   "templates/*",
   "web/ui/*",
+  "web/ui/css/*",
+  "web/ui/js/*",
+  "web/ui/js/ui/*",
+  "web/ui/js/components/*",
+  "web/ui/js/views/*",
 ]
 
 [tool.ruff]

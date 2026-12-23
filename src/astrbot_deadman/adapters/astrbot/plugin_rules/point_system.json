@@ -6,6 +6,7 @@
     "astrbot-plugin-point-system"
   ],
   "display_name": "Point System",
+  "display_name_zh": "群积分助手",
   "config_rules": {
     "clear_paths": [
       "admin_ids",
@@ -89,7 +90,9 @@
       {
         "path_glob": "points.db",
         "truncate_tables": [
-          "admin_logs",
+          "admin_logs"
+        ],
+        "truncate_tables_when_stripping_private": [
           "private_transactions"
         ],
         "delete_where_private": [
@@ -97,19 +100,22 @@
             "table": "points",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "transactions",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           },
           {
             "table": "sign_ins",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [
@@ -126,7 +132,9 @@
       {
         "path_glob": "point_system.db",
         "truncate_tables": [
-          "admin_logs",
+          "admin_logs"
+        ],
+        "truncate_tables_when_stripping_private": [
           "private_transactions"
         ],
         "delete_where_private": [
@@ -134,7 +142,8 @@
             "table": "points",
             "umo_column": "umo",
             "user_column": "user_id",
-            "group_column": "group_id"
+            "group_column": "group_id",
+            "platform_column": "platform"
           }
         ],
         "anonymize_group_columns": [

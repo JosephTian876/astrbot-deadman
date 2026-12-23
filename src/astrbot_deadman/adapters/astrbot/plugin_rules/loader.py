@@ -154,6 +154,8 @@ class PluginConfigRule:
     clear_paths: Tuple[str, ...] = ()
     reset_values: Mapping[str, Any] = field(default_factory=dict)
     filter_whitelist_groups: Tuple[str, ...] = ()
+    reset_values_when_stripping_private: Mapping[str, Any] = field(default_factory=dict)
+    filter_whitelist_private: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PluginConfigRule:
@@ -167,7 +169,24 @@ class PluginConfigRule:
                     "config_rules.filter_whitelist_groups",
                 )
             ),
+            reset_values_when_stripping_private=_as_dict(
+                mapping.get("reset_values_when_stripping_private"),
+                "config_rules.reset_values_when_stripping_private",
+            ),
+            filter_whitelist_private=tuple(
+                _as_str_list(
+                    mapping.get("filter_whitelist_private"),
+                    "config_rules.filter_whitelist_private",
+                )
+            ),
         )
+
+    def effective_reset_values(self, private_chat_policy: str = "strip_all") -> Dict[str, Any]:
+        """Return active reset values for the given ``private_chat_policy``."""
+        merged = dict(self.reset_values)
+        if private_chat_policy == "strip_all" and self.reset_values_when_stripping_private:
+            merged.update(self.reset_values_when_stripping_private)
+        return merged
 
 
 @dataclass(frozen=True)
@@ -224,6 +243,7 @@ class SqlitePrivateFilter:
     user_column: Optional[str] = None
     group_column: Optional[str] = None
     where_sql: Optional[str] = None
+    platform_column: str = ""
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SqlitePrivateFilter:
@@ -251,6 +271,7 @@ class SqlitePrivateFilter:
                 str(mapping["group_column"]).strip() if mapping.get("group_column") else None
             ),
             where_sql=(str(mapping["where_sql"]).strip() if mapping.get("where_sql") else None),
+            platform_column=str(mapping.get("platform_column") or "").strip(),
         )
 
 
@@ -311,6 +332,7 @@ class SqliteRule:
     anonymize_group_columns: Tuple[SqliteGroupColumnRule, ...] = ()
     fts_rebuild_tables: Tuple[str, ...] = ()
     scrub_text_columns: Tuple[SqliteTextScrubRule, ...] = ()
+    truncate_tables_when_stripping_private: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SqliteRule:
@@ -342,7 +364,23 @@ class SqliteRule:
                 for item in raw_scrub
                 if isinstance(item, Mapping)
             ),
+            truncate_tables_when_stripping_private=tuple(
+                _as_str_list(
+                    mapping.get("truncate_tables_when_stripping_private"),
+                    "sqlite.truncate_tables_when_stripping_private",
+                )
+            ),
         )
+
+    def effective_truncate_tables(self, private_chat_policy: str = "strip_all") -> Tuple[str, ...]:
+        """Return tables to truncate for the given ``private_chat_policy``."""
+        if private_chat_policy != "strip_all" or not self.truncate_tables_when_stripping_private:
+            return self.truncate_tables
+        seen = set(self.truncate_tables)
+        extra = tuple(
+            t for t in self.truncate_tables_when_stripping_private if t not in seen
+        )
+        return self.truncate_tables + extra
 
 
 @dataclass(frozen=True)
@@ -355,6 +393,7 @@ class PluginDataRule:
     reset_json: Mapping[str, Any] = field(default_factory=dict)
     json_transforms: Tuple[JsonTransformRule, ...] = ()
     sqlite: Tuple[SqliteRule, ...] = ()
+    exclude_globs_when_stripping_private: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PluginDataRule:
@@ -383,7 +422,23 @@ class PluginDataRule:
             sqlite=tuple(
                 SqliteRule.from_dict(item) for item in raw_sqlite if isinstance(item, Mapping)
             ),
+            exclude_globs_when_stripping_private=tuple(
+                _as_str_list(
+                    mapping.get("exclude_globs_when_stripping_private"),
+                    "data_rules.exclude_globs_when_stripping_private",
+                )
+            ),
         )
+
+    def effective_exclude_globs(self, private_chat_policy: str = "strip_all") -> Tuple[str, ...]:
+        """Return exclude globs active for the given ``private_chat_policy``."""
+        if private_chat_policy != "strip_all" or not self.exclude_globs_when_stripping_private:
+            return self.exclude_globs
+        seen = set(self.exclude_globs)
+        extra = tuple(
+            g for g in self.exclude_globs_when_stripping_private if g not in seen
+        )
+        return self.exclude_globs + extra
 
 
 @dataclass(frozen=True)
@@ -394,6 +449,7 @@ class PluginRule:
     plugin_id: str
     aliases: Tuple[str, ...] = ()
     display_name: str = ""
+    display_name_zh: str = ""
     config_rules: PluginConfigRule = field(default_factory=PluginConfigRule)
     data_rules: PluginDataRule = field(default_factory=PluginDataRule)
     main_db_preferences_drop_keys: Tuple[str, ...] = ()
@@ -414,11 +470,13 @@ class PluginRule:
             raise RuleValidationError("Plugin rule requires non-empty 'plugin_id'")
         aliases = tuple(_as_str_list(data.get("aliases"), "aliases"))
         display_name = str(data.get("display_name") or plugin_id).strip()
+        display_name_zh = str(data.get("display_name_zh") or "").strip()
         return cls(
             schema_version=version,
             plugin_id=plugin_id,
             aliases=aliases,
             display_name=display_name,
+            display_name_zh=display_name_zh,
             config_rules=PluginConfigRule.from_dict(data.get("config_rules") or {}),
             data_rules=PluginDataRule.from_dict(data.get("data_rules") or {}),
             main_db_preferences_drop_keys=tuple(

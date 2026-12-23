@@ -8,13 +8,13 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/styles.css">
-  <script src="/i18n.js" defer></script>
-  <script src="/app.js" defer></script>
+  <script type="module" src="/js/main.js"></script>
 </head>
 <body class="chassis">
   <div class="shell">
-    <!-- ==================== 顶部精密仪表栏 ==================== -->
+    <!-- ==================== 3-Zone Machined Topbar ==================== -->
     <header class="panel topbar">
+      <!-- Zone 1: Brand, Status Mode & PAT Expiry -->
       <div class="topbar-brand">
         <div id="brand-monogram" class="brand-badge mono" aria-hidden="true">AD</div>
         <div class="brand-meta">
@@ -37,6 +37,29 @@
         </div>
       </div>
 
+      <!-- Zone 2: Center Sliding-Pill Icon Nav -->
+      <nav id="primary-topnav" class="topnav" role="tablist" aria-label="Primary Views">
+        <button type="button" class="tab-btn is-active" id="nav-overview" data-view="overview" role="tab" aria-selected="true" aria-controls="view-overview">
+          <span data-icon="gauge" data-icon-size="14"></span>
+          <span data-i18n="nav.overview">主控台</span>
+        </button>
+        <button type="button" class="tab-btn" id="nav-rules" data-view="rules" role="tab" aria-selected="false" aria-controls="view-rules">
+          <span data-icon="sliders" data-icon-size="14"></span>
+          <span data-i18n="nav.rules">规则与周期</span>
+          <span id="nav-rules-dirty" class="tab-dirty-dot is-hidden" data-i18n-title="top.dirty_title" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="tab-btn" id="nav-seal" data-view="seal" role="tab" aria-selected="false" aria-controls="view-seal">
+          <span data-icon="shield" data-icon-size="14"></span>
+          <span data-i18n="nav.seal">封存与上膛</span>
+          <span id="nav-seal-dirty" class="tab-dirty-dot is-hidden" data-i18n-title="top.dirty_title" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="tab-btn" id="nav-audit" data-view="audit" role="tab" aria-selected="false" aria-controls="view-audit">
+          <span data-icon="shield-check" data-icon-size="14"></span>
+          <span data-i18n="nav.audit">隐私核验</span>
+        </button>
+      </nav>
+
+      <!-- Zone 3: Telemetry & Compact Recessed Tool Dock -->
       <div class="topbar-right">
         <div class="topbar-telemetry">
           <div class="telem-chip">
@@ -49,63 +72,35 @@
           </div>
         </div>
 
-        <nav class="topnav" role="tablist" aria-label="Primary Views">
-          <button type="button" class="tab-btn is-active" id="nav-overview" data-view="overview" role="tab" aria-selected="true" aria-controls="view-overview" data-i18n="nav.overview">主控台</button>
-          <button type="button" class="tab-btn" id="nav-rules" data-view="rules" role="tab" aria-selected="false" aria-controls="view-rules">
-            <span data-i18n="nav.rules">规则与周期</span>
-            <span id="nav-rules-dirty" class="tab-dirty-dot is-hidden" data-i18n-title="top.dirty_title" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="tab-btn" id="nav-seal" data-view="seal" role="tab" aria-selected="false" aria-controls="view-seal">
-            <span data-i18n="nav.seal">封存与上膛</span>
-            <span id="nav-seal-dirty" class="tab-dirty-dot is-hidden" data-i18n-title="top.dirty_title" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="tab-btn" id="nav-audit" data-view="audit" role="tab" aria-selected="false" aria-controls="view-audit" data-i18n="nav.audit">隐私核验</button>
-        </nav>
-
         <div class="topbar-tools">
           <button type="button" class="hw-btn hw-btn-xs" id="btn-open-wizard">
-            <svg class="btn-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/>
-            </svg>
+            <span data-icon="wand" data-icon-size="13"></span>
             <span data-i18n="nav.wizard">向导</span>
           </button>
           <button type="button" class="hw-btn hw-btn-xs" id="btn-open-arch">
-            <svg class="btn-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="3" width="7" height="7" rx="1"/>
-              <rect x="15" y="3" width="7" height="7" rx="1"/>
-              <rect x="15" y="14" width="7" height="7" rx="1"/>
-              <path d="M9 6.5h6M18.5 10v4"/>
-            </svg>
+            <span data-icon="network" data-icon-size="13"></span>
             <span data-i18n="nav.arch">原理图</span>
           </button>
+          <span class="dock-sep" aria-hidden="true"></span>
           <button type="button" class="hw-btn hw-btn-xs mono" id="btn-lang-toggle" data-i18n-title="top.lang_title">
             <span id="lang-toggle-text" data-i18n="common.lang_toggle">EN</span>
           </button>
           <button type="button" class="hw-btn hw-btn-xs" id="btn-theme-toggle" data-i18n-title="top.theme_title" aria-label="Toggle Theme">
-            <svg class="btn-svg icon-light" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4"/>
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
-            </svg>
-            <svg class="btn-svg icon-dark" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/>
-            </svg>
-            <span id="theme-toggle-text">浅色</span>
+            <span data-icon="sun" data-icon-size="13" data-icon-class="icon-light"></span>
+            <span data-icon="moon" data-icon-size="13" data-icon-class="icon-dark"></span>
+            <span id="theme-toggle-text" data-i18n="common.theme_light">浅色</span>
           </button>
-          <button type="button" class="hw-btn hw-btn-xs" id="btn-refresh" data-i18n-title="top.refresh_title" aria-label="Refresh">
-            <svg class="btn-svg refresh-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12a9 9 0 11-2.64-6.36"/>
-              <path d="M21 3v6h-6"/>
-            </svg>
-            <span data-i18n="common.refresh">刷新</span>
+          <button type="button" class="hw-btn hw-btn-xs hw-btn-icon" id="btn-refresh" data-i18n-title="top.refresh_title" data-i18n-aria-label="common.refresh">
+            <span data-icon="refresh" data-icon-size="13" data-icon-class="refresh-svg"></span>
           </button>
         </div>
       </div>
     </header>
 
-    <!-- ==================== 关键状态告警横幅区 ==================== -->
+    <!-- ==================== Critical Status Banners ==================== -->
     <div id="banner-workflow-disabled" class="alert-strip is-warn is-hidden" role="alert">
       <div class="alert-copy">
-        <span class="led led-warn" aria-hidden="true"></span>
+        <span class="led led-warn led-pulse" aria-hidden="true"></span>
         <strong data-i18n="banner.workflow_title">云端巡检工作流已停用</strong>
         <span id="banner-workflow-desc" data-i18n="banner.workflow_inactivity">GitHub Actions 因长期无提交被自动禁用，电脑关机期间云端无法兜底触发。</span>
       </div>
@@ -114,7 +109,7 @@
 
     <div id="banner-trigger-locked" class="alert-strip is-danger is-hidden" role="alert">
       <div class="alert-copy">
-        <span class="led led-danger" aria-hidden="true"></span>
+        <span class="led led-danger led-pulse" aria-hidden="true"></span>
         <strong data-i18n="banner.locked_title">触发后只读锁定已激活</strong>
         <span data-i18n="banner.locked_desc">系统已完成公开触发流程并进入防误覆盖只读锁。若需恢复计时或重新上膛，请显式解除锁定。</span>
       </div>
@@ -129,10 +124,10 @@
       <button type="button" id="global-alert-btn" class="hw-btn hw-btn-xs is-hidden"></button>
     </div>
 
-    <!-- ==================== 视图 1：主控台 ==================== -->
+    <!-- ==================== View 1: Overview Cockpit ==================== -->
     <main id="view-overview" class="view-section is-active" role="tabpanel" aria-labelledby="nav-overview">
       <div class="cockpit-grid">
-        <!-- 左 8 列：主倒计时屏 + 活跃信号条 + 生命线标尺 + 操作键 -->
+        <!-- Left 8-col: Clock Bay + Liveness Strip + Vernier Lifeline Ruler + Control Keys -->
         <section id="clock-bay" class="panel corner-ticks clock-bay">
           <div class="bay-head">
             <div class="bay-status">
@@ -142,22 +137,22 @@
             <span id="next-stage-chip" class="mono bay-chip">--</span>
           </div>
 
-          <div class="panel-inset clock-well">
+          <div id="clock-well" class="panel-inset clock-well" data-stage="normal">
             <div class="clock-well-top mono">
               <span class="clock-eyebrow" data-i18n="overview.eyebrow">REMAINING BEFORE RELEASE SEQUENCE</span>
               <span id="clock-mode-tag" class="clock-mode-tag">SYNC</span>
             </div>
-            <div id="big-clock" class="big-clock mono">-- : -- : --</div>
+            <div id="big-clock" class="big-clock mono" aria-live="off">
+              <span id="clock-h">--</span><span class="clock-colon">:</span><span id="clock-m">--</span><span class="clock-colon">:</span><span id="clock-s">--</span>
+            </div>
             <div id="clock-sub" class="clock-sub mono" data-i18n="overview.reading_state">正在读取本机心跳与倒计时状态…</div>
           </div>
 
-          <!-- 活跃保活信号源硬件徽章条 -->
           <div class="liveness-strip" aria-label="Liveness Signals">
             <span class="mono liveness-label" data-i18n="overview.liveness_title">活跃信号源</span>
             <div id="liveness-signals-bar" class="signal-pills"></div>
           </div>
 
-          <!-- 实体生命线标尺 -->
           <div class="lifeline-block">
             <div class="ruler-labels mono">
               <span class="ruler-lbl ruler-lbl-start" data-i18n="overview.ruler_zero">0h 归零</span>
@@ -178,29 +173,37 @@
             </div>
           </div>
 
-          <!-- 底部 3 个主操作硬件键 -->
           <div class="primary-controls">
             <button type="button" id="btn-keepalive" class="hw-btn hw-btn-primary ctrl-reset">
               <div class="ctrl-copy">
-                <div class="ctrl-title" data-i18n="overview.btn_keepalive">我还在 · 重置计时</div>
+                <div class="ctrl-title">
+                  <span data-icon="rotate-ccw" data-icon-size="14"></span>
+                  <span data-i18n="overview.btn_keepalive">我还在 · 重置计时</span>
+                </div>
                 <div id="keepalive-sub" class="ctrl-sub" data-i18n="overview.btn_keepalive_sub">立即刷新本机与云端心跳，归零倒计时</div>
               </div>
               <span id="keepalive-tag" class="key-tag mono">RESET</span>
             </button>
 
             <button type="button" id="btn-pause-resume" class="hw-btn ctrl-aux">
-              <div id="pause-title" class="ctrl-title" data-i18n="overview.btn_pause">暂停计时</div>
+              <div class="ctrl-title">
+                <span id="pause-icon-slot" data-icon="pause" data-icon-size="14"></span>
+                <span id="pause-title" data-i18n="overview.btn_pause">暂停计时</span>
+              </div>
               <div id="pause-sub" class="ctrl-sub" data-i18n="overview.btn_pause_sub">出差或关机维护前暂停</div>
             </button>
 
             <button type="button" id="btn-preview-popup" class="hw-btn ctrl-aux">
-              <div id="popup-title" class="ctrl-title" data-i18n="overview.btn_popup">预览确认窗</div>
+              <div class="ctrl-title">
+                <span data-icon="bell" data-icon-size="14"></span>
+                <span id="popup-title" data-i18n="overview.btn_popup">预览确认窗</span>
+              </div>
               <div id="popup-sub" class="ctrl-sub">5m</div>
             </button>
           </div>
         </section>
 
-        <!-- 右 4 列：3D 防误触安全盖联锁 + 封存快照状态舱 -->
+        <!-- Right 4-col: 3D Polycarbonate Interlock + Snapshot Bay -->
         <aside class="side-stack">
           <section class="panel corner-ticks interlock-bay" aria-label="Arming Interlock Switch">
             <div class="interlock-head">
@@ -252,7 +255,10 @@
 
           <section class="panel archive-bay" aria-label="Archive Snapshot Status">
             <div class="archive-head">
-              <span class="archive-title" data-i18n="archive.title">封存快照 · latest-backup</span>
+              <span class="archive-title">
+                <span data-icon="database" data-icon-size="14"></span>
+                <span data-i18n="archive.title">封存快照 · latest-backup</span>
+              </span>
               <div class="badge-cluster">
                 <span id="backup-encrypted-badge" class="tag tag-ok mono is-hidden" data-i18n="archive.encrypted_badge">AEAD 已加密</span>
                 <span id="backup-audit-badge" class="tag tag-neutral mono">--</span>
@@ -284,32 +290,49 @@
                 <dt data-i18n="archive.sha256">SHA-256</dt>
                 <dd class="sha-inline">
                   <span id="val-backup-sha" class="mono sha-short">--</span>
-                  <button type="button" id="btn-copy-sha-mini" class="hw-btn hw-btn-micro mono" disabled data-i18n="common.copy">复制</button>
+                  <button type="button" id="btn-copy-sha-mini" class="hw-btn hw-btn-micro mono" disabled>
+                    <span data-icon="copy" data-icon-size="11"></span>
+                    <span data-i18n="common.copy">复制</span>
+                  </button>
                 </dd>
               </div>
             </dl>
 
             <div class="archive-actions">
-              <button type="button" id="btn-backup-sync" class="hw-btn hw-btn-sm" data-i18n="archive.btn_sync">立即更新快照</button>
-              <button type="button" id="btn-test-notify" class="hw-btn hw-btn-sm" data-i18n="archive.btn_test_notify">发测试提醒</button>
+              <button type="button" id="btn-backup-sync" class="hw-btn hw-btn-sm">
+                <span data-icon="layers" data-icon-size="13"></span>
+                <span data-i18n="archive.btn_sync">立即更新快照</span>
+              </button>
+              <button type="button" id="btn-test-notify" class="hw-btn hw-btn-sm">
+                <span data-icon="send" data-icon-size="13"></span>
+                <span data-i18n="archive.btn_test_notify">发测试提醒</span>
+              </button>
             </div>
 
             <div class="quick-links-bar mono">
-              <a id="link-repo" class="ext-link" target="_blank" rel="noopener noreferrer" data-i18n="archive.link_repo">私有仓库 ↗</a>
-              <a id="link-releases" class="ext-link" target="_blank" rel="noopener noreferrer" data-i18n="archive.link_releases">Releases ↗</a>
-              <a id="link-actions" class="ext-link" target="_blank" rel="noopener noreferrer" data-i18n="archive.link_actions">远程重置 Actions ↗</a>
+              <a id="link-repo" class="ext-link" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="archive.link_repo">私有仓库</span>
+                <span data-icon="external-link" data-icon-size="11"></span>
+              </a>
+              <a id="link-releases" class="ext-link" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="archive.link_releases">Releases</span>
+                <span data-icon="external-link" data-icon-size="11"></span>
+              </a>
+              <a id="link-actions" class="ext-link" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="archive.link_actions">远程重置 Actions</span>
+                <span data-icon="external-link" data-icon-size="11"></span>
+              </a>
             </div>
           </section>
         </aside>
       </div>
 
-      <!-- 折叠式实时 SSE 日志终端 -->
+      <!-- Silky 0fr -> 1fr SSE Live Terminal Drawer w/ 4-Stage Pipeline Pills -->
       <section id="log-drawer" class="panel log-drawer" aria-label="Snapshot Sync Live Terminal">
         <div class="log-head">
           <button type="button" id="btn-toggle-log" class="log-toggle" aria-expanded="false" aria-controls="log-body">
-            <svg class="chevron-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="9 18 15 12 9 6"/>
-            </svg>
+            <span data-icon="chevron-right" data-icon-size="14" data-icon-class="chevron-svg"></span>
+            <span data-icon="terminal" data-icon-size="14"></span>
             <span class="log-title" data-i18n="log.title">快照同步实时终端</span>
             <span id="log-status-badge" class="tag tag-neutral mono">空闲</span>
           </button>
@@ -318,14 +341,25 @@
             <button type="button" id="btn-clear-log" class="hw-btn hw-btn-micro" data-i18n="common.clear">清空</button>
           </div>
         </div>
-        <div id="log-body" class="log-body is-collapsed">
-          <div id="log-output" class="log-terminal mono" role="log" aria-live="polite">
-            <div id="log-empty" class="log-empty" data-i18n="log.empty">点击「立即更新快照」后，脱敏打包、7 项隐私核验与上传进度将在此实时输出。</div>
+        <div id="log-body" class="log-body is-collapsed" aria-hidden="true">
+          <div class="log-body-inner">
+            <div id="log-pipeline" class="log-pipeline mono" aria-label="Sync Pipeline Stages">
+              <span class="pipeline-step" data-stage="scan" data-i18n="log.stage.scan">1. 扫描发现</span>
+              <span class="pipeline-sep" aria-hidden="true">›</span>
+              <span class="pipeline-step" data-stage="pack" data-i18n="log.stage.pack">2. 脱敏打包</span>
+              <span class="pipeline-sep" aria-hidden="true">›</span>
+              <span class="pipeline-step" data-stage="audit" data-i18n="log.stage.audit">3. 7 项核验</span>
+              <span class="pipeline-sep" aria-hidden="true">›</span>
+              <span class="pipeline-step" data-stage="upload" data-i18n="log.stage.upload">4. 上传同步</span>
+            </div>
+            <div id="log-output" class="log-terminal mono" role="log" aria-live="polite">
+              <div id="log-empty" class="log-empty" data-i18n="log.empty">点击「立即更新快照」后，脱敏打包、7 项隐私核验与上传进度将在此实时输出。</div>
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- 底部封存铭牌 -->
+      <!-- Engraved Sealed Note Plate -->
       <footer class="panel-inset sealed-plate">
         <div class="sealed-left">
           <span class="mono sealed-tag" data-i18n="footer.sealed_tag">SEALED NOTE</span>
@@ -335,535 +369,525 @@
       </footer>
     </main>
 
-    <!-- ==================== 视图 2：规则与周期 ==================== -->
+    <!-- ==================== View 2: Rules & Schedule ==================== -->
     <section id="view-rules" class="view-section" role="tabpanel" aria-labelledby="nav-rules" hidden>
-      <form id="config-form" class="view-stack" novalidate>
-        <!-- 卡片 1：控制台标识 -->
-        <article class="panel sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.profile_title">控制台标识与外观名称</h2>
-              <p class="sec-desc" data-i18n="rules.profile_desc">自定义顶部栏、提醒通知与封存铭牌中显示的项目与机器人名称。</p>
-            </div>
-          </div>
-          <div class="form-grid-2">
-            <div class="field-group">
-              <label class="field-label" for="cfg-brand-name" data-i18n="rules.brand_name">系统显示名称</label>
-              <input type="text" id="cfg-brand-name" class="hw-input" maxlength="64" placeholder="AstrBot Deadman">
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="cfg-bot-name" data-i18n="rules.bot_name">机器人 / 归档名称</label>
-              <input type="text" id="cfg-bot-name" class="hw-input" maxlength="64" placeholder="My Companion">
-            </div>
-          </div>
-        </article>
+      <div class="rules-layout">
+        <!-- Desktop Sticky Section Jump Rail -->
+        <aside id="rules-rail" class="panel rules-rail" aria-label="Configuration Sections">
+          <div class="rules-rail-head mono" data-i18n="rules.rail.heading">配置分区导航</div>
+          <button type="button" class="rail-link is-active" data-section="profile" data-target="sec-profile">
+            <span class="rail-link-main"><span data-icon="sliders" data-icon-size="13"></span><span data-i18n="rules.rail.profile">控制台标识</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="liveness" data-target="sec-liveness">
+            <span class="rail-link-main"><span data-icon="activity" data-icon-size="13"></span><span data-i18n="rules.rail.liveness">活跃保活源</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="timing" data-target="sec-timing">
+            <span class="rail-link-main"><span data-icon="clock" data-icon-size="13"></span><span data-i18n="rules.rail.timing">周期与巡检</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="scope" data-target="sec-scope">
+            <span class="rail-link-main"><span data-icon="puzzle" data-icon-size="13"></span><span data-i18n="rules.rail.scope">数据与隐私范围</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="crypto" data-target="sec-crypto">
+            <span class="rail-link-main"><span data-icon="lock" data-icon-size="13"></span><span data-i18n="rules.rail.crypto">AEAD 加密</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="notifications" data-target="sec-notifications">
+            <span class="rail-link-main"><span data-icon="bell" data-icon-size="13"></span><span data-i18n="rules.rail.notifications">通知与联络</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="proxy" data-target="sec-proxy">
+            <span class="rail-link-main"><span data-icon="globe" data-icon-size="13"></span><span data-i18n="rules.rail.proxy">网络代理</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+          <button type="button" class="rail-link" data-section="tasks" data-target="sec-tasks">
+            <span class="rail-link-main"><span data-icon="calendar" data-icon-size="13"></span><span data-i18n="rules.rail.tasks">后台定时任务</span></span>
+            <span class="rail-dirty-dot" aria-hidden="true"></span>
+          </button>
+        </aside>
 
-        <!-- 卡片 2：活跃保活信号源 -->
-        <article class="panel corner-ticks sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.liveness_title">活跃保活信号源</h2>
-              <p class="sec-desc" data-i18n="rules.liveness_desc">任一已启用信号检测到你最近活跃，系统即自动顺延倒计时，避免误触发。</p>
-            </div>
-          </div>
-
-          <div class="switch-list">
-            <label class="switch-row" for="cfg-os-idle">
-              <div class="switch-copy">
-                <span class="switch-title" data-i18n="rules.os_idle_title">本机键鼠活动监测（OS Idle）</span>
-                <span class="switch-desc" data-i18n="rules.os_idle_desc">监测当前电脑的键鼠输入间隔，适合桌面常驻主机。</span>
-              </div>
-              <span class="hw-switch">
-                <input type="checkbox" id="cfg-os-idle" role="switch">
-                <span class="hw-switch-track"></span>
-              </span>
-            </label>
-
-            <div class="switch-group-nested">
-              <label class="switch-row is-flat" for="cfg-astrbot-chat">
-                <div class="switch-copy">
-                  <span class="switch-title" data-i18n="rules.chat_title">AstrBot 主人对话自动保活</span>
-                  <span class="switch-desc" data-i18n="rules.chat_desc">只要你在任意平台向机器人发消息，系统就自动识别你在线并重置计时，无需打开电脑或网页。</span>
+        <div class="rules-content">
+          <form id="config-form" class="view-stack" novalidate>
+            <!-- Section 1: Profile -->
+            <article id="sec-profile" class="panel sec-card" data-rule-section="profile">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="sliders" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.profile_title">控制台标识与外观名称</h2>
+                  </div>
+                  <p class="sec-desc" data-i18n="rules.profile_desc">自定义顶部栏、提醒通知与封存铭牌中显示的项目与机器人名称。</p>
                 </div>
-                <span class="hw-switch">
-                  <input type="checkbox" id="cfg-astrbot-chat" role="switch">
-                  <span class="hw-switch-track"></span>
-                </span>
-              </label>
-              <div id="astrbot-chat-drawer" class="nested-drawer is-collapsed">
+              </div>
+              <div class="form-grid-2">
                 <div class="field-group">
-                  <label class="field-label" for="cfg-astrbot-owner-ids" data-i18n="rules.chat_owners_label">额外主人账号 ID（可选，逗号分隔）</label>
-                  <input type="text" id="cfg-astrbot-owner-ids" class="hw-input mono" data-i18n-placeholder="rules.chat_owners_placeholder">
+                  <label class="field-label" for="cfg-brand-name" data-i18n="rules.brand_name">系统显示名称</label>
+                  <input type="text" id="cfg-brand-name" class="hw-input" maxlength="64" placeholder="AstrBot Deadman">
                 </div>
-              </div>
-            </div>
-
-            <label class="switch-row is-flat" for="cfg-webhook-keepalive">
-              <div class="switch-copy">
-                <span class="switch-title">
-                  <span data-i18n="rules.wh_keepalive_title">外部 Webhook 保活接口</span>
-                  <span id="badge-webhook-keepalive-token" class="tag tag-neutral mono">--</span>
-                </span>
-                <span class="switch-desc" data-i18n="rules.wh_keepalive_desc">允许其他设备通过 POST /api/webhooks/keepalive 携带 Bearer 令牌远程打卡。</span>
-              </div>
-              <span class="hw-switch">
-                <input type="checkbox" id="cfg-webhook-keepalive" role="switch">
-                <span class="hw-switch-track"></span>
-              </span>
-            </label>
-          </div>
-        </article>
-
-        <!-- 卡片 3：触发周期与云端巡检 -->
-        <article class="panel corner-ticks sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.timing_title">触发节奏与云端巡检频率</h2>
-              <p class="sec-desc" data-i18n="rules.timing_desc">所有阈值保存后即刻生效，并同步更新云端心跳与 GitHub Actions 巡检周期。</p>
-            </div>
-          </div>
-
-          <div class="panel-inset cycle-highlight">
-            <div class="cycle-top">
-              <div>
-                <label class="field-label-lg" for="cfg-backup-interval-days" data-i18n="rules.backup_cycle">云端快照更新周期</label>
-                <p class="field-help" data-i18n="rules.backup_cycle_help">按设定天数自动脱敏打包并刷新私有 Release，保持归档处于最新状态。</p>
-              </div>
-              <div class="unit-input">
-                <input type="number" id="cfg-backup-interval-days" class="hw-input mono num-sm" min="1" max="365" step="1" value="7" required>
-                <span class="unit-tag mono" data-i18n="common.days_unit">天</span>
-              </div>
-            </div>
-
-            <div id="backup-interval-presets" class="preset-group" role="group" aria-label="Backup Interval Presets">
-              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="1">1d</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="3">3d</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="7">7d</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="14">14d</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="30">30d</button>
-            </div>
-
-            <div class="note-line" data-i18n="rules.backup_note">调整天数保存即生效，无需重装定时任务；如关机错过下次开机自动补跑。</div>
-          </div>
-
-          <div class="form-grid-2">
-            <div class="field-group">
-              <label class="field-label" for="cfg-warning-hours" data-i18n="rules.warning_hours">提前提醒时间</label>
-              <div class="unit-input">
-                <input type="number" id="cfg-warning-hours" class="hw-input mono" min="1" max="720" step="1" value="48" required>
-                <span class="unit-tag mono" data-i18n="common.hours_unit">小时</span>
-              </div>
-              <p class="field-help" data-i18n="rules.warning_hours_help">连续未操作达到该时长发送预警通知（须小于触发时间）。</p>
-            </div>
-
-            <div class="field-group">
-              <label class="field-label" for="cfg-trigger-hours" data-i18n="rules.trigger_hours">死手触发时间</label>
-              <div class="unit-input">
-                <input type="number" id="cfg-trigger-hours" class="hw-input mono" min="2" max="1440" step="1" value="72" required>
-                <span class="unit-tag mono" data-i18n="common.hours_unit">小时</span>
-              </div>
-              <p class="field-help" data-i18n="rules.trigger_hours_help">达到该时长后弹出置顶确认窗并进入公开序列。</p>
-            </div>
-
-            <div class="field-group">
-              <label class="field-label" for="cfg-popup-minutes" data-i18n="rules.popup_minutes">确认窗缓冲时长</label>
-              <div class="unit-input">
-                <input type="number" id="cfg-popup-minutes" class="hw-input mono" min="0.5" max="60" step="0.5" value="5" required>
-                <span class="unit-tag mono" data-i18n="common.minutes_unit">分钟</span>
-              </div>
-              <p class="field-help" data-i18n="rules.popup_minutes_help">本地置顶确认窗倒计时（最低 0.5 分钟 / 30 秒），期间随时可取消。</p>
-            </div>
-
-            <div class="field-group">
-              <label class="field-label" for="cfg-cloud-grace-minutes" data-i18n="rules.cloud_grace">云端兜底宽限</label>
-              <div class="unit-input">
-                <input type="number" id="cfg-cloud-grace-minutes" class="hw-input mono" min="0" max="1440" step="1" value="15" required>
-                <span class="unit-tag mono" data-i18n="common.minutes_unit">分钟</span>
-              </div>
-              <p class="field-help" data-i18n="rules.cloud_grace_help">本机关机时，云端越过触发线后额外等待的宽限时长。</p>
-            </div>
-          </div>
-
-          <!-- 云端 Actions 巡检间隔与 45 天防休眠信息 -->
-          <div class="panel-inset cycle-highlight">
-            <div class="cycle-top">
-              <div>
-                <div class="field-label-lg" data-i18n="rules.cloud_interval">云端 Actions 巡检间隔</div>
-                <p class="field-help" data-i18n="rules.cloud_interval_help">间隔越短关机响应越快，同时消耗更多 GitHub Actions 月度免费额度。</p>
-              </div>
-              <span id="cloud-minutes-readout" class="tag tag-ok mono">240 min/mo</span>
-            </div>
-            <div id="cloud-interval-pills" class="preset-group" role="radiogroup" aria-label="Cloud Actions Check Interval">
-              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono" data-hours="1" role="radio" aria-checked="false">1h · 720m/mo</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono is-selected" data-hours="3" role="radio" aria-checked="true">3h · 240m/mo</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono" data-hours="6" role="radio" aria-checked="false">6h · 120m/mo</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn cloud-int-btn mono" data-hours="12" role="radio" aria-checked="false">12h · 60m/mo</button>
-            </div>
-            <div id="cloud-watchdog-info" class="note-line"></div>
-          </div>
-
-          <div id="config-validation-msg" class="validation-strip is-hidden" role="alert"></div>
-        </article>
-
-        <!-- 卡片 4：适配器与隐私范围 -->
-        <article class="panel sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.adapter_title">数据适配器与隐私范围</h2>
-              <p class="sec-desc" data-i18n="rules.adapter_desc">选择要封存的数据来源、白名单保留范围与第三方插件四档脱敏策略。</p>
-            </div>
-            <div id="adapter-switch-group" class="preset-group" role="radiogroup" aria-label="Archive Adapter">
-              <button type="button" class="hw-btn hw-btn-xs preset-btn adapter-btn is-selected" data-adapter="astrbot" role="radio" aria-checked="true" data-i18n="rules.adapter_astrbot">AstrBot 机器人数据</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn adapter-btn" data-adapter="folder" role="radio" aria-checked="false" data-i18n="rules.adapter_folder">通用文件夹归档</button>
-            </div>
-          </div>
-
-          <!-- AstrBot 适配器配置区 -->
-          <div id="pane-adapter-astrbot" class="adapter-pane">
-            <div class="field-group">
-              <label class="field-label" for="cfg-astrbot-data-dir" data-i18n="rules.astrbot_data_dir">AstrBot 数据目录（data_dir）</label>
-              <div class="inline-add-row">
-                <input type="text" id="cfg-astrbot-data-dir" class="hw-input mono" data-i18n-placeholder="rules.astrbot_data_placeholder" spellcheck="false">
-                <button type="button" id="btn-rules-discover" class="hw-btn hw-btn-sm" data-i18n="rules.btn_discover">自动发现与扫描</button>
-              </div>
-              <div id="rules-discover-candidates" class="candidate-bar is-hidden"></div>
-              <div id="rules-discover-meta" class="discover-meta mono is-hidden"></div>
-            </div>
-
-            <!-- 白名单群聊 -->
-            <div class="sub-block">
-              <div class="sub-block-title" data-i18n="rules.whitelist_title">白名单群聊（保留原群号，其余群匿名化；私聊永不保留）</div>
-              <div id="rules-discovered-groups" class="discovered-group-grid is-hidden"></div>
-              <div id="whitelist-chips" class="chip-rack" aria-label="Whitelisted Groups"></div>
-              <div class="inline-add-row mt-8">
-                <input type="text" id="input-new-group" class="hw-input mono" data-i18n-placeholder="rules.whitelist_placeholder" maxlength="100">
-                <button type="button" id="btn-add-group" class="hw-btn hw-btn-sm" data-i18n="rules.btn_add_group">添加群聊</button>
-              </div>
-            </div>
-
-            <!-- 4 档插件处置策略表 -->
-            <div class="sub-block">
-              <div class="sub-block-head">
-                <div class="sub-block-title" data-i18n="rules.plugins_title">第三方插件 4 档数据处置策略</div>
-                <div class="inline-select-row">
-                  <label class="inline-label" for="cfg-default-unknown-policy" data-i18n="rules.plugins_default_label">未识别插件默认策略：</label>
-                  <select id="cfg-default-unknown-policy" class="hw-select mono">
-                    <option value="holdback" data-i18n="policy.holdback">暂缓数据·默认 (holdback)</option>
-                    <option value="generic_scrub" data-i18n="policy.generic_scrub">通用清洗 (generic_scrub)</option>
-                    <option value="exclude" data-i18n="policy.exclude">彻底排除 (exclude)</option>
-                  </select>
-                </div>
-              </div>
-              <div id="rules-plugin-table-wrap" class="table-wrap panel-inset">
-                <div class="empty-line mono" data-i18n="rules.plugins_empty">点击上方「自动发现与扫描」以识别已安装插件与数据体积。</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 通用文件夹适配器配置区 -->
-          <div id="pane-adapter-folder" class="adapter-pane is-hidden">
-            <div class="field-group">
-              <label class="field-label" for="cfg-folder-source-dir" data-i18n="rules.folder_source_dir">待归档源目录</label>
-              <div class="inline-add-row">
-                <input type="text" id="cfg-folder-source-dir" class="hw-input mono" data-i18n-placeholder="rules.folder_source_placeholder" spellcheck="false">
-                <button type="button" id="btn-folder-discover" class="hw-btn hw-btn-sm" data-i18n="rules.btn_discover">自动发现与扫描</button>
-              </div>
-              <div id="folder-discover-meta" class="discover-meta mono is-hidden"></div>
-            </div>
-
-            <div class="switch-list">
-              <label class="switch-row is-flat" for="cfg-folder-deadmanignore">
-                <div class="switch-copy">
-                  <span class="switch-title" data-i18n="rules.folder_deadmanignore">遵循目录内 .deadmanignore 排除规则</span>
-                  <span class="switch-desc" data-i18n="rules.folder_deadmanignore_desc">语法与 .gitignore 相同，自动排除敏感子目录与临时文件。</span>
-                </div>
-                <span class="hw-switch">
-                  <input type="checkbox" id="cfg-folder-deadmanignore" role="switch" checked>
-                  <span class="hw-switch-track"></span>
-                </span>
-              </label>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="field-group">
-                <div class="field-label" data-i18n="rules.folder_pii_mode">隐私与密钥处理模式</div>
-                <div id="folder-pii-mode-group" class="preset-group" role="radiogroup" aria-label="Folder PII Mode">
-                  <button type="button" class="hw-btn hw-btn-xs preset-btn folder-pii-btn is-selected" data-pii="scan_only" role="radio" aria-checked="true" data-i18n="rules.folder_pii_scan">仅扫描审计（scan_only）</button>
-                  <button type="button" class="hw-btn hw-btn-xs preset-btn folder-pii-btn" data-pii="scrub_and_audit" role="radio" aria-checked="false" data-i18n="rules.folder_pii_scrub">自动脱敏并审计（scrub_and_audit）</button>
-                </div>
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="cfg-folder-excludes" data-i18n="rules.folder_excludes">额外排除 Glob 规则（逗号分隔）</label>
-                <input type="text" id="cfg-folder-excludes" class="hw-input mono" data-i18n-placeholder="rules.folder_excludes_placeholder">
-              </div>
-            </div>
-          </div>
-
-          <!-- 通用自定义敏感词黑名单 -->
-          <div class="sub-block">
-            <div class="sub-block-title" data-i18n="rules.denylist_title">自定义敏感词黑名单（归档中若命中任意词条则直接中止上传）</div>
-            <div id="denylist-chips" class="chip-rack" aria-label="Custom Denylist"></div>
-            <div class="inline-add-row mt-8">
-              <input type="text" id="input-new-denylist" class="hw-input" data-i18n-placeholder="rules.denylist_placeholder" maxlength="80">
-              <button type="button" id="btn-add-denylist" class="hw-btn hw-btn-sm" data-i18n="rules.btn_add_denylist">添加敏感词</button>
-            </div>
-          </div>
-        </article>
-
-        <!-- 卡片 5：可选端到端加密归档（AEAD） -->
-        <article class="panel sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.crypto_title">可选端到端加密归档（AEAD）</h2>
-              <p class="sec-desc" data-i18n="rules.crypto_desc">默认关闭（公开后任何人可直接下载恢复）。开启后归档将使用高强度 AEAD 流式加密，公开后仅持有口令的亲友可解密。</p>
-            </div>
-            <span id="crypto-passphrase-badge" class="tag tag-neutral mono" data-i18n="common.not_configured">未配置</span>
-          </div>
-
-          <div class="switch-list">
-            <div class="switch-group-nested">
-              <label class="switch-row is-flat" for="cfg-encryption-enabled">
-                <div class="switch-copy">
-                  <span class="switch-title" data-i18n="rules.crypto_toggle_title">启用加密归档模式</span>
-                  <span class="switch-desc" data-i18n="rules.crypto_toggle_desc">开启后每次快照将自动加密并随附离线解密脚本 standalone_decrypt.py。</span>
-                </div>
-                <span class="hw-switch">
-                  <input type="checkbox" id="cfg-encryption-enabled" role="switch">
-                  <span class="hw-switch-track"></span>
-                </span>
-              </label>
-
-              <div id="crypto-passphrase-drawer" class="nested-drawer is-collapsed">
                 <div class="field-group">
-                  <label class="field-label" for="input-archive-passphrase" data-i18n="rules.crypto_pass_label">归档解密口令</label>
-                  <div class="inline-add-row">
-                    <input type="password" id="input-archive-passphrase" class="hw-input mono" autocomplete="new-password" data-i18n-placeholder="rules.crypto_pass_placeholder">
-                    <button type="button" id="btn-save-passphrase" class="hw-btn hw-btn-sm" data-i18n="rules.crypto_save_btn">安全保存口令</button>
-                    <button type="button" id="btn-clear-passphrase" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.crypto_clear_btn">清除已存口令</button>
-                  </div>
-                </div>
-                <div class="strength-row">
-                  <div class="strength-track" aria-hidden="true">
-                    <div id="passphrase-strength-bar" class="strength-fill"></div>
-                  </div>
-                  <span id="passphrase-strength-label" class="mono strength-label" data-i18n="rules.crypto_strength_empty">未输入</span>
+                  <label class="field-label" for="cfg-bot-name" data-i18n="rules.bot_name">机器人 / 归档名称</label>
+                  <input type="text" id="cfg-bot-name" class="hw-input" maxlength="64" placeholder="My Companion">
                 </div>
               </div>
-            </div>
-          </div>
-        </article>
+            </article>
 
-        <!-- 卡片 6：通知渠道、10 平台 Webhook 与公开后亲友联络 -->
-        <article class="panel sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.notify_title">通知渠道与公开后亲友联络</h2>
-              <p class="sec-desc" data-i18n="rules.notify_desc">支持多渠道本地预警、云端 48h 断电预警、10 平台 Webhook 及公开后亲友通知。</p>
-            </div>
-          </div>
-
-          <div class="switch-list">
-            <!-- AstrBot IM -->
-            <div class="switch-group-nested">
-              <label class="switch-row" for="cfg-astrbot-im-enabled">
-                <div class="switch-copy">
-                  <span class="switch-title" data-i18n="rules.im_title">AstrBot IM 消息通知</span>
-                  <span class="switch-desc" data-i18n="rules.im_desc">通过本机 AstrBot OpenAPI 向指定会话 UMO 发送提醒。</span>
-                </div>
-                <span class="hw-switch">
-                  <input type="checkbox" id="cfg-astrbot-im-enabled" role="switch">
-                  <span class="hw-switch-track"></span>
-                </span>
-              </label>
-              <div id="im-config-drawer" class="nested-drawer is-collapsed">
-                <div class="form-grid-2">
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-im-api-url" data-i18n="rules.im_url">AstrBot API 地址</label>
-                    <input type="text" id="cfg-im-api-url" class="hw-input mono" placeholder="http://127.0.0.1:6185">
+            <!-- Section 2: Liveness Signals -->
+            <article id="sec-liveness" class="panel corner-ticks sec-card" data-rule-section="liveness">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="activity" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.liveness_title">活跃保活信号源</h2>
                   </div>
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-im-target-umo" data-i18n="rules.im_umo">目标会话 UMO</label>
-                    <input type="text" id="cfg-im-target-umo" class="hw-input mono" placeholder="platform:FriendMessage:owner_id">
-                  </div>
+                  <p class="sec-desc" data-i18n="rules.liveness_desc">任一已启用信号检测到你最近活跃，系统即自动顺延倒计时，避免误触发。</p>
                 </div>
               </div>
-            </div>
 
-            <!-- Desktop -->
-            <label class="switch-row" for="cfg-desktop-notify">
-              <div class="switch-copy">
-                <span class="switch-title" data-i18n="rules.desktop_title">桌面弹窗通知</span>
-                <span class="switch-desc" data-i18n="rules.desktop_desc">在操作系统通知栏弹出本地提醒（Windows / macOS / Linux）。</span>
-              </div>
-              <span class="hw-switch">
-                <input type="checkbox" id="cfg-desktop-notify" role="switch">
-                <span class="hw-switch-track"></span>
-              </span>
-            </label>
-
-            <!-- SMTP Email -->
-            <div class="switch-group-nested">
-              <label class="switch-row" for="cfg-email-enabled">
-                <div class="switch-copy">
-                  <span class="switch-title">
-                    <span data-i18n="rules.email_title">SMTP 邮件通知</span>
-                    <span id="email-configured-badge" class="tag tag-neutral mono" data-i18n="common.not_configured">未配置</span>
+              <div class="switch-list">
+                <label class="switch-row" for="cfg-os-idle">
+                  <div class="switch-copy">
+                    <span class="switch-title" data-i18n="rules.os_idle_title">本机键鼠活动监测（OS Idle）</span>
+                    <span class="switch-desc" data-i18n="rules.os_idle_desc">监测当前电脑的键鼠输入间隔，适合桌面常驻主机。</span>
+                  </div>
+                  <span class="hw-switch">
+                    <input type="checkbox" id="cfg-os-idle" role="switch">
+                    <span class="hw-switch-track"></span>
                   </span>
-                  <span class="switch-desc" data-i18n="rules.email_desc">通用备用通道；SMTP 密码经系统安全凭据库加密存储。</span>
-                </div>
-                <span class="hw-switch">
-                  <input type="checkbox" id="cfg-email-enabled" role="switch">
-                  <span class="hw-switch-track"></span>
-                </span>
-              </label>
-              <div id="email-config-drawer" class="nested-drawer is-collapsed">
-                <div class="form-grid-2">
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-smtp-host" data-i18n="rules.smtp_host">SMTP 服务器</label>
-                    <input type="text" id="cfg-smtp-host" class="hw-input mono" placeholder="smtp.example.com">
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-smtp-port" data-i18n="rules.smtp_port">端口</label>
-                    <input type="number" id="cfg-smtp-port" class="hw-input mono" min="1" max="65535" value="465">
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-smtp-user" data-i18n="rules.smtp_user">登录账号</label>
-                    <input type="text" id="cfg-smtp-user" class="hw-input mono" placeholder="user@example.com">
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-smtp-from" data-i18n="rules.smtp_from">发件人地址</label>
-                    <input type="text" id="cfg-smtp-from" class="hw-input mono" placeholder="user@example.com">
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-email-to" data-i18n="rules.smtp_to">收件人邮箱（逗号分隔）</label>
-                    <input type="text" id="cfg-email-to" class="hw-input mono" placeholder="alert@example.com">
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-smtp-security" data-i18n="rules.smtp_security">传输加密</label>
-                    <select id="cfg-smtp-security" class="hw-select mono">
-                      <option value="ssl">SSL / TLS (465)</option>
-                      <option value="starttls">STARTTLS (587)</option>
-                      <option value="none">Plain</option>
-                    </select>
+                </label>
+
+                <div class="switch-group-nested">
+                  <label class="switch-row is-flat" for="cfg-astrbot-chat">
+                    <div class="switch-copy">
+                      <span class="switch-title" data-i18n="rules.chat_title">AstrBot 主人对话自动保活</span>
+                      <span class="switch-desc" data-i18n="rules.chat_desc">只要你在任意平台向机器人发消息，系统就自动识别你在线并重置计时，无需打开电脑或网页。</span>
+                    </div>
+                    <span class="hw-switch">
+                      <input type="checkbox" id="cfg-astrbot-chat" role="switch">
+                      <span class="hw-switch-track"></span>
+                    </span>
+                  </label>
+                  <div id="astrbot-chat-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                    <div class="hw-drawer-inner">
+                      <div class="nested-drawer-pad">
+                        <div class="field-group">
+                          <label class="field-label" for="cfg-astrbot-owner-ids" data-i18n="rules.chat_owners_label">额外主人账号 ID（可选，逗号分隔）</label>
+                          <input type="text" id="cfg-astrbot-owner-ids" class="hw-input mono" data-i18n-placeholder="rules.chat_owners_placeholder">
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
+
+                <label class="switch-row is-flat" for="cfg-webhook-keepalive">
+                  <div class="switch-copy">
+                    <span class="switch-title">
+                      <span data-i18n="rules.wh_keepalive_title">外部 Webhook 保活接口</span>
+                      <span id="badge-webhook-keepalive-token" class="tag tag-neutral mono">--</span>
+                      <button type="button" id="btn-copy-keepalive-endpoint" class="hw-btn hw-btn-micro mono">
+                        <span data-icon="copy" data-icon-size="11"></span>
+                        <span data-i18n="common.copy">复制</span>
+                      </button>
+                    </span>
+                    <span class="switch-desc" data-i18n="rules.wh_keepalive_desc">允许其他设备通过 POST /api/webhooks/keepalive 携带 Bearer 令牌远程打卡。</span>
+                  </div>
+                  <span class="hw-switch">
+                    <input type="checkbox" id="cfg-webhook-keepalive" role="switch">
+                    <span class="hw-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+            </article>
+
+            <!-- Section 3: Timing & Cloud Watchdog -->
+            <article id="sec-timing" class="panel corner-ticks sec-card" data-rule-section="timing">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="clock" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.timing_title">触发节奏与云端巡检频率</h2>
+                  </div>
+                  <p class="sec-desc" data-i18n="rules.timing_desc">所有阈值保存后即刻生效，并同步更新云端心跳与 GitHub Actions 巡检周期。</p>
+                </div>
+              </div>
+
+              <div class="panel-inset cycle-highlight">
+                <div class="cycle-top">
+                  <div>
+                    <label class="field-label-lg" for="cfg-backup-interval-days" data-i18n="rules.backup_cycle">云端快照更新周期</label>
+                    <p class="field-help" data-i18n="rules.backup_cycle_help">按设定天数自动脱敏打包并刷新私有 Release，保持归档处于最新状态。</p>
+                  </div>
+                  <div class="unit-input">
+                    <input type="number" id="cfg-backup-interval-days" class="hw-input mono num-sm" min="1" max="365" step="1" value="7" required>
+                    <span class="unit-tag mono" data-i18n="common.days_unit">天</span>
+                  </div>
+                </div>
+
+                <div id="backup-interval-presets" class="preset-group" role="group" aria-label="Backup Interval Presets">
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="1">1d</button>
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="3">3d</button>
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="7">7d</button>
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="14">14d</button>
+                  <button type="button" class="hw-btn hw-btn-xs preset-btn mono" data-days="30">30d</button>
+                </div>
+
+                <div class="note-line" data-i18n="rules.backup_note">调整天数保存即生效，无需重装定时任务；如关机错过下次开机自动补跑。</div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label class="field-label" for="cfg-warning-hours" data-i18n="rules.warning_hours">提前提醒时间</label>
+                  <div class="unit-input">
+                    <input type="number" id="cfg-warning-hours" class="hw-input mono" min="1" max="720" step="1" value="48" required>
+                    <span class="unit-tag mono" data-i18n="common.hours_unit">小时</span>
+                  </div>
+                  <p class="field-help" data-i18n="rules.warning_hours_help">连续未操作达到该时长发送预警通知（须小于触发时间）。</p>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="cfg-trigger-hours" data-i18n="rules.trigger_hours">死手触发时间</label>
+                  <div class="unit-input">
+                    <input type="number" id="cfg-trigger-hours" class="hw-input mono" min="2" max="1440" step="1" value="72" required>
+                    <span class="unit-tag mono" data-i18n="common.hours_unit">小时</span>
+                  </div>
+                  <p class="field-help" data-i18n="rules.trigger_hours_help">达到该时长后弹出置顶确认窗并进入公开序列。</p>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="cfg-popup-minutes" data-i18n="rules.popup_minutes">确认窗缓冲时长</label>
+                  <div class="unit-input">
+                    <input type="number" id="cfg-popup-minutes" class="hw-input mono" min="0.5" max="60" step="0.5" value="5" required>
+                    <span class="unit-tag mono" data-i18n="common.minutes_unit">分钟</span>
+                  </div>
+                  <p class="field-help" data-i18n="rules.popup_minutes_help">本地置顶确认窗倒计时（最低 0.5 分钟 / 30 秒），期间随时可取消。</p>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="cfg-cloud-grace-minutes" data-i18n="rules.cloud_grace">云端兜底宽限</label>
+                  <div class="unit-input">
+                    <input type="number" id="cfg-cloud-grace-minutes" class="hw-input mono" min="0" max="1440" step="1" value="15" required>
+                    <span class="unit-tag mono" data-i18n="common.minutes_unit">分钟</span>
+                  </div>
+                  <p class="field-help" data-i18n="rules.cloud_grace_help">本机关机时，云端越过触发线后额外等待的宽限时长。</p>
+                </div>
+              </div>
+
+              <div class="panel-inset cycle-highlight">
+                <div class="cycle-top">
+                  <div>
+                    <div class="field-label-lg" data-i18n="rules.cloud_interval">云端 Actions 巡检间隔</div>
+                    <p class="field-help" data-i18n="rules.cloud_interval_help">间隔越短关机响应越快，同时消耗更多 GitHub Actions 月度免费额度。</p>
+                  </div>
+                  <span id="cloud-minutes-readout" class="tag tag-ok mono">240 min/mo</span>
+                </div>
+                <div id="cloud-interval-mount"></div>
+                <div id="cloud-watchdog-info" class="note-line"></div>
+              </div>
+
+              <div id="config-validation-msg" class="validation-strip is-hidden" role="alert"></div>
+            </article>
+
+            <!-- Section 4: Unified Archive Scope & Privacy Picker (Mounted by scope-picker.js!) -->
+            <article id="sec-scope" class="panel corner-ticks sec-card" data-rule-section="scope">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="puzzle" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.adapter_title">数据适配器与隐私范围</h2>
+                  </div>
+                  <p class="sec-desc" data-i18n="rules.adapter_desc">选择要封存的数据来源、群聊白名单、私聊保留策略与第三方插件四档策略。</p>
+                </div>
+              </div>
+              <div id="rules-scope-mount"></div>
+            </article>
+
+            <!-- Section 5: Optional AEAD Encryption -->
+            <article id="sec-crypto" class="panel sec-card" data-rule-section="crypto">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="lock" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.crypto_title">可选端到端加密归档（AEAD）</h2>
+                    <span
+                      class="sec-head-icon"
+                      data-icon="info"
+                      data-icon-size="14"
+                      data-i18n-tooltip-title="tip.aead.title"
+                      data-i18n-tooltip-body="tip.aead.body"
+                      data-tooltip-tone="ok"
+                      tabindex="0"
+                    ></span>
+                  </div>
+                  <p class="sec-desc" data-i18n="rules.crypto_desc">默认关闭（公开后任何人可直接下载恢复）。开启后归档将使用高强度 AEAD 流式加密，公开后仅持有口令的亲友可解密。</p>
+                </div>
+                <span id="crypto-passphrase-badge" class="tag tag-neutral mono" data-i18n="common.not_configured">未配置</span>
+              </div>
+
+              <div class="switch-list">
+                <div class="switch-group-nested">
+                  <label class="switch-row is-flat" for="cfg-encryption-enabled">
+                    <div class="switch-copy">
+                      <span class="switch-title" data-i18n="rules.crypto_toggle_title">启用加密归档模式</span>
+                      <span class="switch-desc" data-i18n="rules.crypto_toggle_desc">开启后每次快照将自动加密并随附离线解密脚本 standalone_decrypt.py。</span>
+                    </div>
+                    <span class="hw-switch">
+                      <input type="checkbox" id="cfg-encryption-enabled" role="switch">
+                      <span class="hw-switch-track"></span>
+                    </span>
+                  </label>
+
+                  <div id="crypto-passphrase-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                    <div class="hw-drawer-inner">
+                      <div class="nested-drawer-pad">
+                        <div class="field-group">
+                          <label class="field-label" for="input-archive-passphrase" data-i18n="rules.crypto_pass_label">归档解密口令</label>
+                          <div class="inline-add-row">
+                            <div class="hw-input-wrap">
+                              <input type="password" id="input-archive-passphrase" class="hw-input mono" autocomplete="new-password" data-i18n-placeholder="rules.crypto_pass_placeholder">
+                              <button type="button" id="btn-toggle-passphrase-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+                            </div>
+                            <button type="button" id="btn-save-passphrase" class="hw-btn hw-btn-sm" data-i18n="rules.crypto_save_btn">安全保存口令</button>
+                            <button type="button" id="btn-clear-passphrase" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.crypto_clear_btn">清除已存口令</button>
+                          </div>
+                        </div>
+                        <div class="strength-row">
+                          <div class="strength-track" aria-hidden="true">
+                            <div id="passphrase-strength-bar" class="strength-fill"></div>
+                          </div>
+                          <span id="passphrase-strength-label" class="mono strength-label" data-i18n="rules.crypto_strength_empty">未输入</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <!-- Section 6: Notifications, 10-Platform Webhooks & Post-Release Contacts -->
+            <article id="sec-notifications" class="panel sec-card" data-rule-section="notifications">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="bell" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.notify_title">通知渠道与公开后亲友联络</h2>
+                  </div>
+                  <p class="sec-desc" data-i18n="rules.notify_desc">支持多渠道本地预警、云端 48h 断电预警、10 平台 Webhook 及公开后亲友通知。</p>
+                </div>
+              </div>
+
+              <div class="switch-list">
+                <!-- AstrBot IM -->
+                <div class="switch-group-nested">
+                  <label class="switch-row" for="cfg-astrbot-im-enabled">
+                    <div class="switch-copy">
+                      <span class="switch-title" data-i18n="rules.im_title">AstrBot IM 消息通知</span>
+                      <span class="switch-desc" data-i18n="rules.im_desc">通过本机 AstrBot OpenAPI 向指定会话 UMO 发送提醒。</span>
+                    </div>
+                    <span class="hw-switch">
+                      <input type="checkbox" id="cfg-astrbot-im-enabled" role="switch">
+                      <span class="hw-switch-track"></span>
+                    </span>
+                  </label>
+                  <div id="im-config-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                    <div class="hw-drawer-inner">
+                      <div class="nested-drawer-pad">
+                        <div class="form-grid-2">
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-im-api-url" data-i18n="rules.im_url">AstrBot API 地址</label>
+                            <input type="text" id="cfg-im-api-url" class="hw-input mono" placeholder="http://127.0.0.1:6185">
+                          </div>
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-im-target-umo" data-i18n="rules.im_umo">目标会话 UMO</label>
+                            <input type="text" id="cfg-im-target-umo" class="hw-input mono" placeholder="platform:FriendMessage:owner_id">
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Desktop -->
+                <label class="switch-row" for="cfg-desktop-notify">
+                  <div class="switch-copy">
+                    <span class="switch-title" data-i18n="rules.desktop_title">桌面弹窗通知</span>
+                    <span class="switch-desc" data-i18n="rules.desktop_desc">在操作系统通知栏弹出本地提醒（Windows / macOS / Linux）。</span>
+                  </div>
+                  <span class="hw-switch">
+                    <input type="checkbox" id="cfg-desktop-notify" role="switch">
+                    <span class="hw-switch-track"></span>
+                  </span>
+                </label>
+
+                <!-- SMTP Email -->
+                <div class="switch-group-nested">
+                  <label class="switch-row" for="cfg-email-enabled">
+                    <div class="switch-copy">
+                      <span class="switch-title">
+                        <span data-i18n="rules.email_title">SMTP 邮件通知</span>
+                        <span id="email-configured-badge" class="tag tag-neutral mono" data-i18n="common.not_configured">未配置</span>
+                      </span>
+                      <span class="switch-desc" data-i18n="rules.email_desc">通用备用通道；SMTP 密码经系统安全凭据库加密存储。</span>
+                    </div>
+                    <span class="hw-switch">
+                      <input type="checkbox" id="cfg-email-enabled" role="switch">
+                      <span class="hw-switch-track"></span>
+                    </span>
+                  </label>
+                  <div id="email-config-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                    <div class="hw-drawer-inner">
+                      <div class="nested-drawer-pad">
+                        <div class="form-grid-2">
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-smtp-host" data-i18n="rules.smtp_host">SMTP 服务器</label>
+                            <input type="text" id="cfg-smtp-host" class="hw-input mono" placeholder="smtp.example.com">
+                          </div>
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-smtp-port" data-i18n="rules.smtp_port">端口</label>
+                            <input type="number" id="cfg-smtp-port" class="hw-input mono" min="1" max="65535" value="465">
+                          </div>
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-smtp-user" data-i18n="rules.smtp_user">登录账号</label>
+                            <input type="text" id="cfg-smtp-user" class="hw-input mono" placeholder="user@example.com">
+                          </div>
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-smtp-from" data-i18n="rules.smtp_from">发件人地址</label>
+                            <input type="text" id="cfg-smtp-from" class="hw-input mono" placeholder="user@example.com">
+                          </div>
+                          <div class="field-group">
+                            <label class="field-label" for="cfg-email-to" data-i18n="rules.smtp_to">收件人邮箱（逗号分隔）</label>
+                            <input type="text" id="cfg-email-to" class="hw-input mono" placeholder="alert@example.com">
+                          </div>
+                          <div class="field-group">
+                            <div class="field-label" data-i18n="rules.smtp_security">传输加密</div>
+                            <div id="smtp-security-mount"></div>
+                          </div>
+                        </div>
+                        <div class="field-group mt-10">
+                          <label class="field-label" for="cfg-smtp-password" data-i18n="rules.smtp_password">SMTP 密码 / 授权码</label>
+                          <div class="hw-input-wrap">
+                            <input type="password" id="cfg-smtp-password" class="hw-input mono" autocomplete="new-password" data-i18n-placeholder="rules.smtp_password_placeholder">
+                            <button type="button" id="btn-toggle-smtp-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Cloud 48h Pre-Warning -->
+                <label class="switch-row is-flat" for="cfg-cloud-prewarning">
+                  <div class="switch-copy">
+                    <span class="switch-title" data-i18n="rules.cloud_prewarn_title">云端 48h 离线预警</span>
+                    <span class="switch-desc" data-i18n="rules.cloud_prewarn_desc">电脑关机期间，GitHub Actions 达到提前提醒线时自动调用云端 Secret 通道预警。</span>
+                  </div>
+                  <span class="hw-switch">
+                    <input type="checkbox" id="cfg-cloud-prewarning" role="switch" checked>
+                    <span class="hw-switch-track"></span>
+                  </span>
+                </label>
+              </div>
+
+              <!-- 10-Platform Webhook Manager -->
+              <div class="sub-block">
+                <div class="sub-block-head">
+                  <div class="sub-block-title" data-i18n="rules.webhooks_title">10 平台通用 Webhook 通道</div>
+                  <button type="button" id="btn-add-webhook" class="hw-btn hw-btn-xs">
+                    <span data-icon="plus" data-icon-size="13"></span>
+                    <span data-i18n="rules.webhooks_add">新增 Webhook</span>
+                  </button>
+                </div>
+                <div id="webhook-list" class="channel-list"></div>
+              </div>
+
+              <!-- Post-Release Trusted Contacts -->
+              <div class="sub-block">
+                <div class="sub-block-head">
+                  <div>
+                    <div class="sub-block-title" data-i18n="rules.contacts_title">公开后亲友通知名单（Post-Release Trusted Contacts）</div>
+                    <p class="field-help" data-i18n="rules.contacts_desc">仅在私有仓库正式转为公开后触发发送，告知亲友如何访问归档与寄语。</p>
+                  </div>
+                  <button type="button" id="btn-add-contact" class="hw-btn hw-btn-xs">
+                    <span data-icon="plus" data-icon-size="13"></span>
+                    <span data-i18n="rules.contacts_add">新增联络 Webhook</span>
+                  </button>
+                </div>
+                <div id="contacts-list" class="channel-list"></div>
                 <div class="field-group mt-10">
-                  <label class="field-label" for="cfg-smtp-password" data-i18n="rules.smtp_password">SMTP 密码 / 授权码</label>
-                  <input type="password" id="cfg-smtp-password" class="hw-input mono" autocomplete="new-password" data-i18n-placeholder="rules.smtp_password_placeholder">
+                  <label class="field-label" for="cfg-post-release-emails" data-i18n="rules.contacts_emails">公开后通知邮箱（逗号分隔，复用上方 SMTP）</label>
+                  <input type="text" id="cfg-post-release-emails" class="hw-input mono" data-i18n-placeholder="rules.contacts_emails_placeholder">
                 </div>
               </div>
-            </div>
+            </article>
 
-            <!-- Cloud 48h Pre-Warning -->
-            <label class="switch-row is-flat" for="cfg-cloud-prewarning">
-              <div class="switch-copy">
-                <span class="switch-title" data-i18n="rules.cloud_prewarn_title">云端 48h 离线预警</span>
-                <span class="switch-desc" data-i18n="rules.cloud_prewarn_desc">电脑关机期间，GitHub Actions 达到提前提醒线时自动调用云端 Secret 通道预警。</span>
+            <!-- Section 7: GitHub Network Proxy -->
+            <article id="sec-proxy" class="panel sec-card" data-rule-section="proxy">
+              <div class="sec-head">
+                <div>
+                  <div class="sec-head-title">
+                    <span class="sec-head-icon" data-icon="globe" data-icon-size="15"></span>
+                    <h2 class="sec-title" data-i18n="rules.proxy_title">GitHub 网络代理</h2>
+                  </div>
+                  <p class="sec-desc" data-i18n="rules.proxy_desc">仅作用于 GitHub API、寄语同步与归档上传；本机回环地址始终直连。</p>
+                </div>
+                <span id="proxy-mode-badge" class="tag tag-neutral mono">--</span>
               </div>
-              <span class="hw-switch">
-                <input type="checkbox" id="cfg-cloud-prewarning" role="switch" checked>
-                <span class="hw-switch-track"></span>
-              </span>
-            </label>
-          </div>
 
-          <!-- 10 平台 Webhook 管理器 -->
-          <div class="sub-block">
-            <div class="sub-block-head">
-              <div class="sub-block-title" data-i18n="rules.webhooks_title">10 平台通用 Webhook 通道</div>
-              <button type="button" id="btn-add-webhook" class="hw-btn hw-btn-xs" data-i18n="rules.webhooks_add">+ 新增 Webhook</button>
-            </div>
-            <div id="webhook-list" class="channel-list"></div>
-          </div>
+              <div id="proxy-mode-mount"></div>
 
-          <!-- 公开后亲友联络名单 -->
-          <div class="sub-block">
-            <div class="sub-block-head">
+              <div class="panel-inset proxy-status-bar">
+                <div class="proxy-status-info">
+                  <span id="sys-proxy-led" class="led led-idle" aria-hidden="true"></span>
+                  <span id="sys-proxy-readout" class="mono">--</span>
+                </div>
+                <button type="button" id="btn-test-github" class="hw-btn hw-btn-xs proxy-test-btn" data-i18n="rules.proxy_test_btn">测试连通性</button>
+              </div>
+
+              <div id="custom-proxy-field" class="field-group custom-proxy-field is-hidden">
+                <label class="field-label" for="cfg-github-proxy-url" data-i18n="rules.proxy_url_label">自定义代理地址</label>
+                <input type="text" id="cfg-github-proxy-url" class="hw-input mono" placeholder="http://127.0.0.1:7897" autocomplete="off" spellcheck="false" disabled>
+                <p class="field-help" data-i18n="rules.proxy_url_help">支持 http://、https://、socks5:// 或 socks5h:// 代理协议。</p>
+              </div>
+
+              <div id="proxy-test-result" class="proxy-test-result mono is-hidden" role="status" aria-live="polite"></div>
+            </article>
+          </form>
+
+          <!-- Section 8: Cross-Platform OS Scheduled Tasks -->
+          <article id="sec-tasks" class="panel sec-card" data-rule-section="tasks">
+            <div class="sec-head">
               <div>
-                <div class="sub-block-title" data-i18n="rules.contacts_title">公开后亲友通知名单（Post-Release Trusted Contacts）</div>
-                <p class="field-help" data-i18n="rules.contacts_desc">仅在私有仓库正式转为公开后触发发送，告知亲友如何访问归档与寄语。</p>
+                <div class="sec-head-title">
+                  <span class="sec-head-icon" data-icon="calendar" data-icon-size="15"></span>
+                  <h2 class="sec-title" data-i18n="rules.tasks_title">后台定时任务</h2>
+                </div>
+                <p id="tasks-os-desc" class="sec-desc" data-i18n="rules.tasks_desc_generic">管理跨平台后台定时任务或容器守护进程。</p>
               </div>
-              <button type="button" id="btn-add-contact" class="hw-btn hw-btn-xs" data-i18n="rules.contacts_add">+ 新增联络 Webhook</button>
+              <div class="sec-head-actions">
+                <button type="button" id="btn-tasks-install" class="hw-btn hw-btn-sm" data-i18n="rules.tasks_install">安装 / 修复任务</button>
+                <button type="button" id="btn-tasks-uninstall" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.tasks_uninstall">卸载任务</button>
+              </div>
             </div>
-            <div id="contacts-list" class="channel-list"></div>
-            <div class="field-group mt-10">
-              <label class="field-label" for="cfg-post-release-emails" data-i18n="rules.contacts_emails">公开后通知邮箱（逗号分隔，复用上方 SMTP）</label>
-              <input type="text" id="cfg-post-release-emails" class="hw-input mono" data-i18n-placeholder="rules.contacts_emails_placeholder">
+            <div id="task-list" class="task-list">
+              <div class="empty-line mono" data-i18n="rules.tasks_empty">暂无已注册的后台定时任务。</div>
             </div>
-          </div>
-        </article>
-
-        <!-- 卡片 7：GitHub 网络代理 + 保存栏 -->
-        <article id="github-proxy-card" class="panel sec-card">
-          <div class="sec-head">
-            <div>
-              <h2 class="sec-title" data-i18n="rules.proxy_title">GitHub 网络代理</h2>
-              <p class="sec-desc" data-i18n="rules.proxy_desc">仅作用于 GitHub API、寄语同步与归档上传；本机回环地址始终直连。</p>
-            </div>
-            <span id="proxy-mode-badge" class="tag tag-neutral mono">--</span>
-          </div>
-
-          <div id="proxy-mode-group" class="preset-group" role="radiogroup" aria-label="GitHub Proxy Mode">
-            <button type="button" class="hw-btn hw-btn-xs preset-btn proxy-mode-btn is-selected" data-proxy-mode="system" role="radio" aria-checked="true" data-i18n="rules.proxy_system">跟随系统代理</button>
-            <button type="button" class="hw-btn hw-btn-xs preset-btn proxy-mode-btn" data-proxy-mode="custom" role="radio" aria-checked="false" data-i18n="rules.proxy_custom">自定义代理</button>
-            <button type="button" class="hw-btn hw-btn-xs preset-btn proxy-mode-btn" data-proxy-mode="direct" role="radio" aria-checked="false" data-i18n="rules.proxy_direct">直连</button>
-          </div>
-
-          <div class="panel-inset proxy-status-bar">
-            <div class="proxy-status-info">
-              <span id="sys-proxy-led" class="led led-idle" aria-hidden="true"></span>
-              <span id="sys-proxy-readout" class="mono">--</span>
-            </div>
-            <button type="button" id="btn-test-github" class="hw-btn hw-btn-xs proxy-test-btn" data-i18n="rules.proxy_test_btn">测试连通性</button>
-          </div>
-
-          <div id="custom-proxy-field" class="field-group custom-proxy-field is-hidden">
-            <label class="field-label" for="cfg-github-proxy-url" data-i18n="rules.proxy_url_label">自定义代理地址</label>
-            <input type="text" id="cfg-github-proxy-url" class="hw-input mono" placeholder="http://127.0.0.1:7897" autocomplete="off" spellcheck="false" disabled>
-            <p class="field-help" data-i18n="rules.proxy_url_help">支持 http://、https://、socks5:// 或 socks5h:// 代理协议。</p>
-          </div>
-
-          <div id="proxy-test-result" class="proxy-test-result mono is-hidden" role="status" aria-live="polite"></div>
-
-          <div class="form-bar">
-            <div id="config-dirty-indicator" class="dirty-chip is-hidden">
-              <span class="led led-warn" aria-hidden="true"></span>
-              <span data-i18n="rules.dirty_notice">有未保存的配置更改</span>
-            </div>
-            <div class="form-bar-actions">
-              <button type="button" id="btn-reset-config" class="hw-btn hw-btn-sm" data-i18n="rules.btn_reset">还原当前值</button>
-              <button type="submit" id="btn-save-config" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="rules.btn_save">保存并同步云端</button>
-            </div>
-          </div>
-        </article>
-      </form>
-
-      <!-- 卡片 8：跨平台后台定时任务 -->
-      <article class="panel sec-card">
-        <div class="sec-head">
-          <div>
-            <h2 class="sec-title" data-i18n="rules.tasks_title">后台定时任务</h2>
-            <p id="tasks-os-desc" class="sec-desc" data-i18n="rules.tasks_desc_generic">管理跨平台后台定时任务或容器守护进程。</p>
-          </div>
-          <div class="sec-head-actions">
-            <button type="button" id="btn-tasks-install" class="hw-btn hw-btn-sm" data-i18n="rules.tasks_install">安装 / 修复任务</button>
-            <button type="button" id="btn-tasks-uninstall" class="hw-btn hw-btn-sm hw-btn-danger-outline" data-i18n="rules.tasks_uninstall">卸载任务</button>
-          </div>
+          </article>
         </div>
-        <div id="task-list" class="task-list">
-          <div class="empty-line mono" data-i18n="rules.tasks_empty">暂无已注册的后台定时任务。</div>
-        </div>
-      </article>
+      </div>
     </section>
 
-    <!-- ==================== 视图 3：封存与上膛 ==================== -->
+    <!-- ==================== View 3: Seal & Arm ==================== -->
     <section id="view-seal" class="view-section" role="tabpanel" aria-labelledby="nav-seal" hidden>
       <div class="view-stack">
-        <!-- MESSAGE.md 编辑与铭牌预览 -->
+        <!-- MESSAGE.md Editor & Engraved Plate Preview -->
         <article class="panel corner-ticks sec-card">
           <div class="sec-head">
             <div>
-              <h2 class="sec-title" data-i18n="seal.msg_title">封存寄语（MESSAGE.md）</h2>
+              <div class="sec-head-title">
+                <span class="sec-head-icon" data-icon="file-text" data-icon-size="15"></span>
+                <h2 class="sec-title" data-i18n="seal.msg_title">封存寄语（MESSAGE.md）</h2>
+              </div>
               <p class="sec-desc" data-i18n="seal.msg_desc">公开后呈现在仓库 MESSAGE.md 与 README.md 顶部引用区。</p>
             </div>
             <span id="message-dirty-badge" class="tag tag-warn mono is-hidden" data-i18n="seal.msg_dirty">未同步</span>
@@ -900,11 +924,14 @@
           </div>
         </article>
 
-        <!-- Fine-Grained PAT 与 3 项 Cloud Secret 同步 -->
+        <!-- Fine-Grained PAT & Cloud Secrets -->
         <article id="pat-config-card" class="panel sec-card">
           <div class="sec-head">
             <div>
-              <h2 class="sec-title" data-i18n="seal.pat_title">窄权限 GitHub 访问令牌（Fine-Grained PAT）</h2>
+              <div class="sec-head-title">
+                <span class="sec-head-icon" data-icon="key" data-icon-size="15"></span>
+                <h2 class="sec-title" data-i18n="seal.pat_title">窄权限 GitHub 访问令牌（Fine-Grained PAT）</h2>
+              </div>
               <p class="sec-desc" data-i18n="seal.pat_desc">仅需单仓最小权限；令牌加密存本机凭据库，提交后立即清空输入框。</p>
             </div>
             <div class="badge-cluster">
@@ -925,7 +952,10 @@
 
           <form id="token-form" class="token-form" autocomplete="off">
             <div class="inline-add-row">
-              <input type="password" id="input-github-pat" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
+              <div class="hw-input-wrap">
+                <input type="password" id="input-github-pat" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
+                <button type="button" id="btn-toggle-pat-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+              </div>
               <button type="submit" id="btn-save-token" class="hw-btn hw-btn-sm" data-i18n="seal.pat_save_btn">加密保存令牌</button>
             </div>
             <div class="check-stack">
@@ -945,11 +975,14 @@
           </form>
         </article>
 
-        <!-- 4 项就绪核验清单与上膛控制栏 -->
+        <!-- 4-Item Readiness Checklist & Arming Bar -->
         <article class="panel corner-ticks sec-card">
           <div class="sec-head">
             <div>
-              <h2 class="sec-title" data-i18n="seal.checks_title">上膛前 4 项就绪核验</h2>
+              <div class="sec-head-title">
+                <span class="sec-head-icon" data-icon="shield" data-icon-size="15"></span>
+                <h2 class="sec-title" data-i18n="seal.checks_title">上膛前 4 项就绪核验</h2>
+              </div>
               <p class="sec-desc" data-i18n="seal.checks_desc">确认各项核验通过后即可进入实弹上膛，随时可安全退回演练模式。</p>
             </div>
             <span id="seal-arm-badge" class="mode-badge badge-neutral mono">--</span>
@@ -975,12 +1008,13 @@
                 <span id="step-2-led" class="led led-idle" aria-hidden="true"></span>
                 <div class="check-copy">
                   <div class="check-head">
-                    <span class="check-title" data-i18n="seal.step2_title">2. GitHub 私有仓库在线且保持 PRIVATE 锁定</span>
+                    <span class="check-title" data-i18n="seal.step2_title">2. GitHub 私有仓库在线且保持私有锁定</span>
                     <span id="step-2-badge" class="tag tag-neutral mono">--</span>
                   </div>
                   <p id="step-2-desc" class="check-desc">--</p>
                 </div>
               </div>
+              <button type="button" id="btn-step2-fix" class="hw-btn hw-btn-micro" data-i18n="seal.step2_btn">检查代理/向导</button>
             </li>
 
             <li id="step-3" class="check-item">
@@ -994,6 +1028,7 @@
                   <p id="step-3-desc" class="check-desc">--</p>
                 </div>
               </div>
+              <button type="button" id="btn-step3-fix" class="hw-btn hw-btn-micro" data-i18n="seal.step3_btn">配置令牌</button>
             </li>
 
             <li id="step-4" class="check-item">
@@ -1011,7 +1046,10 @@
                   </label>
                 </div>
               </div>
-              <a id="link-step4-actions" class="hw-btn hw-btn-micro" target="_blank" rel="noopener noreferrer" data-i18n="seal.step4_btn">打开 Actions ↗</a>
+              <a id="link-step4-actions" class="hw-btn hw-btn-micro" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="seal.step4_btn">打开 Actions</span>
+                <span data-icon="external-link" data-icon-size="11"></span>
+              </a>
             </li>
           </ol>
 
@@ -1029,7 +1067,7 @@
       </div>
     </section>
 
-    <!-- ==================== 视图 4：隐私核验 ==================== -->
+    <!-- ==================== View 4: 7-Gate Zero-Leak Audit ==================== -->
     <section id="view-audit" class="view-section" role="tabpanel" aria-labelledby="nav-audit" hidden>
       <div class="view-stack">
         <article id="audit-hero-card" class="panel corner-ticks audit-hero">
@@ -1045,13 +1083,17 @@
             <span id="audit-ratio-badge" class="verdict-stamp mono tag-neutral">-- / 7</span>
             <span id="audit-encrypted-badge" class="tag tag-neutral mono">--</span>
             <span id="audit-hits-badge" class="tag tag-neutral mono">--</span>
+            <button type="button" id="btn-rerun-audit" class="hw-btn hw-btn-sm">
+              <span data-icon="refresh" data-icon-size="13"></span>
+              <span data-i18n="archive.btn_sync">立即更新快照</span>
+            </button>
           </div>
         </article>
 
-        <!-- 动态 7-Gate 零泄露矩阵 -->
+        <!-- Balanced 12-Col (3+4) 7-Gate Audit Matrix -->
         <section id="audit-gates-grid" class="gates-grid" aria-label="Zero-Leak Audit Gates"></section>
 
-        <!-- 扫描覆盖与归档指纹 -->
+        <!-- Coverage & Archive Fingerprint -->
         <article class="panel sec-card">
           <div class="sec-head">
             <div>
@@ -1088,14 +1130,39 @@
               <span class="mono sha-label">ARCHIVE SHA-256</span>
               <code id="audit-sha256" class="mono sha-full">--</code>
             </div>
-            <button type="button" id="btn-copy-sha" class="hw-btn hw-btn-sm" disabled data-i18n="audit.btn_copy_sha">复制 SHA-256</button>
+            <button type="button" id="btn-copy-sha" class="hw-btn hw-btn-sm" disabled>
+              <span data-icon="copy" data-icon-size="13"></span>
+              <span data-i18n="audit.btn_copy_sha">复制 SHA-256</span>
+            </button>
           </div>
         </article>
       </div>
     </section>
   </div>
 
-  <!-- ==================== 模态窗 1：4 步交互式配置向导 ==================== -->
+  <!-- ==================== Sticky Floating Command Save Bar ==================== -->
+  <div id="save-bar-dock" class="save-bar-dock" aria-live="polite">
+    <div id="save-bar" class="save-bar" role="region" aria-label="Unsaved Changes">
+      <div class="save-bar-status">
+        <span class="led led-warn led-pulse" aria-hidden="true"></span>
+        <span id="save-bar-title" class="save-bar-title" data-i18n="rules.dirty_notice">有未保存的配置更改</span>
+        <div id="save-bar-tags" class="save-bar-tags"></div>
+      </div>
+      <div class="save-bar-actions">
+        <button type="button" id="btn-reset-config" class="hw-btn hw-btn-sm">
+          <span data-icon="rotate-ccw" data-icon-size="13"></span>
+          <span data-i18n="rules.btn_reset">还原当前值</span>
+        </button>
+        <button type="button" id="btn-save-config" class="hw-btn hw-btn-primary hw-btn-sm">
+          <span data-icon="save" data-icon-size="13"></span>
+          <span data-i18n="rules.btn_save">保存并同步云端</span>
+          <kbd class="kbd-cap" data-i18n="savebar.shortcut_hint">Ctrl+S</kbd>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Modal 1: 4-Step Setup Wizard ==================== -->
   <div id="modal-wizard" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-wizard-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box modal-box-lg">
       <div class="modal-head">
@@ -1103,7 +1170,9 @@
           <div class="mono modal-code modal-code-neutral" data-i18n="wizard.code">SETUP WIZARD // 4-STEP INITIALIZATION</div>
           <h3 id="modal-wizard-title" class="modal-title" data-i18n="wizard.title">AstrBot Deadman 快速配置向导</h3>
         </div>
-        <button type="button" id="btn-close-wizard" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+        <button type="button" id="btn-close-wizard" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
       </div>
 
       <div class="wizard-stepper mono" role="tablist" aria-label="Wizard Steps">
@@ -1114,55 +1183,38 @@
       </div>
 
       <div class="modal-body wizard-body">
-        <!-- Step 1 -->
+        <!-- Step 1: Mounts Unified Scope Picker (compact 3-subtab mode!) -->
         <div id="wiz-pane-1" class="wiz-pane">
-          <p class="modal-lead" data-i18n="wizard.s1_lead">选择需要守护的数据目录，系统将以只读方式扫描群聊与第三方插件（不修改任何原文件）。</p>
-          <div class="preset-group mt-12" id="wiz-adapter-group" role="radiogroup">
-            <button type="button" class="hw-btn hw-btn-sm preset-btn wiz-adapter-btn is-selected" data-adapter="astrbot" data-i18n="rules.adapter_astrbot">AstrBot 机器人数据</button>
-            <button type="button" class="hw-btn hw-btn-sm preset-btn wiz-adapter-btn" data-adapter="folder" data-i18n="rules.adapter_folder">通用文件夹归档</button>
-          </div>
-          <div class="field-group mt-12">
-            <label class="field-label" for="wiz-source-path" id="wiz-source-label" data-i18n="rules.astrbot_data_dir">AstrBot 数据目录（data_dir）</label>
-            <div class="inline-add-row">
-              <input type="text" id="wiz-source-path" class="hw-input mono" data-i18n-placeholder="rules.astrbot_data_placeholder" spellcheck="false">
-              <button type="button" id="wiz-btn-discover" class="hw-btn hw-btn-sm" data-i18n="rules.btn_discover">自动发现与扫描</button>
-            </div>
-            <div id="wiz-candidates" class="candidate-bar is-hidden"></div>
-            <div id="wiz-discover-meta" class="discover-meta mono is-hidden"></div>
-          </div>
-          <div id="wiz-astrbot-scope" class="mt-12">
-            <div class="sub-block-title" data-i18n="rules.whitelist_title">白名单群聊</div>
-            <div id="wiz-groups-list" class="discovered-group-grid mt-8"></div>
-            <div class="sub-block-title mt-12" data-i18n="rules.plugins_title">第三方插件 4 档数据处置策略</div>
-            <div id="wiz-plugins-list" class="table-wrap panel-inset mt-8"></div>
-          </div>
+          <p class="modal-lead" data-i18n="wizard.s1_lead">选择需要守护的数据目录，系统将以只读方式扫描群聊、私聊与第三方插件（不修改任何原文件）。</p>
+          <div id="wiz-scope-mount" class="mt-12"></div>
         </div>
 
-        <!-- Step 2 -->
+        <!-- Step 2: Private Vault Repo & PAT -->
         <div id="wiz-pane-2" class="wiz-pane is-hidden">
           <p class="modal-lead" data-i18n="wizard.s2_lead">绑定你的专属 GitHub 私有仓库与窄权限令牌，一键推送心跳、巡检工作流与寄语模板。</p>
           <div class="field-group mt-12">
             <div class="label-with-link">
               <label class="field-label" for="wiz-repo-slug" data-i18n="wizard.s2_repo_label">GitHub 私有仓库（owner/repo）</label>
-              <a class="ext-link mono" href="https://github.com/new?visibility=private" target="_blank" rel="noopener noreferrer" data-i18n="wizard.s2_new_repo">新建 GitHub 私有仓 ↗</a>
+              <a class="ext-link mono" href="https://github.com/new?visibility=private" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="wizard.s2_new_repo">新建 GitHub 私有仓</span>
+                <span data-icon="external-link" data-icon-size="11"></span>
+              </a>
             </div>
             <input type="text" id="wiz-repo-slug" class="hw-input mono" placeholder="your-username/your-private-vault" spellcheck="false">
           </div>
           <div class="field-group mt-12">
             <label class="field-label" for="wiz-pat-input" data-i18n="wizard.s2_pat_label">Fine-Grained PAT（单仓权限）</label>
-            <input type="password" id="wiz-pat-input" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
+            <div class="hw-input-wrap">
+              <input type="password" id="wiz-pat-input" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
+              <button type="button" id="btn-toggle-wiz-pat-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+            </div>
           </div>
           <div class="field-group mt-12">
             <div class="label-with-link">
               <span class="field-label" data-i18n="rules.cloud_interval">云端 Actions 巡检间隔</span>
               <span id="wiz-minutes-readout" class="tag tag-ok mono">240 min/mo</span>
             </div>
-            <div id="wiz-interval-pills" class="preset-group">
-              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono" data-hours="1">1h · 720m/mo</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono is-selected" data-hours="3">3h · 240m/mo</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono" data-hours="6">6h · 120m/mo</button>
-              <button type="button" class="hw-btn hw-btn-xs preset-btn wiz-int-btn mono" data-hours="12">12h · 60m/mo</button>
-            </div>
+            <div id="wiz-interval-mount"></div>
           </div>
           <div class="field-group mt-12">
             <label class="field-label" for="wiz-message-input" data-i18n="wizard.s2_msg_label">初始封存寄语（可随时修改）</label>
@@ -1174,23 +1226,38 @@
           </div>
         </div>
 
-        <!-- Step 3 -->
+        <!-- Step 3: Live Dry-Run & 7-Gate Audit -->
         <div id="wiz-pane-3" class="wiz-pane is-hidden">
           <p class="modal-lead" data-i18n="wizard.s3_lead">立即生成第一份脱敏快照并运行 7 项零泄露核验，验证归档干净且可上传。</p>
           <div class="mt-12 wiz-action-row">
             <button type="button" id="wiz-btn-dryrun" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="wizard.s3_run_btn">生成首个快照并运行 7/7 核验</button>
             <span id="wiz-dryrun-badge" class="tag tag-neutral mono">--</span>
           </div>
-          <div id="wiz-log-output" class="log-terminal mono mt-12"></div>
+          <div id="wiz-pipeline" class="log-pipeline mono mt-12" aria-label="Dry Run Stages">
+            <span class="pipeline-step" data-stage="scan" data-i18n="log.stage.scan">1. 扫描发现</span>
+            <span class="pipeline-sep" aria-hidden="true">›</span>
+            <span class="pipeline-step" data-stage="pack" data-i18n="log.stage.pack">2. 脱敏打包</span>
+            <span class="pipeline-sep" aria-hidden="true">›</span>
+            <span class="pipeline-step" data-stage="audit" data-i18n="log.stage.audit">3. 7 项核验</span>
+            <span class="pipeline-sep" aria-hidden="true">›</span>
+            <span class="pipeline-step" data-stage="upload" data-i18n="log.stage.upload">4. 上传同步</span>
+          </div>
+          <div id="wiz-log-output" class="log-terminal mono"></div>
           <div id="wiz-audit-summary" class="panel-inset wiz-audit-summary is-hidden mt-12"></div>
         </div>
 
-        <!-- Step 4 -->
+        <!-- Step 4: Popup Rehearsal & Complete -->
         <div id="wiz-pane-4" class="wiz-pane is-hidden">
           <p class="modal-lead" data-i18n="wizard.s4_lead">演练到期弹窗与提醒通道。向导完成后系统仍默认保持「演练模式（DRILL）」，直到你手动掀盖上膛。</p>
           <div class="wiz-rehearse-grid mt-14">
-            <button type="button" id="wiz-btn-preview-popup" class="hw-btn hw-btn-sm" data-i18n="overview.btn_popup">预览确认窗</button>
-            <button type="button" id="wiz-btn-test-notify" class="hw-btn hw-btn-sm" data-i18n="archive.btn_test_notify">发测试提醒</button>
+            <button type="button" id="wiz-btn-preview-popup" class="hw-btn hw-btn-sm">
+              <span data-icon="bell" data-icon-size="14"></span>
+              <span data-i18n="overview.btn_popup">预览确认窗</span>
+            </button>
+            <button type="button" id="wiz-btn-test-notify" class="hw-btn hw-btn-sm">
+              <span data-icon="send" data-icon-size="14"></span>
+              <span data-i18n="archive.btn_test_notify">发测试提醒</span>
+            </button>
           </div>
           <div class="panel-inset modal-safe-box mt-14">
             <span class="led led-ok" aria-hidden="true"></span>
@@ -1200,16 +1267,22 @@
       </div>
 
       <div class="modal-foot wizard-foot">
-        <button type="button" id="wiz-btn-prev" class="hw-btn hw-btn-sm is-hidden" data-i18n="common.back">上一步</button>
+        <div class="wizard-foot-left">
+          <button type="button" id="wiz-btn-prev" class="hw-btn hw-btn-sm is-hidden" data-i18n="common.back">上一步</button>
+        </div>
         <div class="wizard-foot-right">
-          <button type="button" id="wiz-btn-next" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="common.next">下一步</button>
+          <button type="button" id="wiz-btn-save-only" class="hw-btn hw-btn-sm">
+            <span data-icon="save" data-icon-size="13"></span>
+            <span data-i18n="wizard.btn_save_only">仅保存</span>
+          </button>
+          <button type="button" id="wiz-btn-next" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="wizard.btn_save_next">保存并继续</button>
           <button type="button" id="wiz-btn-finish" class="hw-btn hw-btn-primary hw-btn-sm is-hidden" data-i18n="wizard.s4_finish">完成配置并进入主控台</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ==================== 模态窗 2：交互式 4 场景原理图 ==================== -->
+  <!-- ==================== Modal 2: Interactive 4-Scenario Architecture Diagram ==================== -->
   <div id="modal-arch" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-arch-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box modal-box-lg">
       <div class="modal-head">
@@ -1217,16 +1290,13 @@
           <div class="mono modal-code modal-code-neutral" data-i18n="arch.code">SYSTEM BLUEPRINT // INTERACTIVE</div>
           <h3 id="modal-arch-title" class="modal-title" data-i18n="arch.title">双保险死手开关工作原理图</h3>
         </div>
-        <button type="button" id="btn-close-arch" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+        <button type="button" id="btn-close-arch" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
       </div>
 
       <div class="modal-body">
-        <div id="arch-scenario-tabs" class="preset-group" role="tablist">
-          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn is-selected" data-scenario="daily" data-i18n="arch.sc_daily">1. 日常使用</button>
-          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn" data-scenario="idle" data-i18n="arch.sc_idle">2. 开机未操作</button>
-          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn" data-scenario="offline" data-i18n="arch.sc_offline">3. 电脑关机兜底</button>
-          <button type="button" class="hw-btn hw-btn-xs preset-btn arch-sc-btn" data-scenario="mobile" data-i18n="arch.sc_mobile">4. 手机远程控场</button>
-        </div>
+        <div id="arch-scenario-mount"></div>
 
         <div class="panel-inset arch-stage mt-12">
           <svg id="arch-svg" class="arch-svg" viewBox="0 0 820 310" role="img" aria-label="System Architecture Diagram">
@@ -1236,7 +1306,7 @@
               </marker>
             </defs>
 
-            <!-- Paths -->
+            <!-- Signal-Flow Edges -->
             <path id="arch-path-local-vault" class="arch-edge" d="M 252 88 L 293 88" marker-end="url(#arch-arrow)"/>
             <path id="arch-path-vault-release" class="arch-edge" d="M 527 88 L 568 88" marker-end="url(#arch-arrow)"/>
             <path id="arch-path-local-mobile" class="arch-edge" d="M 135 146 L 135 224 L 293 224" marker-end="url(#arch-arrow)"/>
@@ -1249,7 +1319,7 @@
               <rect x="20" y="32" width="230" height="112" rx="3"/>
               <text x="34" y="54" class="arch-node-code mono">01 // LOCAL HOST</text>
               <text id="arch-svg-local" x="34" y="78" class="arch-node-title">本机 / 服务器</text>
-              <text id="arch-svg-local-sub" x="34" y="102" class="arch-node-sub"><tspan x="34">键鼠 + 对话保活</tspan><tspan x="34" dy="15">7/7 隐私核验 · 5m 确认窗</tspan></text>
+              <text id="arch-svg-local-sub" x="34" y="102" class="arch-node-sub"></text>
             </g>
 
             <!-- Node 2: Private Vault -->
@@ -1257,7 +1327,7 @@
               <rect x="295" y="32" width="230" height="112" rx="3"/>
               <text x="309" y="54" class="arch-node-code mono">02 // PRIVATE VAULT</text>
               <text id="arch-svg-vault" x="309" y="78" class="arch-node-title">GitHub 私有保险库</text>
-              <text id="arch-svg-vault-sub" x="309" y="102" class="arch-node-sub"><tspan x="309">heartbeat.json · 45天防禁用</tspan><tspan x="309" dy="15">GitHub Actions 定时巡检</tspan></text>
+              <text id="arch-svg-vault-sub" x="309" y="102" class="arch-node-sub"></text>
             </g>
 
             <!-- Node 3: Public Release -->
@@ -1265,7 +1335,7 @@
               <rect x="570" y="32" width="230" height="112" rx="3"/>
               <text x="584" y="54" class="arch-node-code mono">03 // PUBLIC RELEASE</text>
               <text id="arch-svg-release" x="584" y="78" class="arch-node-title">最终公开与通知</text>
-              <text id="arch-svg-release-sub" x="584" y="102" class="arch-node-sub"><tspan x="584">Public Release 自动公开</tspan><tspan x="584" dy="15">亲友联络通知 · 恢复指南</tspan></text>
+              <text id="arch-svg-release-sub" x="584" y="102" class="arch-node-sub"></text>
             </g>
 
             <!-- Node 4: Mobile Remote -->
@@ -1273,7 +1343,7 @@
               <rect x="295" y="184" width="230" height="102" rx="3"/>
               <text x="309" y="206" class="arch-node-code mono">04 // REMOTE MOBILE</text>
               <text id="arch-svg-mobile" x="309" y="228" class="arch-node-title">手机远程控场</text>
-              <text id="arch-svg-mobile-sub" x="309" y="250" class="arch-node-sub"><tspan x="309">GitHub Mobile App 远程重置</tspan><tspan x="309" dy="15">10 平台 Webhook 实时预警</tspan></text>
+              <text id="arch-svg-mobile-sub" x="309" y="250" class="arch-node-sub"></text>
             </g>
           </svg>
         </div>
@@ -1290,7 +1360,7 @@
     </div>
   </div>
 
-  <!-- ==================== 模态窗 3：正式上膛确认窗 ==================== -->
+  <!-- ==================== Modal 3: Arming Confirmation ==================== -->
   <div id="modal-arm" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-arm-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box">
       <div class="modal-head">
@@ -1298,7 +1368,9 @@
           <div class="mono modal-code" data-i18n="modal.arm_code">ARMING SEQUENCE // CONFIRMATION</div>
           <h3 id="modal-arm-title" class="modal-title" data-i18n="modal.arm_title">正式上膛确认窗</h3>
         </div>
-        <button type="button" id="btn-close-arm-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+        <button type="button" id="btn-close-arm-modal" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
       </div>
 
       <div class="modal-body">
@@ -1306,7 +1378,7 @@
 
         <ul id="modal-arm-checks" class="modal-checks"></ul>
 
-        <!-- 诚实网络诊断框（502 / 不可达时显示，绝不误报缺 Secret） -->
+        <!-- Honest network diagnostic box -->
         <div id="modal-arm-network-error" class="panel-inset modal-danger-box is-hidden">
           <strong data-i18n="modal.arm_net_err">云端连通性异常（非缺失 Secret）：</strong>
           <p id="modal-arm-network-detail" class="mono"></p>
@@ -1315,9 +1387,9 @@
         <div id="modal-local-only-box" class="panel-inset modal-warn is-hidden">
           <div class="modal-warn-head">
             <p data-i18n="modal.arm_missing_secret">未检测到云端 DEADMAN_RELEASE_TOKEN Secret。若电脑长期关机，云端 Actions 无法自动公开仓库。</p>
-            <button type="button" id="btn-goto-pat-config" class="hw-btn hw-btn-xs modal-warn-cta" data-i18n="modal.arm_goto_pat">去配置云端令牌 →</button>
+            <button type="button" id="btn-goto-pat-config" class="hw-btn hw-btn-xs modal-warn-cta" data-i18n="modal.arm_goto_pat">去配置云端令牌</button>
           </div>
-          <label class="hw-check mt-8" for="chk-arm-local-only">
+          <label class="hw-check is-danger mt-8" for="chk-arm-local-only">
             <input type="checkbox" id="chk-arm-local-only">
             <span data-i18n="modal.arm_local_only">仅启用本机上膛（已知晓关机时云端不会自动公开）</span>
           </label>
@@ -1344,7 +1416,7 @@
     </div>
   </div>
 
-  <!-- ==================== 模态窗 4：解除触发锁定 ==================== -->
+  <!-- ==================== Modal 4: Unlock Post-Trigger Lock ==================== -->
   <div id="modal-unlock" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-unlock-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box modal-box-sm">
       <div class="modal-head">
@@ -1352,7 +1424,9 @@
           <div class="mono modal-code" data-i18n="modal.unlock_code">POST-TRIGGER LOCK // RECOVERY</div>
           <h3 id="modal-unlock-title" class="modal-title" data-i18n="modal.unlock_title">解除触发后只读锁定</h3>
         </div>
-        <button type="button" id="btn-close-unlock-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+        <button type="button" id="btn-close-unlock-modal" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
       </div>
       <div class="modal-body">
         <p class="modal-lead" data-i18n="modal.unlock_lead">仅在你已核查公开状态并确认需要重新接管监控时执行解锁。解锁后将自动退回演练模式（SAFE）。</p>
@@ -1371,23 +1445,24 @@
     </div>
   </div>
 
-  <!-- ==================== 模态窗 5：10 平台 Webhook / 亲友联络编辑 ==================== -->
+  <!-- ==================== Modal 5: 10-Platform Webhook / Contact Editor ==================== -->
   <div id="modal-webhook" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-webhook-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box">
       <div class="modal-head">
         <h3 id="modal-webhook-title" class="modal-title" data-i18n="modal.webhook_title_add">新增 Webhook 通道</h3>
-        <button type="button" id="btn-close-webhook-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+        <button type="button" id="btn-close-webhook-modal" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
       </div>
       <div class="modal-body">
-        <div class="form-grid-2">
-          <div class="field-group">
-            <label class="field-label" for="wh-provider" data-i18n="modal.webhook_provider">推送平台</label>
-            <select id="wh-provider" class="hw-select mono"></select>
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="wh-name" data-i18n="modal.webhook_name">通道名称</label>
-            <input type="text" id="wh-name" class="hw-input" data-i18n-placeholder="modal.webhook_name_placeholder" maxlength="60">
-          </div>
+        <div class="field-group">
+          <div class="field-label" data-i18n="modal.webhook_provider">推送平台</div>
+          <div id="wh-provider-grid" class="provider-grid" role="radiogroup" aria-label="Webhook Provider"></div>
+        </div>
+
+        <div class="field-group mt-12">
+          <label class="field-label" for="wh-name" data-i18n="modal.webhook_name">通道名称</label>
+          <input type="text" id="wh-name" class="hw-input" data-i18n-placeholder="modal.webhook_name_placeholder" maxlength="60">
         </div>
 
         <div class="field-group mt-12">
@@ -1403,7 +1478,10 @@
 
         <div id="wh-secret-wrap" class="field-group mt-12">
           <label class="field-label" for="wh-secret" data-i18n="modal.webhook_secret">加签密钥 / 令牌（选填）</label>
-          <input type="password" id="wh-secret" class="hw-input mono" autocomplete="new-password">
+          <div class="hw-input-wrap">
+            <input type="password" id="wh-secret" class="hw-input mono" autocomplete="new-password">
+            <button type="button" id="btn-toggle-wh-secret-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+          </div>
         </div>
 
         <label class="hw-check mt-12" for="wh-enabled">
@@ -1423,12 +1501,14 @@
     </div>
   </div>
 
-  <!-- ==================== 模态窗 6：通用确认窗 ==================== -->
+  <!-- ==================== Modal 6: Generic Confirmation ==================== -->
   <div id="modal-confirm" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-confirm-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box modal-box-sm">
       <div class="modal-head">
         <h3 id="modal-confirm-title" class="modal-title">Confirm</h3>
-        <button type="button" id="btn-close-confirm-modal" class="hw-btn hw-btn-micro" aria-label="Close">×</button>
+        <button type="button" id="btn-close-confirm-modal" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
       </div>
       <div class="modal-body">
         <p id="modal-confirm-desc" class="modal-lead"></p>
@@ -1440,7 +1520,7 @@
     </div>
   </div>
 
-  <!-- ==================== 模态窗 7：无头模式认证登录层 ==================== -->
+  <!-- ==================== Modal 7: Headless Auth Login Overlay ==================== -->
   <div id="modal-login" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-login-title" aria-hidden="true">
     <div class="panel corner-ticks modal-box modal-box-sm">
       <div class="modal-head">
@@ -1454,7 +1534,10 @@
           <p class="modal-lead" data-i18n="modal.login_lead">当前控制台运行在无头远程模式，请输入配置的访问口令以建立安全会话。</p>
           <div class="field-group mt-14">
             <label class="field-label" for="input-login-token" data-i18n="modal.login_label">控制台访问令牌 / 口令</label>
-            <input type="password" id="input-login-token" class="hw-input mono" data-i18n-placeholder="modal.login_placeholder" required>
+            <div class="hw-input-wrap">
+              <input type="password" id="input-login-token" class="hw-input mono" data-i18n-placeholder="modal.login_placeholder" required>
+              <button type="button" id="btn-toggle-login-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+            </div>
           </div>
           <div id="login-error-msg" class="validation-strip is-hidden mt-12" role="alert"></div>
         </div>
@@ -1465,7 +1548,7 @@
     </div>
   </div>
 
-  <!-- 仪器状态 Toast 容器 -->
+  <!-- Sonner-Style Hover-Fanning Toast Deck Host -->
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

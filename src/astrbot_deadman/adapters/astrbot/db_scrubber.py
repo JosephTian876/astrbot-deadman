@@ -46,35 +46,45 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
 from astrbot_deadman.adapters.astrbot.config_scrubber import (
     DEFAULT_OFFICIAL_API_HOSTS,
+    CompiledTextScrubber,
     scrub_known_indicators_in_text,
     scrub_os_home_paths,
     scrub_plugin_config,
-    scrub_text_value,
 )
 from astrbot_deadman.adapters.astrbot.plugin_rules.loader import (
     JsonTransformRule,
     PluginRule,
+    SqlitePrivateFilter,
     SqliteRule,
     match_rule_glob,
     normalize_plugin_key,
 )
 from astrbot_deadman.adapters.astrbot.umo import (
     PRIVATE_ONLY_PLATFORMS,
+    ParsedUmo,
     compute_anon_group_id,
     extract_group_id,
     extract_sender_id_from_umo,
     extract_webchat_cid,
     is_group_whitelisted,
     is_private_umo,
+    is_private_whitelisted,
     normalize_platform_type,
+    parse_or_synthesize_group_ref,
     parse_umo,
     rewrite_group_umo,
 )
-from astrbot_deadman.core.models import PluginPolicy, RedactionEntry
+from astrbot_deadman.core.models import (
+    PRIVATE_CHAT_POLICIES,
+    PluginPolicy,
+    PrivateChatPolicy,
+    RedactionEntry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,17 +99,28 @@ EXCLUDED_MAIN_DB_TABLES: FrozenSet[str] = frozenset(
     }
 )
 
-# Tables unconditionally cleared in main_db because they contain private/device/local state.
-ALWAYS_CLEARED_MAIN_DB_TABLES: FrozenSet[str] = frozenset(
+# Tables ALWAYS cleared in all private_chat_policy modes (credentials/local files/ephemeral UI).
+SECURITY_ALWAYS_CLEARED_MAIN_DB_TABLES: FrozenSet[str] = frozenset(
+    {
+        "api_keys",
+        "interactive_views",
+        "interactive_view_actions",
+        "attachments",
+    }
+)
+
+# Tables holding WebChat/ChatUI private thread & project metadata (policy-dependent).
+PRIVATE_MAIN_DB_TABLES: FrozenSet[str] = frozenset(
     {
         "webchat_threads",
         "chatui_projects",
         "session_project_relations",
-        "interactive_views",
-        "interactive_view_actions",
-        "attachments",
-        "api_keys",
     }
+)
+
+# Backward-compatible union alias (tables cleared under default strip_all).
+ALWAYS_CLEARED_MAIN_DB_TABLES: FrozenSet[str] = (
+    SECURITY_ALWAYS_CLEARED_MAIN_DB_TABLES | PRIVATE_MAIN_DB_TABLES
 )
 
 # Known AstrBot JSON and boolean columns for faithful JSON serialization across 4.28/4.30/4.31+.
@@ -131,15 +152,16 @@ KNOWN_BOOL_COLUMNS: FrozenSet[str] = frozenset(
 )
 
 # Secret preference key patterns dropped unconditionally from main DB preferences.
-_SENSITIVE_PREF_KEY_GLOBS: Tuple[str, ...] = (
+_SECURITY_PREF_KEY_GLOBS: Tuple[str, ...] = (
     "*token*",
     "*secret*",
     "*cookie*",
     "*sessdata*",
     "*password*",
     "*auth*",
-    "private_chat:*",
 )
+_PRIVATE_PREF_KEY_GLOBS: Tuple[str, ...] = ("private_chat:*",)
+_SENSITIVE_PREF_KEY_GLOBS: Tuple[str, ...] = _SECURITY_PREF_KEY_GLOBS + _PRIVATE_PREF_KEY_GLOBS
 
 # Runtime state / secrets / tests stripped from plugin CODE dirs (data/plugins/<name>/).
 _PLUGIN_CODE_SKIP_DIRS: FrozenSet[str] = frozenset(
@@ -553,6 +575,11 @@ class ScrubContext:
 
     owner_ids: Set[str] = field(default_factory=set)
     whitelist_groups: Set[str] = field(default_factory=set)
+    private_chat_policy: PrivateChatPolicy = "strip_all"
+    private_whitelist: Set[str] = field(default_factory=set)
+    retained_private_umos: Set[str] = field(default_factory=set)
+    retained_private_session_ids: Set[str] = field(default_factory=set)
+    retained_webchat_cids: Set[str] = field(default_factory=set)
     platform_types: Dict[str, str] = field(default_factory=dict)
     excluded_plugins: Set[str] = field(default_factory=set)
     custom_denylist: List[str] = field(default_factory=list)
@@ -570,6 +597,106 @@ class ScrubContext:
     private_only_session_ids: Set[str] = field(default_factory=set)
     webchat_cids: Set[str] = field(default_factory=set)
     redactions: List[RedactionEntry] = field(default_factory=list)
+    _scrub_cache_key: Optional[Tuple[Any, ...]] = field(default=None, init=False, repr=False)
+    _compiled_scrubber: Optional[CompiledTextScrubber] = field(
+        default=None, init=False, repr=False
+    )
+    _forbidden_cache_key: Optional[Tuple[Any, ...]] = field(default=None, init=False, repr=False)
+    _forbidden_cache_val: FrozenSet[str] = field(
+        default=frozenset(), init=False, repr=False
+    )
+
+    def invalidate_scrub_cache(self) -> None:
+        """Invalidate cached compiled scrubber & forbidden identity snapshot."""
+        self._scrub_cache_key = None
+        self._compiled_scrubber = None
+        self._forbidden_cache_key = None
+        self._forbidden_cache_val = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.private_chat_policy not in PRIVATE_CHAT_POLICIES:
+            raise ValueError(
+                f"private_chat_policy must be one of {PRIVATE_CHAT_POLICIES}, "
+                f"got {self.private_chat_policy!r}"
+            )
+        self.private_whitelist = {
+            str(x).strip() for x in self.private_whitelist if str(x).strip()
+        }
+        self.retained_private_umos = {
+            str(x).strip() for x in self.retained_private_umos if str(x).strip()
+        }
+        self.retained_private_session_ids = {
+            str(x).strip() for x in self.retained_private_session_ids if str(x).strip()
+        }
+        self.retained_webchat_cids = {
+            str(x).strip() for x in self.retained_webchat_cids if str(x).strip()
+        }
+        # Normalize any pre-seeded retained UMOs into session/webchat sets.
+        for umo in list(self.retained_private_umos):
+            self.register_retained_private_umo(umo)
+        if self.private_chat_policy == "whitelist_only":
+            self._seed_retained_from_whitelist()
+
+    def _seed_retained_from_whitelist(self) -> None:
+        """Seed retained private sets from ``private_whitelist`` for direct callers."""
+        for wl in self.private_whitelist:
+            parsed = parse_umo(wl)
+            if parsed is not None:
+                if is_private_umo(parsed, platform_types=self.platform_types):
+                    self.register_retained_private_umo(parsed)
+                continue
+            if wl.startswith("webchat!"):
+                self.retained_private_session_ids.add(wl)
+                self.retained_private_umos.add(f"webchat:FriendMessage:{wl}")
+                cid = extract_webchat_cid(wl)
+                if cid:
+                    self.register_retained_webchat_cid(cid)
+                continue
+            if ":" in wl and not wl.startswith("@"):
+                wl_pid, wl_rest = wl.split(":", 1)
+                wl_rest = wl_rest.strip()
+                if wl_rest:
+                    self.retained_private_session_ids.add(wl_rest)
+                    if wl_pid.strip().lower() == "webchat" or wl_rest.startswith("webchat!"):
+                        cid = extract_webchat_cid(wl_rest) or wl_rest
+                        self.register_retained_webchat_cid(cid)
+                continue
+            self.retained_private_session_ids.add(wl)
+            if wl in self.webchat_cids:
+                self.register_retained_webchat_cid(wl)
+
+    def register_retained_private_umo(self, raw_umo: Union[str, ParsedUmo]) -> None:
+        """Record a retained private UMO along with its session, sender, and WebChat CID."""
+        parsed = parse_umo(raw_umo)
+        if parsed is not None:
+            self.retained_private_umos.add(parsed.canonical)
+            self.retained_private_session_ids.add(parsed.session_id)
+            if parsed.is_webchat:
+                cid = extract_webchat_cid(parsed)
+                if cid:
+                    self.register_retained_webchat_cid(cid)
+            else:
+                sender = extract_sender_id_from_umo(parsed, platform_types=self.platform_types)
+                if sender:
+                    self.retained_private_session_ids.add(sender)
+            self.invalidate_scrub_cache()
+            return
+        if isinstance(raw_umo, str):
+            raw = raw_umo.strip()
+            if raw.startswith("webchat!"):
+                self.retained_private_session_ids.add(raw)
+                self.retained_private_umos.add(f"webchat:FriendMessage:{raw}")
+                cid = extract_webchat_cid(raw)
+                if cid:
+                    self.register_retained_webchat_cid(cid)
+                self.invalidate_scrub_cache()
+
+    def register_retained_webchat_cid(self, cid: str) -> None:
+        cleaned = str(cid or "").strip()
+        if cleaned:
+            self.retained_webchat_cids.add(cleaned)
+            self.retained_private_session_ids.add(cleaned)
+            self.invalidate_scrub_cache()
 
     def all_relay_hosts(self) -> Set[str]:
         return set(self.relay_hosts) | set(self.harvested_relay_hosts)
@@ -584,6 +711,136 @@ class ScrubContext:
             | set(self.private_only_session_ids)
             | set(self.webchat_cids)
         )
+
+    def forbidden_identities(self) -> Set[str]:
+        """Return private/owner chat identities that MUST be scrubbed under current policy.
+
+        - ``strip_all``: ``owner_ids | private_only_session_ids | webchat_cids`` (100% strict)
+        - ``whitelist_only``: subtracts retained private session IDs & retained WebChat CIDs
+          (keeps whitelisted owner's DM chat ID in DM rows while ``admins_id`` stays reset!)
+        - ``keep_all``: empty set for private chat identities (credentials/paths/denylist stay
+          100% strict!)
+        """
+        if self.private_chat_policy == "keep_all":
+            return set()
+        raw_all = self.all_private_identities()
+        if self.private_chat_policy == "strip_all":
+            return raw_all
+        return raw_all - self.retained_private_session_ids - self.retained_webchat_cids
+
+    def has_retained_webchat(self) -> bool:
+        if self.private_chat_policy == "strip_all":
+            return False
+        if self.private_chat_policy == "keep_all":
+            return True
+        if self.retained_webchat_cids:
+            return True
+        for item in (*self.retained_private_umos, *self.private_whitelist):
+            parsed = parse_umo(item)
+            if parsed is not None and parsed.is_webchat:
+                return True
+            if item.lower().startswith(("webchat:", "webchat!")):
+                return True
+        return False
+
+    def should_retain_private_umo(self, raw_umo: Union[str, ParsedUmo]) -> bool:
+        """Return True iff ``raw_umo`` is a private/WebChat UMO retained under current policy."""
+        if self.private_chat_policy == "strip_all":
+            return False
+        parsed = parse_umo(raw_umo)
+        if parsed is not None:
+            if not is_private_umo(parsed, platform_types=self.platform_types):
+                return False
+            if self.private_chat_policy == "keep_all":
+                return True
+            if parsed.canonical in self.retained_private_umos:
+                return True
+            if self.private_whitelist and is_private_whitelisted(
+                parsed,
+                self.private_whitelist,
+                platform_types=self.platform_types,
+            ):
+                return True
+            if self.retained_private_umos and is_private_whitelisted(
+                parsed,
+                self.retained_private_umos,
+                platform_types=self.platform_types,
+            ):
+                return True
+            if parsed.is_webchat:
+                cid = extract_webchat_cid(parsed)
+                if cid and cid in self.retained_webchat_cids:
+                    return True
+            return False
+        if isinstance(raw_umo, str):
+            raw = raw_umo.strip()
+            if raw.startswith("webchat!"):
+                if self.private_chat_policy == "keep_all":
+                    return True
+                cid = extract_webchat_cid(raw)
+                if (
+                    raw in self.retained_private_session_ids
+                    or (cid and cid in self.retained_webchat_cids)
+                    or is_private_whitelisted(
+                        raw,
+                        self.private_whitelist,
+                        platform_id="webchat",
+                        platform_types=self.platform_types,
+                    )
+                ):
+                    return True
+        return False
+
+    def should_retain_private_session(
+        self,
+        session_id: str,
+        *,
+        platform_id: str = "",
+    ) -> bool:
+        """Return True iff a bare/compound private ``session_id`` is retained under policy."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        if self.private_chat_policy == "strip_all":
+            return False
+        if self.private_chat_policy == "keep_all":
+            return True
+        if parse_umo(sid) is not None:
+            return self.should_retain_private_umo(sid)
+        pid = str(platform_id or "").strip()
+        if self.private_whitelist and is_private_whitelisted(
+            sid,
+            self.private_whitelist,
+            platform_id=pid,
+            platform_types=self.platform_types,
+        ):
+            return True
+        if self.retained_private_umos and is_private_whitelisted(
+            sid,
+            self.retained_private_umos,
+            platform_id=pid,
+            platform_types=self.platform_types,
+        ):
+            return True
+        if pid.lower() == "webchat" or sid.startswith("webchat!"):
+            cid = extract_webchat_cid(sid) or sid
+            if cid in self.retained_webchat_cids:
+                return True
+        if not pid and (
+            sid in self.retained_private_session_ids or sid in self.retained_webchat_cids
+        ):
+            return True
+        return False
+
+    def should_retain_webchat_cid(self, cid_or_session: str) -> bool:
+        raw = str(cid_or_session or "").strip()
+        if not raw:
+            return False
+        if self.private_chat_policy == "strip_all":
+            return False
+        if self.private_chat_policy == "keep_all":
+            return True
+        return self.should_retain_private_session(raw, platform_id="webchat")
 
     def resolve_group_id(self, raw_group_id: str, platform_id: str = "") -> str:
         """Return ``raw_group_id`` if whitelisted, else deterministic anonymized group ID.
@@ -604,7 +861,7 @@ class ScrubContext:
         return mapped
 
     def sanitize_group_umo(self, raw_umo: str) -> Optional[str]:
-        """Sanitize a UMO: returns None if private/owner-only, else canonical/anonymized UMO."""
+        """Sanitize a group UMO: always returns None for private/owner-only UMOs."""
         parsed = parse_umo(raw_umo)
         if parsed is None:
             return None
@@ -616,15 +873,91 @@ class ScrubContext:
         target_gid = self.resolve_group_id(gid, platform_id=parsed.platform_id)
         return rewrite_group_umo(parsed, target_gid)
 
-    def scrub_str(self, value: str) -> str:
-        scrubbed, _reasons = scrub_text_value(
-            value,
-            owner_ids=self.all_private_identities(),
+    def sanitize_umo(self, raw_umo: str) -> Optional[str]:
+        """Unified policy-aware UMO router for both group and private/WebChat UMOs."""
+        parsed = parse_umo(raw_umo)
+        if parsed is None:
+            return None
+        if is_private_umo(parsed, platform_types=self.platform_types):
+            if self.should_retain_private_umo(parsed):
+                self.register_retained_private_umo(parsed)
+                return parsed.canonical
+            return None
+        gid = extract_group_id(parsed, self.owner_ids, platform_types=self.platform_types)
+        if gid is None:
+            return None
+        target_gid = self.resolve_group_id(gid, platform_id=parsed.platform_id)
+        return rewrite_group_umo(parsed, target_gid)
+
+    def _forbidden_identities_frozen(self) -> FrozenSet[str]:
+        """Return a cached immutable snapshot of forbidden chat identities."""
+        key = (
+            self.private_chat_policy,
+            len(self.owner_ids),
+            len(self.private_only_session_ids),
+            len(self.webchat_cids),
+            len(self.retained_private_session_ids),
+            len(self.retained_webchat_cids),
+        )
+        if self._forbidden_cache_key == key:
+            return self._forbidden_cache_val
+        if self.private_chat_policy == "keep_all":
+            val: FrozenSet[str] = frozenset()
+        elif self.private_chat_policy == "strip_all":
+            val = frozenset(self.owner_ids) | self.private_only_session_ids | self.webchat_cids
+        else:
+            val = (
+                (frozenset(self.owner_ids) | self.private_only_session_ids | self.webchat_cids)
+                - self.retained_private_session_ids
+                - self.retained_webchat_cids
+            )
+        self._forbidden_cache_key = key
+        self._forbidden_cache_val = val
+        return val
+
+    def _get_compiled_scrubber(self) -> CompiledTextScrubber:
+        """Return cached ``CompiledTextScrubber``, rebuilding automatically if state grew."""
+        key = (
+            self.private_chat_policy,
+            len(self.owner_ids),
+            len(self.private_only_session_ids),
+            len(self.webchat_cids),
+            len(self.retained_private_umos),
+            len(self.retained_private_session_ids),
+            len(self.retained_webchat_cids),
+            len(self.private_whitelist),
+            len(self.harvested_secrets),
+            len(self.relay_hosts),
+            len(self.harvested_relay_hosts),
+            len(self.os_usernames),
+            len(self.harvested_os_usernames),
+            len(self.custom_denylist),
+            len(self.platform_types),
+        )
+        if self._compiled_scrubber is not None and self._scrub_cache_key == key:
+            return self._compiled_scrubber
+        scrubber = CompiledTextScrubber(
+            owner_ids=self._forbidden_identities_frozen(),
             custom_denylist=self.custom_denylist,
             harvested_secrets=self.harvested_secrets,
             relay_hosts=self.all_relay_hosts(),
             os_usernames=self.os_usernames,
-            harvested_os_usernames=self.harvested_os_usernames,
+            private_chat_policy=self.private_chat_policy,
+            retained_private_umos=self.retained_private_umos,
+            private_whitelist=self.private_whitelist,
+            platform_types=self.platform_types,
+        )
+        self._scrub_cache_key = key
+        self._compiled_scrubber = scrubber
+        return scrubber
+
+    def scrub_str(self, value: str) -> str:
+        if not value:
+            return value
+        scrubbed, _reasons = self._get_compiled_scrubber().scrub(
+            value,
+            harvested_secrets_sink=self.harvested_secrets,
+            harvested_os_usernames_sink=self.harvested_os_usernames,
         )
         return scrubbed
 
@@ -634,22 +967,28 @@ class ScrubContext:
         if isinstance(value, list):
             return [self.scrub_json_value(item) for item in value]
         if isinstance(value, dict):
-            private_ids = self.all_private_identities()
+            forbidden_ids = self._forbidden_identities_frozen()
             out: Dict[str, Any] = {}
             for k, v in value.items():
                 k_str = str(k)
-                if k_str in private_ids:
+                if k_str in forbidden_ids:
                     continue
-                if parse_umo(k_str) is not None and is_private_umo(
-                    k_str, platform_types=self.platform_types
+                parsed_k = parse_umo(k_str)
+                if parsed_k is not None and is_private_umo(
+                    parsed_k, platform_types=self.platform_types
                 ):
+                    if not self.should_retain_private_umo(parsed_k):
+                        continue
+                elif k_str.startswith("webchat!") and not self.should_retain_private_umo(k_str):
                     continue
                 out[self.scrub_str(k_str)] = self.scrub_json_value(v)
             return out
         return value
 
     def all_preference_drop_globs(self) -> List[str]:
-        patterns = list(_SENSITIVE_PREF_KEY_GLOBS)
+        patterns = list(_SECURITY_PREF_KEY_GLOBS)
+        if self.private_chat_policy == "strip_all":
+            patterns.extend(_PRIVATE_PREF_KEY_GLOBS)
         for rule in self.plugin_rules.values():
             patterns.extend(rule.main_db_preferences_drop_keys)
         return patterns
@@ -845,35 +1184,26 @@ def scrub_main_db(
             known_group_pairs: Set[Tuple[str, str]] = set()
             dropped_private_umos: Set[str] = set()
 
-            for row in raw_tables.get("platform_sessions", []):
-                pid = str(row.get("platform_id") or "").strip()
-                sid = str(row.get("session_id") or "").strip()
-                is_grp = int(row.get("is_group") or 0)
-                if sid:
-                    if pid.lower() == "webchat":
-                        private_webchat_cids.add(sid)
-                        private_session_ids.add(sid)
-                    elif is_grp == 0:
-                        private_session_ids.add(sid)
-
-            for row in raw_tables.get("webchat_threads", []):
-                for col in ("thread_id", "parent_session_id"):
-                    val = str(row.get(col) or "").strip()
-                    if val:
-                        private_webchat_cids.add(val)
-                        private_session_ids.add(val)
-
             def _classify_umo_metadata(raw_umo: str) -> None:
-                parsed = parse_umo(raw_umo)
+                cleaned = raw_umo.strip()
+                if not cleaned:
+                    return
+                parsed = parse_umo(cleaned)
                 if parsed is None:
-                    if raw_umo.strip().startswith("webchat!"):
-                        dropped_private_umos.add(raw_umo.strip())
-                        cid = extract_webchat_cid(raw_umo)
-                        if cid:
-                            private_webchat_cids.add(cid)
-                            private_session_ids.add(cid)
+                    if cleaned.startswith("webchat!"):
+                        cid = extract_webchat_cid(cleaned)
+                        if ctx.should_retain_private_umo(cleaned):
+                            ctx.register_retained_private_umo(cleaned)
+                        else:
+                            dropped_private_umos.add(cleaned)
+                            if cid:
+                                private_webchat_cids.add(cid)
+                                private_session_ids.add(cid)
                     return
                 if is_private_umo(parsed, platform_types=ctx.platform_types):
+                    if ctx.should_retain_private_umo(parsed):
+                        ctx.register_retained_private_umo(parsed)
+                        return
                     dropped_private_umos.add(parsed.canonical)
                     private_session_ids.add(parsed.session_id)
                     if parsed.is_webchat:
@@ -900,6 +1230,47 @@ def scrub_main_db(
                     sid = str(row.get("scope_id") or "").strip()
                     if sid:
                         _classify_umo_metadata(sid)
+
+            for tbl_name in ("platform_message_history", "conversations"):
+                for row in raw_tables.get(tbl_name, []):
+                    uid = str(row.get("user_id") or "").strip()
+                    if uid and (":" in uid or uid.startswith("webchat!")):
+                        if uid.startswith("webchat!") or parse_umo(uid) is not None:
+                            _classify_umo_metadata(uid)
+
+            for row in raw_tables.get("platform_sessions", []):
+                pid = str(row.get("platform_id") or "").strip()
+                sid = str(row.get("session_id") or "").strip()
+                is_grp = int(row.get("is_group") or 0)
+                if not sid:
+                    continue
+                if pid.lower() == "webchat":
+                    if ctx.should_retain_webchat_cid(sid):
+                        ctx.register_retained_webchat_cid(extract_webchat_cid(sid) or sid)
+                    else:
+                        private_webchat_cids.add(sid)
+                        private_session_ids.add(sid)
+                elif is_grp == 0:
+                    if ctx.should_retain_private_session(sid, platform_id=pid):
+                        ctx.retained_private_session_ids.add(sid)
+                    else:
+                        private_session_ids.add(sid)
+
+            for row in raw_tables.get("webchat_threads", []):
+                thr_id = str(row.get("thread_id") or "").strip()
+                parent_sid = str(row.get("parent_session_id") or "").strip()
+                is_retained_thread = (
+                    (thr_id and ctx.should_retain_webchat_cid(thr_id))
+                    or (parent_sid and ctx.should_retain_webchat_cid(parent_sid))
+                )
+                for val in (thr_id, parent_sid):
+                    if not val:
+                        continue
+                    if is_retained_thread:
+                        ctx.register_retained_webchat_cid(extract_webchat_cid(val) or val)
+                    else:
+                        private_webchat_cids.add(val)
+                        private_session_ids.add(val)
 
             # Separate regular group members in whitelisted groups from private-only DM users.
             whitelisted_group_members: Set[str] = set()
@@ -932,21 +1303,26 @@ def scrub_main_db(
                     if emb and emb not in ctx.owner_ids:
                         whitelisted_group_members.add(emb)
 
+            # Use parse_or_synthesize_group_ref so AstrBot 4.30+ full-UMO PMH rows
+            # properly enroll group members instead of double-wrapping UMOs.
             for row in raw_tables.get("platform_message_history", []):
                 pid = str(row.get("platform_id") or "").strip()
                 uid = str(row.get("user_id") or "").strip()
                 sid = str(row.get("sender_id") or "").strip()
-                if not pid or not uid or not sid or sid in ctx.owner_ids:
+                if not uid or not sid or sid in ctx.owner_ids:
                     continue
-                gid = extract_group_id(
-                    f"{pid}:GroupMessage:{uid}",
-                    ctx.owner_ids,
-                    platform_types=ctx.platform_types,
+                group_ref = parse_or_synthesize_group_ref(
+                    pid,
+                    uid,
+                    ctx.platform_types,
+                    owner_ids=ctx.owner_ids,
                 )
+                if group_ref is None:
+                    continue
+                ref_pid, gid = group_ref
                 if (
-                    gid
-                    and (pid, gid) in known_group_pairs
-                    and is_group_whitelisted(gid, ctx.whitelist_groups, platform_id=pid)
+                    (ref_pid, gid) in known_group_pairs
+                    and is_group_whitelisted(gid, ctx.whitelist_groups, platform_id=ref_pid)
                 ):
                     whitelisted_group_members.add(sid)
 
@@ -963,16 +1339,29 @@ def scrub_main_db(
                 }
                 | (set(ctx.private_only_session_ids) - whitelisted_group_members)
             )
-            # Ensure ctx.scrub_str / scrub_json_value also scrub discovered webchat CIDs
-            # and private-only DM session IDs across conversation_events & main_db tables.
+            # Ensure ctx.scrub_str / scrub_json_value also scrub discovered non-retained
+            # webchat CIDs and private-only DM session IDs across conversation_events & main_db.
             ctx.webchat_cids.update(private_webchat_cids)
             ctx.private_only_session_ids.update(private_only_session_ids)
+
+            # Pre-compute kept WebChat project IDs before Pass 2 (table order is alphabetical).
+            kept_webchat_project_ids: Set[str] = set()
+            if ctx.has_retained_webchat():
+                for rel_row in raw_tables.get("session_project_relations", []):
+                    rel_sid = str(rel_row.get("session_id") or "").strip()
+                    rel_pid = str(rel_row.get("project_id") or "").strip()
+                    if rel_pid and (
+                        ctx.private_chat_policy == "keep_all"
+                        or ctx.should_retain_webchat_cid(rel_sid)
+                    ):
+                        kept_webchat_project_ids.add(rel_pid)
 
             # Pass 2: Scrub each table cleanly.
             scrubbed_tables: Dict[str, List[Dict[str, Any]]] = {}
             stats: Dict[str, Dict[str, int]] = {}
             excluded_plugin_norms = {normalize_plugin_key(p) for p in ctx.excluded_plugins}
             pref_drop_globs = ctx.all_preference_drop_globs()
+            forbidden_ids = ctx.forbidden_identities()
 
             # 2a. conversations_v3 & conversation_events (handled together for cascade + invariants)
             kept_conv_refs: Set[Any] = set()
@@ -981,7 +1370,7 @@ def scrub_main_db(
                 kept_convs: List[Dict[str, Any]] = []
                 for row in raw_tables["conversations_v3"]:
                     raw_umo = str(row.get("umo") or "").strip()
-                    new_umo = ctx.sanitize_group_umo(raw_umo)
+                    new_umo = ctx.sanitize_umo(raw_umo)
                     if new_umo is None:
                         if raw_umo:
                             dropped_private_umos.add(raw_umo)
@@ -989,18 +1378,21 @@ def scrub_main_db(
                     new_row = copy.deepcopy(row)
                     new_row["umo"] = new_umo
                     if isinstance(new_row.get("title"), str):
-                        parsed_new = parse_umo(new_umo)
-                        gid = extract_group_id(
-                            raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
-                        )
-                        if gid and is_group_whitelisted(
-                            gid,
-                            ctx.whitelist_groups,
-                            platform_id=parsed_new.platform_id if parsed_new else "",
-                        ):
+                        if is_private_umo(raw_umo, platform_types=ctx.platform_types):
                             new_row["title"] = ctx.scrub_str(new_row["title"])
                         else:
-                            new_row["title"] = f"Group {ctx.resolve_group_id(gid or 'unknown')}"
+                            parsed_new = parse_umo(new_umo)
+                            gid = extract_group_id(
+                                raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
+                            )
+                            if gid and is_group_whitelisted(
+                                gid,
+                                ctx.whitelist_groups,
+                                platform_id=parsed_new.platform_id if parsed_new else "",
+                            ):
+                                new_row["title"] = ctx.scrub_str(new_row["title"])
+                            else:
+                                new_row["title"] = f"Group {ctx.resolve_group_id(gid or 'unknown')}"
                     kept_convs.append(new_row)
                     if new_row.get("id") is not None:
                         kept_conv_refs.add(new_row["id"])
@@ -1039,33 +1431,100 @@ def scrub_main_db(
                     continue
                 rows = raw_tables[tbl]
 
-                if tbl in ALWAYS_CLEARED_MAIN_DB_TABLES:
+                if tbl in SECURITY_ALWAYS_CLEARED_MAIN_DB_TABLES:
                     scrubbed_tables[tbl] = []
+                    continue
+
+                if tbl in PRIVATE_MAIN_DB_TABLES:
+                    if not ctx.has_retained_webchat():
+                        scrubbed_tables[tbl] = []
+                        continue
+                    out_rows: List[Dict[str, Any]] = []
+                    if tbl == "webchat_threads":
+                        for row in rows:
+                            thr_id = str(row.get("thread_id") or "").strip()
+                            parent_sid = str(row.get("parent_session_id") or "").strip()
+                            if ctx.private_chat_policy != "keep_all" and not (
+                                ctx.should_retain_webchat_cid(thr_id)
+                                or ctx.should_retain_webchat_cid(parent_sid)
+                            ):
+                                continue
+                            new_row = copy.deepcopy(row)
+                            if "creator" in new_row:
+                                new_row["creator"] = ""
+                            for col, val in list(new_row.items()):
+                                if col in ("thread_id", "parent_session_id", "creator"):
+                                    continue
+                                if isinstance(val, str):
+                                    new_row[col] = ctx.scrub_str(val)
+                                elif isinstance(val, (dict, list)):
+                                    new_row[col] = ctx.scrub_json_value(val)
+                            out_rows.append(new_row)
+                    elif tbl == "session_project_relations":
+                        for row in rows:
+                            rel_sid = str(row.get("session_id") or "").strip()
+                            if (
+                                ctx.private_chat_policy != "keep_all"
+                                and not ctx.should_retain_webchat_cid(rel_sid)
+                            ):
+                                continue
+                            new_row = copy.deepcopy(row)
+                            for col, val in list(new_row.items()):
+                                if col in ("session_id", "project_id"):
+                                    continue
+                                if isinstance(val, str):
+                                    new_row[col] = ctx.scrub_str(val)
+                                elif isinstance(val, (dict, list)):
+                                    new_row[col] = ctx.scrub_json_value(val)
+                            out_rows.append(new_row)
+                    elif tbl == "chatui_projects":
+                        for row in rows:
+                            proj_id = str(row.get("project_id") or "").strip()
+                            if (
+                                ctx.private_chat_policy != "keep_all"
+                                and proj_id not in kept_webchat_project_ids
+                            ):
+                                continue
+                            new_row = copy.deepcopy(row)
+                            if "creator" in new_row:
+                                new_row["creator"] = ""
+                            if "workspace_path" in new_row:
+                                new_row["workspace_path"] = ""
+                            for col, val in list(new_row.items()):
+                                if col in ("project_id", "creator", "workspace_path"):
+                                    continue
+                                if isinstance(val, str):
+                                    new_row[col] = ctx.scrub_str(val)
+                                elif isinstance(val, (dict, list)):
+                                    new_row[col] = ctx.scrub_json_value(val)
+                            out_rows.append(new_row)
+                    scrubbed_tables[tbl] = out_rows
                     continue
 
                 if tbl == "conversations":
                     # Legacy AstrBot 4.28 V2 conversations table.
-                    out_rows: List[Dict[str, Any]] = []
+                    out_rows = []
                     for row in rows:
                         pid = str(row.get("platform_id") or "").strip()
                         uid = str(row.get("user_id") or "").strip()
                         ptype = normalize_platform_type(ctx.platform_types.get(pid) or pid)
-                        if (
+                        new_row = copy.deepcopy(row)
+                        if ":" in uid and parse_umo(uid) is not None:
+                            new_umo = ctx.sanitize_umo(uid)
+                            if new_umo is None:
+                                continue
+                            new_row["user_id"] = new_umo
+                        elif (
                             ptype in PRIVATE_ONLY_PLATFORMS
                             or uid.startswith("webchat!")
                             or uid in private_webchat_cids
                             or uid in ctx.owner_ids
+                            or (uid in private_session_ids and (pid, uid) not in known_group_pairs)
                         ):
-                            continue
-                        new_row = copy.deepcopy(row)
-                        if ":" in uid:
-                            new_umo = ctx.sanitize_group_umo(uid)
-                            if new_umo is None:
+                            if not ctx.should_retain_private_session(uid, platform_id=pid):
                                 continue
-                            new_row["user_id"] = new_umo
+                            new_row["user_id"] = uid
                         else:
-                            if uid in private_session_ids and (pid, uid) not in known_group_pairs:
-                                continue
                             new_row["user_id"] = ctx.resolve_group_id(uid, platform_id=pid)
                         if new_row.get("content") is not None:
                             new_row["content"] = ctx.scrub_json_value(new_row["content"])
@@ -1083,73 +1542,61 @@ def scrub_main_db(
                         sid = str(row.get("sender_id") or "").strip()
                         ptype = normalize_platform_type(ctx.platform_types.get(pid) or pid)
 
-                        # Strip ALL WebChat, private-only platforms, owner DMs, and private chats.
-                        if (
+                        if ":" in uid and parse_umo(uid) is not None:
+                            new_umo = ctx.sanitize_umo(uid)
+                            if new_umo is None:
+                                continue
+                            new_uid = new_umo
+                        elif (
                             ptype in PRIVATE_ONLY_PLATFORMS
                             or uid.startswith("webchat!")
                             or uid in private_webchat_cids
                             or uid in ctx.owner_ids
                         ):
-                            continue
-
-                        # Handle UMO-like user_id or compound group user_id.
-                        is_wl_group = False
-                        if ":" in uid and parse_umo(uid) is not None:
-                            new_umo = ctx.sanitize_group_umo(uid)
-                            if new_umo is None:
+                            if not ctx.should_retain_private_session(uid, platform_id=pid):
                                 continue
-                            parsed_u = parse_umo(uid)
-                            gid_u = extract_group_id(
-                                uid, ctx.owner_ids, platform_types=ctx.platform_types
-                            )
-                            is_wl_group = bool(
-                                gid_u
-                                and is_group_whitelisted(
-                                    gid_u,
-                                    ctx.whitelist_groups,
-                                    platform_id=parsed_u.platform_id if parsed_u else pid,
-                                )
-                            )
-                            new_uid = new_umo
+                            new_uid = uid
                         else:
                             canonical_gid = extract_group_id(
                                 f"{pid}:GroupMessage:{uid}",
                                 ctx.owner_ids,
                                 platform_types=ctx.platform_types,
                             )
-                            if canonical_gid is None:
-                                continue
-                            is_known_group = (pid, canonical_gid) in known_group_pairs
-                            if not is_known_group and (
-                                uid in private_session_ids
-                                or (sid and sid == uid)
-                            ):
-                                continue
-                            is_wl_group = is_group_whitelisted(
-                                canonical_gid, ctx.whitelist_groups, platform_id=pid
+                            is_known_group = (
+                                canonical_gid is not None
+                                and (pid, canonical_gid) in known_group_pairs
                             )
-                            mapped_gid = ctx.resolve_group_id(canonical_gid, platform_id=pid)
-                            if uid.startswith("room%"):
-                                new_uid = f"room%{mapped_gid}"
-                            elif "#" in uid:
-                                _, thread_id = uid.split("#", 1)
-                                new_uid = f"{mapped_gid}#{thread_id}"
+                            if canonical_gid is None or (
+                                not is_known_group
+                                and (uid in private_session_ids or (sid and sid == uid))
+                            ):
+                                if not ctx.should_retain_private_session(uid, platform_id=pid):
+                                    continue
+                                new_uid = uid
                             else:
-                                new_uid = mapped_gid
+                                mapped_gid = ctx.resolve_group_id(canonical_gid, platform_id=pid)
+                                if uid.startswith("room%"):
+                                    new_uid = f"room%{mapped_gid}"
+                                elif "#" in uid:
+                                    _, thread_id = uid.split("#", 1)
+                                    new_uid = f"{mapped_gid}#{thread_id}"
+                                else:
+                                    new_uid = mapped_gid
 
                         new_row = copy.deepcopy(row)
                         new_row["user_id"] = new_uid
-                        if sid and sid in ctx.owner_ids:
-                            new_row["sender_id"] = "<OWNER>"
-                        elif sid and not is_wl_group and sid in private_only_session_ids:
-                            new_row["sender_id"] = "<REDACTED_USER>"
+                        if sid and sid in forbidden_ids:
+                            if sid in ctx.owner_ids:
+                                new_row["sender_id"] = "<OWNER>"
+                            else:
+                                new_row["sender_id"] = "<REDACTED_USER>"
                         elif sid:
                             new_row["sender_id"] = ctx.scrub_str(sid)
                         if isinstance(new_row.get("sender_name"), str):
-                            if sid and sid in ctx.owner_ids:
-                                new_row["sender_name"] = "Owner"
-                            elif sid and not is_wl_group and sid in private_only_session_ids:
-                                new_row["sender_name"] = "Member"
+                            if sid and sid in forbidden_ids:
+                                new_row["sender_name"] = (
+                                    "Owner" if sid in ctx.owner_ids else "Member"
+                                )
                             else:
                                 new_row["sender_name"] = ctx.scrub_str(new_row["sender_name"])
                         if new_row.get("content") is not None:
@@ -1162,11 +1609,18 @@ def scrub_main_db(
                     out_rows = []
                     for row in rows:
                         pid = str(row.get("platform_id") or "").strip()
+                        sid = str(row.get("session_id") or "").strip()
                         is_grp = int(row.get("is_group") or 0)
                         if pid.lower() == "webchat" or is_grp == 0:
+                            if not ctx.should_retain_private_session(sid, platform_id=pid):
+                                continue
+                            new_row = copy.deepcopy(row)
+                            new_row["creator"] = ""
+                            if isinstance(new_row.get("display_name"), str):
+                                new_row["display_name"] = ctx.scrub_str(new_row["display_name"])
+                            out_rows.append(new_row)
                             continue
                         new_row = copy.deepcopy(row)
-                        sid = str(new_row.get("session_id") or "").strip()
                         mapped = ctx.resolve_group_id(sid, platform_id=pid)
                         new_row["session_id"] = mapped
                         new_row["creator"] = ""
@@ -1189,7 +1643,7 @@ def scrub_main_db(
                             res = scrub_plugin_config(
                                 new_row["config"],
                                 file_path="databases/main_db.json:agent_configs",
-                                owner_ids=ctx.owner_ids,
+                                owner_ids=ctx.forbidden_identities(),
                                 whitelist_groups=ctx.whitelist_groups,
                                 platform_types=ctx.platform_types,
                                 extra_official_api_hosts=ctx.extra_official_api_hosts,
@@ -1197,6 +1651,9 @@ def scrub_main_db(
                                 known_secrets=ctx.harvested_secrets,
                                 known_relay_hosts=ctx.all_relay_hosts(),
                                 salt=ctx.salt,
+                                private_chat_policy=ctx.private_chat_policy,
+                                private_whitelist=ctx.private_whitelist,
+                                retained_private_umos=ctx.retained_private_umos,
                             )
                             new_row["config"] = res.data
                             ctx.redactions.extend(res.redactions)
@@ -1227,21 +1684,21 @@ def scrub_main_db(
 
                         new_scope_id = scope_id
                         if scope in ("umo", "umop"):
-                            # Drop private UMOs, WebChat UMOs, or DingTalk owner-only UMOs.
-                            if scope_id.startswith("webchat!") or scope_id in ctx.owner_ids:
-                                continue
                             parsed = parse_umo(scope_id)
                             if parsed is not None:
-                                new_umo = ctx.sanitize_group_umo(scope_id)
+                                new_umo = ctx.sanitize_umo(scope_id)
                                 if new_umo is None:
                                     continue
                                 new_scope_id = new_umo
-                            elif (
-                                ":FriendMessage:" in scope_id
-                                or ":OtherMessage:" in scope_id
-                                or scope_id in private_session_ids
-                            ):
-                                continue
+                            elif scope_id.startswith("webchat!"):
+                                if not ctx.should_retain_private_umo(scope_id):
+                                    continue
+                            elif ":FriendMessage:" in scope_id or ":OtherMessage:" in scope_id:
+                                if not ctx.should_retain_private_umo(scope_id):
+                                    continue
+                            elif scope_id in ctx.owner_ids or scope_id in private_session_ids:
+                                if not ctx.should_retain_private_session(scope_id):
+                                    continue
 
                         new_row = copy.deepcopy(row)
                         new_row["scope_id"] = new_scope_id
@@ -1257,11 +1714,9 @@ def scrub_main_db(
                         payload = row.get("payload")
                         target_umo = _extract_umo_from_cron_payload(payload)
                         if target_umo:
-                            if target_umo in ctx.owner_ids or target_umo.startswith("webchat!"):
-                                continue
                             parsed = parse_umo(target_umo)
                             if parsed is not None:
-                                new_umo = ctx.sanitize_group_umo(target_umo)
+                                new_umo = ctx.sanitize_umo(target_umo)
                                 if new_umo is None:
                                     continue
                                 new_row = copy.deepcopy(row)
@@ -1275,6 +1730,14 @@ def scrub_main_db(
                                     ):
                                         if new_row["payload"].get(k) == target_umo:
                                             new_row["payload"][k] = new_umo
+                            elif target_umo.startswith("webchat!"):
+                                if not ctx.should_retain_private_umo(target_umo):
+                                    continue
+                                new_row = copy.deepcopy(row)
+                            elif target_umo in ctx.owner_ids or target_umo in private_session_ids:
+                                if not ctx.should_retain_private_session(target_umo):
+                                    continue
+                                new_row = copy.deepcopy(row)
                             else:
                                 new_row = copy.deepcopy(row)
                         else:
@@ -1293,32 +1756,37 @@ def scrub_main_db(
                     out_rows = []
                     for row in rows:
                         raw_umo = str(row.get("umo") or "").strip()
-                        new_umo = ctx.sanitize_group_umo(raw_umo)
+                        new_umo = ctx.sanitize_umo(raw_umo)
                         if new_umo is None:
                             continue
                         new_row = copy.deepcopy(row)
                         new_row["umo"] = new_umo
                         new_row["creator_sender_id"] = ""
-                        parsed_raw = parse_umo(raw_umo)
-                        gid = extract_group_id(
-                            raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
-                        )
-                        wl = bool(
-                            gid
-                            and is_group_whitelisted(
-                                gid,
-                                ctx.whitelist_groups,
-                                platform_id=parsed_raw.platform_id if parsed_raw else "",
-                            )
-                        )
-                        if wl:
+                        if is_private_umo(raw_umo, platform_types=ctx.platform_types):
                             for col in ("auto_name", "user_alias"):
                                 if isinstance(new_row.get(col), str):
                                     new_row[col] = ctx.scrub_str(new_row[col])
                         else:
-                            anon = ctx.resolve_group_id(gid or "unknown")
-                            new_row["auto_name"] = f"Group {anon}"
-                            new_row["user_alias"] = None
+                            parsed_raw = parse_umo(raw_umo)
+                            gid = extract_group_id(
+                                raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
+                            )
+                            wl = bool(
+                                gid
+                                and is_group_whitelisted(
+                                    gid,
+                                    ctx.whitelist_groups,
+                                    platform_id=parsed_raw.platform_id if parsed_raw else "",
+                                )
+                            )
+                            if wl:
+                                for col in ("auto_name", "user_alias"):
+                                    if isinstance(new_row.get(col), str):
+                                        new_row[col] = ctx.scrub_str(new_row[col])
+                            else:
+                                anon = ctx.resolve_group_id(gid or "unknown")
+                                new_row["auto_name"] = f"Group {anon}"
+                                new_row["user_alias"] = None
                         out_rows.append(new_row)
                     scrubbed_tables[tbl] = out_rows
                     continue
@@ -1328,25 +1796,30 @@ def scrub_main_db(
                     for row in rows:
                         raw_umo = str(row.get("umo") or "").strip()
                         sid = str(row.get("sender_id") or "").strip()
-                        if sid in ctx.owner_ids:
+                        if sid and sid in forbidden_ids:
                             continue
-                        new_umo = ctx.sanitize_group_umo(raw_umo)
+                        new_umo = ctx.sanitize_umo(raw_umo)
                         if new_umo is None:
                             continue
-                        parsed_raw = parse_umo(raw_umo)
-                        gid = extract_group_id(
-                            raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
-                        )
-                        is_wl = bool(
-                            gid
-                            and is_group_whitelisted(
-                                gid,
-                                ctx.whitelist_groups,
-                                platform_id=parsed_raw.platform_id if parsed_raw else "",
+                        if not is_private_umo(raw_umo, platform_types=ctx.platform_types):
+                            parsed_raw = parse_umo(raw_umo)
+                            gid = extract_group_id(
+                                raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
                             )
-                        )
-                        if not is_wl and sid in private_only_session_ids:
-                            continue
+                            is_wl = bool(
+                                gid
+                                and is_group_whitelisted(
+                                    gid,
+                                    ctx.whitelist_groups,
+                                    platform_id=parsed_raw.platform_id if parsed_raw else "",
+                                )
+                            )
+                            if (
+                                not is_wl
+                                and sid in private_only_session_ids
+                                and sid in forbidden_ids
+                            ):
+                                continue
                         new_row = copy.deepcopy(row)
                         new_row["umo"] = new_umo
                         if isinstance(new_row.get("sender_name"), str):
@@ -1367,7 +1840,7 @@ def scrub_main_db(
                         raw_umo = row.get("umo")
                         new_row = copy.deepcopy(row)
                         if isinstance(raw_umo, str) and raw_umo.strip():
-                            new_umo = ctx.sanitize_group_umo(raw_umo)
+                            new_umo = ctx.sanitize_umo(raw_umo)
                             if new_umo is None:
                                 continue
                             new_row["umo"] = new_umo
@@ -1416,14 +1889,18 @@ def scrub_main_db(
                         col_lower = col.lower()
                         if isinstance(val, str) and val.strip():
                             if col_lower == "umo":
-                                new_umo = ctx.sanitize_group_umo(val)
+                                new_umo = ctx.sanitize_umo(val)
                                 if new_umo is None:
                                     drop = True
                                     break
                                 new_row[col] = new_umo
                             elif col_lower in ("owner", "creator", "user_id", "sender_id"):
                                 stripped_v = val.strip()
-                                if stripped_v in ctx.owner_ids or stripped_v.startswith("webchat!"):
+                                if stripped_v.startswith("webchat!"):
+                                    if not ctx.should_retain_private_umo(stripped_v):
+                                        drop = True
+                                        break
+                                elif stripped_v in forbidden_ids:
                                     drop = True
                                     break
                                 new_row[col] = ctx.scrub_str(val)
@@ -1693,6 +2170,7 @@ def _apply_json_transform(
         result = _clear_key_recursive(result, set(tx.clear_keys))
 
     if isinstance(result, dict):
+        forbidden_ids = ctx.forbidden_identities()
         for reset_k, reset_v in tx.reset_values.items():
             if reset_k in result:
                 result[reset_k] = copy.deepcopy(reset_v)
@@ -1703,14 +2181,16 @@ def _apply_json_transform(
                 cleaned: Dict[str, Any] = {}
                 for k, v in sub.items():
                     k_str = str(k).strip()
-                    if (
-                        k_str in ctx.owner_ids
-                        or k_str.startswith("webchat!")
-                        or (
-                            parse_umo(k_str) is not None
-                            and is_private_umo(k_str, platform_types=ctx.platform_types)
-                        )
+                    parsed_k = parse_umo(k_str)
+                    if parsed_k is not None and is_private_umo(
+                        parsed_k, platform_types=ctx.platform_types
                     ):
+                        if not ctx.should_retain_private_umo(parsed_k):
+                            continue
+                    elif k_str.startswith("webchat!"):
+                        if not ctx.should_retain_private_umo(k_str):
+                            continue
+                    elif k_str in forbidden_ids:
                         continue
                     cleaned[k] = v
                 result[map_key] = cleaned
@@ -1718,8 +2198,9 @@ def _apply_json_transform(
         for map_key in tx.drop_owner_keys_in:
             sub = result.get(map_key)
             if isinstance(sub, dict):
+                forbidden_owners = ctx.owner_ids & forbidden_ids
                 result[map_key] = {
-                    k: v for k, v in sub.items() if str(k).strip() not in ctx.owner_ids
+                    k: v for k, v in sub.items() if str(k).strip() not in forbidden_owners
                 }
 
         for map_key in tx.anonymize_group_keys_in:
@@ -1728,14 +2209,21 @@ def _apply_json_transform(
                 new_map: Dict[str, Any] = {}
                 for k, v in sub.items():
                     k_str = str(k).strip()
-                    if k_str in ctx.owner_ids or k_str.startswith("webchat!"):
-                        continue
                     parsed = parse_umo(k_str)
                     if parsed is not None:
-                        new_umo = ctx.sanitize_group_umo(k_str)
+                        new_umo = ctx.sanitize_umo(k_str)
                         if new_umo is None:
                             continue
                         new_map[new_umo] = v
+                    elif k_str in forbidden_ids or (
+                        k_str.startswith("webchat!") and not ctx.should_retain_private_umo(k_str)
+                    ):
+                        continue
+                    elif k_str.startswith("webchat!") or (
+                        ctx.private_chat_policy != "strip_all"
+                        and k_str in ctx.retained_private_session_ids
+                    ):
+                        new_map[k_str] = v
                     else:
                         new_map[ctx.resolve_group_id(k_str)] = v
                 result[map_key] = new_map
@@ -1753,12 +2241,12 @@ def _apply_json_transform(
                         kept_items.append(item)
                         continue
                     if umo_f and isinstance(item.get(umo_f), str):
-                        new_umo = ctx.sanitize_group_umo(item[umo_f])
+                        new_umo = ctx.sanitize_umo(item[umo_f])
                         if new_umo is None:
                             continue
                         item = copy.deepcopy(item)
                         item[umo_f] = new_umo
-                    if user_f and str(item.get(user_f) or "").strip() in ctx.owner_ids:
+                    if user_f and str(item.get(user_f) or "").strip() in forbidden_ids:
                         continue
                     if grp_f and item.get(grp_f) is not None:
                         item = copy.deepcopy(item)
@@ -1767,6 +2255,131 @@ def _apply_json_transform(
                 result[arr_key] = kept_items
 
     return ctx.scrub_json_value(result)
+
+
+_SQLITE_IDENTITY_UMO_COLS: Tuple[str, ...] = (
+    "umo",
+    "unified_msg_origin",
+    "session_umo",
+    "session_id",
+    "source_key",
+    "namespace_scope",
+    "scope_id",
+)
+_SQLITE_IDENTITY_USER_COLS: Tuple[str, ...] = (
+    "user_id",
+    "native_scope_id",
+    "native_account_id",
+    "account_id",
+    "subject_id",
+    "owner_id",
+    "sender_id",
+    "actor",
+)
+_SQLITE_PLATFORM_COLS: Tuple[str, ...] = ("platform_id", "platform")
+
+
+def _row_has_retained_private_identity(
+    row: sqlite3.Row,
+    col_names: Sequence[str],
+    ctx: ScrubContext,
+) -> bool:
+    """Return True iff ``row`` carries a positively verified retained private UMO/session."""
+    if ctx.private_chat_policy == "strip_all":
+        return False
+    if ctx.private_chat_policy == "keep_all":
+        return True
+
+    cols_by_lower = {c.lower(): c for c in col_names}
+    row_plat = ""
+    for pcol in _SQLITE_PLATFORM_COLS:
+        actual = cols_by_lower.get(pcol)
+        if actual is not None:
+            pval = str(row[actual] or "").strip()
+            if pval:
+                row_plat = pval
+                break
+
+    saw_explicit_private_umo = False
+    for ucol in _SQLITE_IDENTITY_UMO_COLS:
+        actual = cols_by_lower.get(ucol)
+        if actual is None:
+            continue
+        raw = row[actual]
+        if not isinstance(raw, str):
+            continue
+        uval = raw.strip()
+        if not uval:
+            continue
+        parsed = parse_umo(uval)
+        if parsed is not None and is_private_umo(parsed, platform_types=ctx.platform_types):
+            saw_explicit_private_umo = True
+            if ctx.should_retain_private_umo(parsed):
+                return True
+        elif uval.startswith("webchat!"):
+            saw_explicit_private_umo = True
+            if ctx.should_retain_private_umo(uval):
+                return True
+        elif ctx.should_retain_private_session(uval, platform_id=row_plat):
+            return True
+
+    if saw_explicit_private_umo:
+        return False
+
+    for idcol in _SQLITE_IDENTITY_USER_COLS:
+        actual = cols_by_lower.get(idcol)
+        if actual is None:
+            continue
+        raw = row[actual]
+        if raw is None or isinstance(raw, bool):
+            continue
+        uid = str(raw).strip()
+        if uid and ctx.should_retain_private_session(uid, platform_id=row_plat):
+            return True
+
+    return False
+
+
+def _is_private_filter_row_retained(
+    row: sqlite3.Row,
+    pf: SqlitePrivateFilter,
+    cols: Set[str],
+    ctx: ScrubContext,
+) -> bool:
+    """Policy check for one private row matched by ``SqlitePrivateFilter`` in ``whitelist_only``.
+
+    Fail-closed: if a table only declares ``scope_column`` without a verifiable
+    whitelisted ``umo_column`` or ``user_column`` value, returns ``False``.
+    """
+    plat = ""
+    if pf.platform_column and pf.platform_column in cols:
+        plat = str(row[pf.platform_column] or "").strip()
+    elif "platform_id" in cols:
+        plat = str(row["platform_id"] or "").strip()
+    elif "platform" in cols:
+        plat = str(row["platform"] or "").strip()
+
+    if pf.umo_column and pf.umo_column in cols:
+        uval = str(row[pf.umo_column] or "").strip()
+        if uval:
+            parsed_u = parse_umo(uval)
+            if parsed_u is not None and is_private_umo(
+                parsed_u, platform_types=ctx.platform_types
+            ):
+                return ctx.should_retain_private_umo(parsed_u)
+            if uval.startswith("webchat!"):
+                return ctx.should_retain_private_umo(uval)
+            if ctx.should_retain_private_session(uval, platform_id=plat):
+                return True
+            if not (pf.user_column and pf.user_column in cols):
+                return False
+
+    if pf.user_column and pf.user_column in cols:
+        uid = str(row[pf.user_column] or "").strip()
+        if uid:
+            return ctx.should_retain_private_session(uid, platform_id=plat)
+
+    return False
 
 
 def _scrub_sqlite_table_generic(
@@ -1813,7 +2426,8 @@ def _scrub_sqlite_table_generic(
         if has_rowid
         else " AND ".join(f"{_quote_ident(c)} = ?" for c in pk_cols)
     )
-    private_ids = ctx.all_private_identities()
+    forbidden_ids = ctx.forbidden_identities()
+    policy = ctx.private_chat_policy
     to_delete: List[Tuple[Any, ...]] = []
     to_update: List[Tuple[Dict[str, Any], Tuple[Any, ...]]] = []
 
@@ -1825,6 +2439,15 @@ def _scrub_sqlite_table_generic(
         )
         drop = False
         updates: Dict[str, Any] = {}
+        row_is_retained_private: Optional[bool] = None
+
+        def _check_row_retained(cur_row: sqlite3.Row = row) -> bool:
+            nonlocal row_is_retained_private
+            if row_is_retained_private is None:
+                row_is_retained_private = _row_has_retained_private_identity(
+                    cur_row, col_names, ctx
+                )
+            return row_is_retained_private
 
         for col in col_names:
             val = row[col]
@@ -1841,16 +2464,18 @@ def _scrub_sqlite_table_generic(
                     "uid",
                     "member_id",
                 ):
-                    if drop_private_rows and sval_int in private_ids:
+                    if drop_private_rows and sval_int in forbidden_ids:
                         drop = True
                         break
-                    if sval_int in private_ids:
+                    if sval_int in forbidden_ids:
                         updates[col] = 0
                     continue
                 if col_l in ("group_id", "chat_id", "room_id", "channel_id", "gid"):
-                    if drop_private_rows and sval_int in private_ids:
+                    if drop_private_rows and sval_int in forbidden_ids:
                         drop = True
                         break
+                    if policy != "strip_all" and sval_int in ctx.retained_private_session_ids:
+                        continue
                     mapped = ctx.resolve_group_id(sval_int)
                     if mapped != sval_int and mapped.isdigit():
                         updates[col] = int(mapped)
@@ -1858,7 +2483,7 @@ def _scrub_sqlite_table_generic(
                 if (
                     col != single_int_pk
                     and len(sval_int) >= 5
-                    and sval_int in private_ids
+                    and sval_int in forbidden_ids
                 ):
                     updates[col] = 0
                 continue
@@ -1869,23 +2494,29 @@ def _scrub_sqlite_table_generic(
             if not sval:
                 continue
 
-            # Unconditionally drop rows belonging to inherently private-only platforms
-            # (e.g. webchat, wecom, weixin_oc) in both unmatched and rule-handled tables.
+            # Handle inherently private-only platforms (webchat, wecom, weixin_oc, ...).
             if (
                 col_l in ("platform", "platform_id")
                 and normalize_platform_type(sval) in PRIVATE_ONLY_PLATFORMS
             ):
-                drop = True
-                break
-
-            if drop_private_rows:
-                if col_l in ("scope", "scope_type", "scope_kind", "chat_type", "session_type"):
-                    if sval.lower() in _SQLITE_PRIVATE_SCOPE_VALUES:
-                        drop = True
-                        break
-                if col_l == "visibility" and sval.lower() in _SQLITE_PRIVATE_VISIBILITY_VALUES:
+                if policy == "strip_all":
                     drop = True
                     break
+                if policy == "whitelist_only" and drop_private_rows and not _check_row_retained():
+                    drop = True
+                    break
+                continue
+
+            if drop_private_rows and policy != "keep_all":
+                if col_l in ("scope", "scope_type", "scope_kind", "chat_type", "session_type"):
+                    if sval.lower() in _SQLITE_PRIVATE_SCOPE_VALUES:
+                        if not _check_row_retained():
+                            drop = True
+                            break
+                if col_l == "visibility" and sval.lower() in _SQLITE_PRIVATE_VISIBILITY_VALUES:
+                    if not _check_row_retained():
+                        drop = True
+                        break
                 if col_l in (
                     "session_id",
                     "scope_id",
@@ -1899,13 +2530,17 @@ def _scrub_sqlite_table_generic(
                         or "webchat!" in compact_lower
                         or '"kind":"private"' in compact_lower
                     ):
-                        drop = True
-                        break
+                        if not (
+                            ctx.should_retain_private_umo(sval)
+                            or _check_row_retained()
+                        ):
+                            drop = True
+                            break
 
             if col_l in ("umo", "unified_msg_origin", "session_umo") or (
                 ":" in sval and parse_umo(sval) is not None
             ):
-                new_umo = ctx.sanitize_group_umo(sval)
+                new_umo = ctx.sanitize_umo(sval)
                 if new_umo is None:
                     if drop_private_rows:
                         drop = True
@@ -1924,7 +2559,9 @@ def _scrub_sqlite_table_generic(
                 "native_account_id",
                 "actor",
             ):
-                if sval in private_ids or sval.startswith("webchat!"):
+                if sval in forbidden_ids or (
+                    sval.startswith("webchat!") and not ctx.should_retain_private_umo(sval)
+                ):
                     if drop_private_rows:
                         drop = True
                         break
@@ -1932,11 +2569,22 @@ def _scrub_sqlite_table_generic(
                     continue
 
             if col_l in ("group_id", "chat_id", "room_id", "channel_id", "gid"):
-                if sval in private_ids or sval.startswith("webchat!"):
+                if sval in forbidden_ids or (
+                    sval.startswith("webchat!") and not ctx.should_retain_private_umo(sval)
+                ):
                     if drop_private_rows:
                         drop = True
                         break
                     updates[col] = "<REDACTED_OWNER>"
+                    continue
+                if policy != "strip_all" and (
+                    sval.startswith("webchat!")
+                    or sval in ctx.retained_private_session_ids
+                    or sval in ctx.retained_webchat_cids
+                ):
+                    cleaned_priv = ctx.scrub_str(val)
+                    if cleaned_priv != val:
+                        updates[col] = cleaned_priv
                     continue
                 mapped = ctx.resolve_group_id(sval)
                 if mapped != val:
@@ -1988,6 +2636,73 @@ def _scrub_sqlite_table_generic(
         _restore_triggers(conn, saved_triggers)
 
 
+def _filter_private_only_table_whitelist(
+    conn: sqlite3.Connection,
+    tbl: str,
+    ctx: ScrubContext,
+    *,
+    deleted_rowids_by_table: Dict[str, Set[int]],
+    deleted_private_texts: Set[str],
+) -> bool:
+    """Filter a ``truncate_tables_when_stripping_private`` table under ``whitelist_only``.
+
+    Returns ``True`` if the table had no filterable identity column and was
+    fail-closed truncated; returns ``False`` if rows were filtered in-place.
+    """
+    col_info = _table_columns_info(conn, tbl)
+    col_names = [c[0] for c in col_info]
+    cols_lower = {c.lower() for c in col_names}
+    filterable_cols = set(_SQLITE_IDENTITY_UMO_COLS) | set(_SQLITE_IDENTITY_USER_COLS)
+    qtable = _quote_ident(tbl)
+
+    if not (cols_lower & filterable_cols):
+        # Fail-closed: table has no session/UMO/user ID column -> truncate completely!
+        try:
+            for r in conn.execute(f"SELECT * FROM {qtable}").fetchall():
+                for cell in tuple(r):
+                    if isinstance(cell, str) and len(cell.strip()) >= 8:
+                        deleted_private_texts.add(cell.strip())
+        except sqlite3.Error:
+            pass
+        saved_trgs = _save_and_drop_triggers(conn, tbl)
+        try:
+            conn.execute(f"DELETE FROM {qtable}")
+        finally:
+            _restore_triggers(conn, saved_trgs)
+        return True
+
+    extra_qcols = ", ".join(_quote_ident(c) for c in col_names)
+    try:
+        rows = conn.execute(f"SELECT rowid AS _dm_rowid, {extra_qcols} FROM {qtable}").fetchall()
+    except sqlite3.Error:
+        saved_trgs = _save_and_drop_triggers(conn, tbl)
+        try:
+            conn.execute(f"DELETE FROM {qtable}")
+        finally:
+            _restore_triggers(conn, saved_trgs)
+        return True
+
+    rowids_to_delete: List[int] = []
+    for row in rows:
+        if not _row_has_retained_private_identity(row, col_names, ctx):
+            rid = int(row["_dm_rowid"])
+            rowids_to_delete.append(rid)
+            deleted_rowids_by_table.setdefault(tbl, set()).add(rid)
+            for col_n in col_names:
+                cell = row[col_n]
+                if isinstance(cell, str) and len(cell.strip()) >= 8:
+                    deleted_private_texts.add(cell.strip())
+
+    if rowids_to_delete:
+        saved_trgs = _save_and_drop_triggers(conn, tbl)
+        try:
+            for rid in rowids_to_delete:
+                conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (rid,))
+        finally:
+            _restore_triggers(conn, saved_trgs)
+    return False
+
+
 def _scrub_sqlite_with_rule(
     db_path: Path,
     rules: Sequence[SqliteRule],
@@ -2012,10 +2727,12 @@ def _scrub_sqlite_with_rule(
         deleted_private_texts: Set[str] = set()
         truncated_tables: Set[str] = set()
         rule_handled_tables: Set[str] = set()
+        policy = ctx.private_chat_policy
+        forbidden_ids = ctx.forbidden_identities()
 
         for rule in rules:
-            # 1. Truncate private/audit/cache tables.
-            for tbl in rule.truncate_tables:
+            # 1. Truncate security/audit/cache tables (plus private-only tables under strip_all).
+            for tbl in rule.effective_truncate_tables(policy):
                 if tbl in existing_tables:
                     truncated_tables.add(tbl)
                     rule_handled_tables.add(tbl)
@@ -2032,11 +2749,30 @@ def _scrub_sqlite_with_rule(
                     finally:
                         _restore_triggers(conn, saved_trgs)
 
-            # 2. Delete private rows dynamically checking column existence.
+            # 1b. Under whitelist_only, row-filter pure private-chat tables (fail-closed
+            #     truncating any table lacking a verifiable session/user/UMO column).
+            if policy == "whitelist_only":
+                for tbl in rule.truncate_tables_when_stripping_private:
+                    if tbl not in existing_tables or tbl in truncated_tables:
+                        continue
+                    rule_handled_tables.add(tbl)
+                    was_truncated = _filter_private_only_table_whitelist(
+                        conn,
+                        tbl,
+                        ctx,
+                        deleted_rowids_by_table=deleted_rowids_by_table,
+                        deleted_private_texts=deleted_private_texts,
+                    )
+                    if was_truncated:
+                        truncated_tables.add(tbl)
+
+            # 2. Delete private rows dynamically checking column existence (policy-aware).
             for pf in rule.delete_where_private:
                 if pf.table not in existing_tables or pf.table in truncated_tables:
                     continue
                 rule_handled_tables.add(pf.table)
+                if policy == "keep_all":
+                    continue
                 cols = {c[0] for c in _table_columns_info(conn, pf.table)}
                 qtable = _quote_ident(pf.table)
 
@@ -2054,12 +2790,12 @@ def _scrub_sqlite_with_rule(
                 except sqlite3.OperationalError:
                     continue
                 for row in fetched_rows:
-                    should_del = False
+                    is_private_row = False
                     if pf.scope_column and pf.scope_column in cols:
                         sval = str(row[pf.scope_column] or "").strip().lower()
                         if sval in priv_scopes:
-                            should_del = True
-                    if not should_del and pf.umo_column and pf.umo_column in cols:
+                            is_private_row = True
+                    if not is_private_row and pf.umo_column and pf.umo_column in cols:
                         uval = str(row[pf.umo_column] or "").strip()
                         if uval:
                             uval_compact = uval.replace(" ", "").lower()
@@ -2070,11 +2806,11 @@ def _scrub_sqlite_with_rule(
                                 or ":othermessage:" in uval_compact
                                 or '"kind":"private"' in uval_compact
                             ):
-                                should_del = True
+                                is_private_row = True
                             elif parse_umo(uval) is not None:
                                 if ctx.sanitize_group_umo(uval) is None:
-                                    should_del = True
-                    if not should_del and pf.user_column and pf.user_column in cols:
+                                    is_private_row = True
+                    if not is_private_row and pf.user_column and pf.user_column in cols:
                         u_id = str(row[pf.user_column] or "").strip()
                         g_id = (
                             str(row[pf.group_column] or "").strip()
@@ -2084,15 +2820,22 @@ def _scrub_sqlite_with_rule(
                         if u_id in ctx.owner_ids or (
                             u_id and not g_id and u_id.startswith("webchat!")
                         ):
-                            should_del = True
-                    if should_del:
-                        rid = int(row["_dm_rowid"])
-                        rowids_to_delete.append(rid)
-                        deleted_rowids_by_table.setdefault(pf.table, set()).add(rid)
-                        for col_n in all_col_list:
-                            cell = row[col_n]
-                            if isinstance(cell, str) and len(cell.strip()) >= 8:
-                                deleted_private_texts.add(cell.strip())
+                            is_private_row = True
+
+                    if not is_private_row:
+                        continue
+                    if policy == "whitelist_only" and _is_private_filter_row_retained(
+                        row, pf, cols, ctx
+                    ):
+                        continue
+
+                    rid = int(row["_dm_rowid"])
+                    rowids_to_delete.append(rid)
+                    deleted_rowids_by_table.setdefault(pf.table, set()).add(rid)
+                    for col_n in all_col_list:
+                        cell = row[col_n]
+                        if isinstance(cell, str) and len(cell.strip()) >= 8:
+                            deleted_private_texts.add(cell.strip())
 
                 if rowids_to_delete:
                     saved_trgs = _save_and_drop_triggers(conn, pf.table)
@@ -2102,7 +2845,7 @@ def _scrub_sqlite_with_rule(
                     finally:
                         _restore_triggers(conn, saved_trgs)
 
-            # 3. Anonymize group columns.
+            # 3. Anonymize group columns (retaining whitelisted/kept private UMOs via sanitize_umo).
             for gcol in rule.anonymize_group_columns:
                 if gcol.table not in existing_tables or gcol.table in truncated_tables:
                     continue
@@ -2134,13 +2877,21 @@ def _scrub_sqlite_with_rule(
                             continue
                         plat = str(row[2] or "").strip() if has_plat else ""
                         if gcol.is_umo or parse_umo(sval) is not None:
-                            new_val = ctx.sanitize_group_umo(sval)
+                            new_val = ctx.sanitize_umo(sval)
                             if new_val is None:
                                 conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
                                 continue
                         else:
-                            if sval in ctx.owner_ids or sval.startswith("webchat!"):
+                            if sval in forbidden_ids or (
+                                sval.startswith("webchat!")
+                                and not ctx.should_retain_private_umo(sval)
+                            ):
                                 conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
+                                continue
+                            if policy != "strip_all" and (
+                                sval.startswith("webchat!")
+                                or ctx.should_retain_private_session(sval, platform_id=plat)
+                            ):
                                 continue
                             new_val = ctx.resolve_group_id(sval, platform_id=plat)
                         if new_val != sval:
@@ -2280,8 +3031,9 @@ def _scrub_standalone_fts5_tables(
                         if parse_umo(val) is not None and is_private_umo(
                             val, platform_types=ctx.platform_types
                         ):
-                            drop = True
-                            break
+                            if not ctx.should_retain_private_umo(val):
+                                drop = True
+                                break
                         cleaned = ctx.scrub_str(val)
                         if cleaned != val:
                             changed = True
@@ -2439,8 +3191,12 @@ def scrub_plugin_data(
                 if rel_posix in written_resets:
                     continue
 
-                # Evaluate exclude_globs (any depth) then default_action/include_globs (strict).
-                if _match_any_glob(rel_posix, data_rule.exclude_globs, match_basename=True):
+                # Evaluate effective exclude_globs (any depth) then default_action/include_globs.
+                if _match_any_glob(
+                    rel_posix,
+                    data_rule.effective_exclude_globs(ctx.private_chat_policy),
+                    match_basename=True,
+                ):
                     report.files_skipped += 1
                     continue
                 if data_rule.default_action == "deny" and not _match_any_glob(
@@ -2551,7 +3307,7 @@ def scrub_plugin_data(
                     res = scrub_plugin_config(
                         raw_obj,
                         file_path=f"directories/plugin_data/{plugin_id}/{rel_posix}",
-                        owner_ids=ctx.owner_ids,
+                        owner_ids=ctx.forbidden_identities(),
                         whitelist_groups=ctx.whitelist_groups,
                         platform_types=ctx.platform_types,
                         extra_official_api_hosts=ctx.extra_official_api_hosts,
@@ -2559,6 +3315,9 @@ def scrub_plugin_data(
                         known_secrets=ctx.harvested_secrets,
                         known_relay_hosts=ctx.all_relay_hosts(),
                         salt=ctx.salt,
+                        private_chat_policy=ctx.private_chat_policy,
+                        private_whitelist=ctx.private_whitelist,
+                        retained_private_umos=ctx.retained_private_umos,
                     )
                     cleaned_obj: Any = res.data
                     ctx.redactions.extend(res.redactions)
@@ -2598,7 +3357,9 @@ __all__ = [
     "DEFAULT_OFFICIAL_API_HOSTS",
     "EXCLUDED_MAIN_DB_TABLES",
     "MainDbScrubResult",
+    "PRIVATE_MAIN_DB_TABLES",
     "PluginScrubReport",
+    "SECURITY_ALWAYS_CLEARED_MAIN_DB_TABLES",
     "SQLITE_MAGIC_HEADER",
     "ScrubContext",
     "SymlinkEscapeError",
