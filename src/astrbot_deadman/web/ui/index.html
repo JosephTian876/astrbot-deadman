@@ -89,7 +89,7 @@
             <svg class="btn-svg icon-dark" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/>
             </svg>
-            <span id="theme-toggle-text" data-i18n="common.theme_light">浅色</span>
+            <span id="theme-toggle-text">浅色</span>
           </button>
           <button type="button" class="hw-btn hw-btn-xs" id="btn-refresh" data-i18n-title="top.refresh_title" aria-label="Refresh">
             <svg class="btn-svg refresh-svg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -311,7 +311,7 @@
               <polyline points="9 18 15 12 9 6"/>
             </svg>
             <span class="log-title" data-i18n="log.title">快照同步实时终端</span>
-            <span id="log-status-badge" class="tag tag-neutral mono" data-i18n="log.idle">空闲</span>
+            <span id="log-status-badge" class="tag tag-neutral mono">空闲</span>
           </button>
           <div class="log-tools">
             <span id="log-job-id" class="mono log-job-id"></span>
@@ -331,7 +331,7 @@
           <span class="mono sealed-tag" data-i18n="footer.sealed_tag">SEALED NOTE</span>
           <span id="sealed-note-quote" class="sealed-quote">--</span>
         </div>
-        <span id="status-line" class="mono status-line" data-i18n="common.loading">连接中…</span>
+        <span id="status-line" class="mono status-line">连接中…</span>
       </footer>
     </main>
 
@@ -633,7 +633,7 @@
                 </span>
               </label>
 
-              <div id="crypto-passphrase-drawer" class="nested-drawer">
+              <div id="crypto-passphrase-drawer" class="nested-drawer is-collapsed">
                 <div class="field-group">
                   <label class="field-label" for="input-archive-passphrase" data-i18n="rules.crypto_pass_label">归档解密口令</label>
                   <div class="inline-add-row">
@@ -1229,7 +1229,7 @@
         </div>
 
         <div class="panel-inset arch-stage mt-12">
-          <svg id="arch-svg" class="arch-svg" viewBox="0 0 760 280" role="img" aria-label="System Architecture Diagram">
+          <svg id="arch-svg" class="arch-svg" viewBox="0 0 820 310" role="img" aria-label="System Architecture Diagram">
             <defs>
               <marker id="arch-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M0 1 L10 5 L0 9 z" fill="currentColor"/>
@@ -1237,43 +1237,43 @@
             </defs>
 
             <!-- Paths -->
-            <path id="arch-path-local-vault" class="arch-edge" d="M 226 86 L 284 86" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-vault-release" class="arch-edge" d="M 476 86 L 534 86" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-local-mobile" class="arch-edge" d="M 128 134 L 128 192 L 284 192" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-mobile-vault" class="arch-edge" d="M 380 164 L 380 134" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-vault-mobile" class="arch-edge" d="M 412 134 L 412 164" marker-end="url(#arch-arrow)"/>
-            <path id="arch-path-release-mobile" class="arch-edge" d="M 632 134 L 632 204 L 476 204" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-local-vault" class="arch-edge" d="M 252 88 L 293 88" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-vault-release" class="arch-edge" d="M 527 88 L 568 88" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-local-mobile" class="arch-edge" d="M 135 146 L 135 224 L 293 224" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-mobile-vault" class="arch-edge" d="M 392 182 L 392 146" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-vault-mobile" class="arch-edge" d="M 428 146 L 428 182" marker-end="url(#arch-arrow)"/>
+            <path id="arch-path-release-mobile" class="arch-edge" d="M 685 146 L 685 244 L 527 244" marker-end="url(#arch-arrow)"/>
 
             <!-- Node 1: Local -->
             <g id="arch-node-local" class="arch-node">
-              <rect x="26" y="38" width="198" height="94" rx="3"/>
-              <text x="42" y="64" class="arch-node-code mono">01 // LOCAL HOST</text>
-              <text id="arch-svg-local" x="42" y="88" class="arch-node-title">本机 / 服务器</text>
-              <text id="arch-svg-local-sub" x="42" y="110" class="arch-node-sub">键鼠 + 对话保活 · 7/7 核验</text>
+              <rect x="20" y="32" width="230" height="112" rx="3"/>
+              <text x="34" y="54" class="arch-node-code mono">01 // LOCAL HOST</text>
+              <text id="arch-svg-local" x="34" y="78" class="arch-node-title">本机 / 服务器</text>
+              <text id="arch-svg-local-sub" x="34" y="102" class="arch-node-sub"><tspan x="34">键鼠 + 对话保活</tspan><tspan x="34" dy="15">7/7 隐私核验 · 5m 确认窗</tspan></text>
             </g>
 
             <!-- Node 2: Private Vault -->
             <g id="arch-node-vault" class="arch-node">
-              <rect x="286" y="38" width="188" height="94" rx="3"/>
-              <text x="302" y="64" class="arch-node-code mono">02 // PRIVATE VAULT</text>
-              <text id="arch-svg-vault" x="302" y="88" class="arch-node-title">GitHub 私有保险库</text>
-              <text id="arch-svg-vault-sub" x="302" y="110" class="arch-node-sub">heartbeat · Actions 巡检</text>
+              <rect x="295" y="32" width="230" height="112" rx="3"/>
+              <text x="309" y="54" class="arch-node-code mono">02 // PRIVATE VAULT</text>
+              <text id="arch-svg-vault" x="309" y="78" class="arch-node-title">GitHub 私有保险库</text>
+              <text id="arch-svg-vault-sub" x="309" y="102" class="arch-node-sub"><tspan x="309">heartbeat.json · 45天防禁用</tspan><tspan x="309" dy="15">GitHub Actions 定时巡检</tspan></text>
             </g>
 
             <!-- Node 3: Public Release -->
             <g id="arch-node-release" class="arch-node">
-              <rect x="536" y="38" width="198" height="94" rx="3"/>
-              <text x="552" y="64" class="arch-node-code mono">03 // PUBLIC RELEASE</text>
-              <text id="arch-svg-release" x="552" y="88" class="arch-node-title">最终公开与通知</text>
-              <text id="arch-svg-release-sub" x="552" y="110" class="arch-node-sub">Public Vault · 亲友通知</text>
+              <rect x="570" y="32" width="230" height="112" rx="3"/>
+              <text x="584" y="54" class="arch-node-code mono">03 // PUBLIC RELEASE</text>
+              <text id="arch-svg-release" x="584" y="78" class="arch-node-title">最终公开与通知</text>
+              <text id="arch-svg-release-sub" x="584" y="102" class="arch-node-sub"><tspan x="584">Public Release 自动公开</tspan><tspan x="584" dy="15">亲友联络通知 · 恢复指南</tspan></text>
             </g>
 
             <!-- Node 4: Mobile Remote -->
             <g id="arch-node-mobile" class="arch-node">
-              <rect x="286" y="166" width="188" height="82" rx="3"/>
-              <text x="302" y="191" class="arch-node-code mono">04 // REMOTE MOBILE</text>
-              <text id="arch-svg-mobile" x="302" y="214" class="arch-node-title">手机远程控场</text>
-              <text id="arch-svg-mobile-sub" x="302" y="234" class="arch-node-sub">GitHub App · Webhook</text>
+              <rect x="295" y="184" width="230" height="102" rx="3"/>
+              <text x="309" y="206" class="arch-node-code mono">04 // REMOTE MOBILE</text>
+              <text id="arch-svg-mobile" x="309" y="228" class="arch-node-title">手机远程控场</text>
+              <text id="arch-svg-mobile-sub" x="309" y="250" class="arch-node-sub"><tspan x="309">GitHub Mobile App 远程重置</tspan><tspan x="309" dy="15">10 平台 Webhook 实时预警</tspan></text>
             </g>
           </svg>
         </div>
@@ -1326,7 +1326,7 @@
         <div class="field-group mt-14">
           <label class="field-label" for="input-arm-confirm">
             <span data-i18n="modal.arm_confirm_label">为防误触，请准确输入确认口令：</span>
-            <code id="arm-phrase-code">确认启用</code>
+            <code id="arm-phrase-code" data-i18n="modal.arm_phrase">确认启用</code>
           </label>
           <input type="text" id="input-arm-confirm" class="hw-input mono" autocomplete="off">
         </div>
@@ -1359,7 +1359,7 @@
         <div class="field-group mt-14">
           <label class="field-label" for="input-unlock-confirm">
             <span data-i18n="modal.unlock_label">请输入解除锁定口令：</span>
-            <code id="unlock-phrase-code">确认解除锁定</code>
+            <code id="unlock-phrase-code" data-i18n="modal.unlock_phrase">确认解除锁定</code>
           </label>
           <input type="text" id="input-unlock-confirm" class="hw-input mono" autocomplete="off">
         </div>

@@ -305,6 +305,22 @@ def test_default_template_yaml_and_hardening_contracts() -> None:
     script = extract_embedded_python(raw_yaml)
     compile(script, "deadman-watch.yml", "exec")
 
+    # Unified defaults across TimingConfig, HeartbeatState, and deadman-watch.yml
+    from astrbot_deadman.core.config import TimingConfig
+
+    ns: Dict[str, Any] = {}
+    exec(compile(script, "deadman-watch.yml", "exec"), ns)
+    default_hb = ns["DEFAULT_HEARTBEAT"]
+    timing = TimingConfig()
+    model_hb = HeartbeatState()
+    assert default_hb["popup_seconds"] == model_hb.popup_seconds == timing.popup_seconds == 300
+    assert (
+        default_hb["cloud_grace_minutes"]
+        == model_hb.cloud_grace_minutes
+        == timing.cloud_grace_minutes
+        == 15
+    )
+
 
 def test_renderer_supports_intervals_languages_and_validation() -> None:
     # Default rendering matches bundled template verbatim when minute_offset=23.

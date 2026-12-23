@@ -7,8 +7,11 @@ modifying Python code.
 
 from __future__ import annotations
 
+import fnmatch
+import functools
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -34,6 +37,96 @@ def _strip_plugin_prefix(norm_name: str) -> str:
         if norm_name.startswith(prefix) and len(norm_name) > len(prefix):
             return norm_name[len(prefix) :]
     return norm_name
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_segment_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX path glob where ``*`` never crosses ``/`` and ``**`` spans directories."""
+    pat = pattern.replace("\\", "/").lstrip("/")
+    i = 0
+    n = len(pat)
+    out: List[str] = ["^"]
+    while i < n:
+        if pat[i : i + 3] == "**/":
+            out.append("(?:.+/)?")
+            i += 3
+            continue
+        if pat[i : i + 3] == "/**":
+            out.append("(?:/.*)?")
+            i += 3
+            continue
+        if pat[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+            continue
+        ch = pat[i]
+        if ch == "*":
+            out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(r"\[")
+                i += 1
+            else:
+                body = pat[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                body = body.replace("\\", "\\\\")
+                out.append(f"[{body}]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def match_rule_glob(
+    rel_posix: str,
+    patterns: Sequence[str],
+    *,
+    match_basename: bool = False,
+) -> bool:
+    """Match a relative POSIX path against declarative rule globs safely.
+
+    - When ``match_basename=False`` (used for ``include_globs`` and rule
+      ``path_glob``): ``*`` NEVER crosses ``/`` so bare patterns like ``*.db``
+      or ``world.sqlite3`` match ONLY top-level paths and never descend into
+      untrusted subdirectories.
+    - When ``match_basename=True`` (used for ``exclude_globs``): bare patterns
+      without ``/`` match filenames at any depth, and ``dir/**`` patterns match
+      ``dir`` at root or any nested depth.
+    """
+    norm = rel_posix.replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    name = norm.rsplit("/", 1)[-1]
+    for raw_pat in patterns:
+        pat = raw_pat.replace("\\", "/").lstrip("/")
+        if not pat:
+            continue
+        if _compile_segment_glob(pat).match(norm) is not None:
+            return True
+        if match_basename:
+            if "/" not in pat and fnmatch.fnmatchcase(name, pat):
+                return True
+            if pat.endswith("/**"):
+                prefix = pat[:-3].strip("/")
+                if prefix.startswith("**/"):
+                    prefix = prefix[3:].strip("/")
+                if prefix and (norm.startswith(f"{prefix}/") or f"/{prefix}/" in f"/{norm}"):
+                    return True
+    return False
 
 
 def _as_str_list(value: Any, field_name: str) -> List[str]:
@@ -453,5 +546,6 @@ __all__ = [
     "SqlitePrivateFilter",
     "SqliteRule",
     "SqliteTextScrubRule",
+    "match_rule_glob",
     "normalize_plugin_key",
 ]

@@ -165,8 +165,8 @@ class HeartbeatState:
     paused_updated_at_utc: Optional[str] = None
     warning_hours: float = 48.0
     trigger_hours: float = 72.0
-    popup_seconds: int = 120
-    cloud_grace_minutes: int = 30
+    popup_seconds: int = 300
+    cloud_grace_minutes: int = 15
     backup_interval_days: int = 7
     last_alive_utc: Optional[str] = None
     last_alive_source: str = ""
@@ -216,8 +216,8 @@ class HeartbeatState:
             paused_updated_at_utc=_coerce_utc_str(data.get("paused_updated_at_utc")),
             warning_hours=float(data.get("warning_hours", 48.0)),
             trigger_hours=float(data.get("trigger_hours", 72.0)),
-            popup_seconds=int(data.get("popup_seconds", 120)),
-            cloud_grace_minutes=int(data.get("cloud_grace_minutes", 30)),
+            popup_seconds=int(data.get("popup_seconds", 300)),
+            cloud_grace_minutes=int(data.get("cloud_grace_minutes", 15)),
             backup_interval_days=int(data.get("backup_interval_days", 7)),
             last_alive_utc=_coerce_utc_str(data.get("last_alive_utc")),
             last_alive_source=str(data.get("last_alive_source", "")),

@@ -497,6 +497,7 @@ class JobManager:
         worker: Callable[[BackgroundJob], Dict[str, Any]],
         *,
         allow_concurrent_same_kind: bool = False,
+        start_message: Optional[str] = None,
     ) -> Tuple[Optional[BackgroundJob], Optional[Dict[str, Any]]]:
         """Start a background job; returns (job, None) or (None, active_job_summary)."""
         with self._lock:
@@ -520,8 +521,10 @@ class JobManager:
                 if old_job is not None and old_job.status != "running":
                     self._jobs.pop(old_id, None)
 
+        initial_msg = start_message if start_message is not None else f"Started job '{kind}'."
+
         def _runner() -> None:
-            job.append_event("log", {"stage": "start", "message": f"Started job '{kind}'."})
+            job.append_event("log", {"stage": "start", "message": initial_msg})
             try:
                 res = worker(job)
                 ok = bool(res.get("ok", True)) if isinstance(res, Mapping) else True
@@ -1041,7 +1044,9 @@ class DemoBackend:
         self.has_smtp_password: bool = False
         self.has_archive_passphrase: bool = False
         self.has_webhook_keepalive_token: bool = True
-        self.message_text: str = DEFAULT_MESSAGE_ZH
+        self.message_customized: bool = False
+        self.message_source: str = "local"
+        self.message_text: str = self.default_message_for_language()
         self.tasks: List[Dict[str, Any]] = [
             {
                 "name": "AstrBotDeadmanTick",
@@ -1063,49 +1068,97 @@ class DemoBackend:
             },
         ]
 
+    def is_english(self) -> bool:
+        return str(self.cfg.profile.language or "zh").strip().lower().startswith("en")
+
+    def tr(self, zh: str, en: str) -> str:
+        return en if self.is_english() else zh
+
+    def default_message_for_language(self) -> str:
+        return DEFAULT_MESSAGE_EN if self.is_english() else DEFAULT_MESSAGE_ZH
+
+    def get_message_text(self) -> str:
+        with self._lock:
+            if self.message_customized:
+                return self.message_text
+            return self.default_message_for_language()
+
+    def set_message(self, text: str, *, source: Optional[str] = None) -> None:
+        with self._lock:
+            self.message_text = text
+            self.message_customized = True
+            if source is not None:
+                self.message_source = source
+
+    def sync_language_defaults(self) -> None:
+        with self._lock:
+            if not self.message_customized:
+                self.message_text = self.default_message_for_language()
+
     def _mock_audit(self) -> Dict[str, Any]:
         gates = [
             AuditGateResult(
                 gate_id="gate_manifest_checksums",
                 passed=True,
                 hits=0,
-                detail="All manifest SHA-256 checksums verified.",
+                detail=self.tr(
+                    "全部清单 SHA-256 校验和已核验通过。",
+                    "All manifest SHA-256 checksums verified.",
+                ),
             ),
             AuditGateResult(
                 gate_id="gate_excluded_paths",
                 passed=True,
                 hits=0,
-                detail="No excluded plugins, .env, keys, or WAL sidecars found.",
+                detail=self.tr(
+                    "未发现已排除插件、.env、密钥或 WAL 附属文件。",
+                    "No excluded plugins, .env, keys, or WAL sidecars found.",
+                ),
             ),
             AuditGateResult(
                 gate_id="gate_owner_and_private_identity",
                 passed=True,
                 hits=0,
-                detail="Zero private UMOs or owner identifiers detected.",
+                detail=self.tr(
+                    "未检测到任何私聊 UMO 或主人标识信息。",
+                    "Zero private UMOs or owner identifiers detected.",
+                ),
             ),
             AuditGateResult(
                 gate_id="gate_secrets_and_relays",
                 passed=True,
                 hits=0,
-                detail="Zero API keys, tokens, webhooks, or relay endpoints detected.",
+                detail=self.tr(
+                    "未检测到任何 API 密钥、令牌、Webhook 或中转端点。",
+                    "Zero API keys, tokens, webhooks, or relay endpoints detected.",
+                ),
             ),
             AuditGateResult(
                 gate_id="gate_sqlite_integrity_and_fts",
                 passed=True,
                 hits=0,
-                detail="All SQLite files passed integrity_check and raw byte freelist scan.",
+                detail=self.tr(
+                    "全部 SQLite 文件已通过完整性检查与原始字节空闲页扫描。",
+                    "All SQLite files passed integrity_check and raw byte freelist scan.",
+                ),
             ),
             AuditGateResult(
                 gate_id="gate_os_paths_and_denylist",
                 passed=True,
                 hits=0,
-                detail="Zero OS user home paths or custom denylist matches found.",
+                detail=self.tr(
+                    "未发现本机用户主目录路径或自定义黑名单命中。",
+                    "Zero OS user home paths or custom denylist matches found.",
+                ),
             ),
             AuditGateResult(
                 gate_id="gate_main_db_invariants",
                 passed=True,
                 hits=0,
-                detail="Conversation event chains and main_db invariants verified.",
+                detail=self.tr(
+                    "会话事件链与主数据库不变量校验通过。",
+                    "Conversation event chains and main_db invariants verified.",
+                ),
             ),
         ]
         report = AuditReport(
@@ -1193,13 +1246,19 @@ class DemoBackend:
                             "source": "demo_os_idle",
                             "healthy": True,
                             "idle_seconds": round(idle_hours * 3600.0, 1),
-                            "detail": "Simulated desktop input signal (Demo Mode)",
+                            "detail": self.tr(
+                                "模拟桌面键鼠输入信号（演示模式）",
+                                "Simulated desktop input signal (Demo Mode)",
+                            ),
                         },
                         {
                             "source": "astrbot_chat",
                             "healthy": True,
                             "idle_seconds": 1420.0,
-                            "detail": "Simulated owner DM turn.started (Demo Mode)",
+                            "detail": self.tr(
+                                "模拟主人私聊 turn.started 信号（演示模式）",
+                                "Simulated owner DM turn.started (Demo Mode)",
+                            ),
                         },
                     ],
                 },
@@ -1221,10 +1280,13 @@ class DemoBackend:
                         "days_remaining": 120.5,
                         "stage": "ok",
                     },
-                    "detail": "Demo mode simulated private repository",
+                    "detail": self.tr(
+                        "演示模式模拟私有仓库",
+                        "Demo mode simulated private repository",
+                    ),
                 },
                 "config": cfg_dict,
-                "message": {"text": self.message_text, "source": "local"},
+                "message": {"text": self.get_message_text(), "source": self.message_source},
                 "audit": self._mock_audit(),
                 "tasks": list(self.tasks),
                 "active_job": active_job,
@@ -1243,7 +1305,12 @@ class DemoBackend:
                     plugins=[],
                     groups=[],
                     estimated_size_bytes=18_432_000,
-                    warnings=["Demo mode: read-only simulated folder inventory."],
+                    warnings=[
+                        self.tr(
+                            "演示模式：只读模拟文件夹清单。",
+                            "Demo mode: read-only simulated folder inventory.",
+                        )
+                    ],
                 )
                 return {
                     "ok": True,
@@ -1255,14 +1322,14 @@ class DemoBackend:
                 DiscoveredGroup(
                     platform_id="telegram",
                     group_id="demo_group_1001",
-                    display_name="Community Study Group",
+                    display_name=self.tr("社区学习群", "Community Study Group"),
                     message_count=1284,
                     whitelisted="demo_group_1001" in wl,
                 ),
                 DiscoveredGroup(
                     platform_id="discord",
                     group_id="demo_group_1002",
-                    display_name="Project Dev Lounge",
+                    display_name=self.tr("项目开发交流群", "Project Dev Lounge"),
                     message_count=412,
                     whitelisted="demo_group_1002" in wl,
                 ),
@@ -1270,7 +1337,7 @@ class DemoBackend:
             plugins = [
                 DiscoveredPlugin(
                     plugin_id="memory_companion",
-                    display_name="Memory Companion",
+                    display_name=self.tr("记忆伴侣", "Memory Companion"),
                     has_code=True,
                     has_config=True,
                     has_data=True,
@@ -1281,7 +1348,7 @@ class DemoBackend:
                 ),
                 DiscoveredPlugin(
                     plugin_id="custom_notes_plugin",
-                    display_name="Custom Notes (Unknown)",
+                    display_name=self.tr("自定义笔记（未知插件）", "Custom Notes (Unknown)"),
                     has_code=True,
                     has_config=True,
                     has_data=True,
@@ -1292,7 +1359,7 @@ class DemoBackend:
                 ),
                 DiscoveredPlugin(
                     plugin_id="weather_widget",
-                    display_name="Weather Widget",
+                    display_name=self.tr("天气小组件", "Weather Widget"),
                     has_code=True,
                     has_config=True,
                     has_data=True,
@@ -1303,7 +1370,7 @@ class DemoBackend:
                 ),
                 DiscoveredPlugin(
                     plugin_id="private_vault_plugin",
-                    display_name="Private Vault Plugin",
+                    display_name=self.tr("私密保险库插件", "Private Vault Plugin"),
                     has_code=True,
                     has_config=True,
                     has_data=True,
@@ -1322,8 +1389,12 @@ class DemoBackend:
                 groups=groups,
                 estimated_size_bytes=42_860_544,
                 warnings=[
-                    "Unknown plugin 'custom_notes_plugin' defaulted to safe 'holdback' "
-                    "policy (Demo Mode)."
+                    self.tr(
+                        "未知插件 'custom_notes_plugin' 已默认采用安全 'holdback' "
+                        "策略（演示模式）。",
+                        "Unknown plugin 'custom_notes_plugin' defaulted to safe 'holdback' "
+                        "policy (Demo Mode).",
+                    )
                 ],
                 raw_metadata={"demo_mode": True, "platform_count": 2, "abconf_count": 1},
             )
@@ -2487,13 +2558,17 @@ class DeadmanWebServer:
         if self.demo is not None:
             new_cfg.profile.demo_mode = True
             self.demo.cfg = new_cfg
+            self.demo.sync_language_defaults()
             self.cfg = new_cfg
             return 200, {
                 "ok": True,
                 "demo_mode": True,
                 "config": self.demo.bootstrap_payload("", None)["config"],
                 "cloud_synced": False,
-                "cloud_detail": "Demo mode: config updated in memory only.",
+                "cloud_detail": self.demo.tr(
+                    "演示模式：配置仅在内存中更新（未写入磁盘）。",
+                    "Demo mode: config updated in memory only.",
+                ),
             }
 
         for sec_key, sec_val in secret_updates.items():
@@ -2560,14 +2635,18 @@ class DeadmanWebServer:
         text = raw_text.rstrip() + "\n"
 
         if self.demo is not None:
-            self.demo.message_text = text
+            src = "remote" if push_to_repo else "local"
+            self.demo.set_message(text, source=src)
             return 200, {
                 "ok": True,
                 "demo_mode": True,
                 "pushed": push_to_repo,
-                "source": "remote" if push_to_repo else "local",
-                "message": {"text": text, "source": "remote" if push_to_repo else "local"},
-                "detail": "Demo mode: updated message in memory only.",
+                "source": src,
+                "message": {"text": text, "source": src},
+                "detail": self.demo.tr(
+                    "演示模式：留言仅在内存中更新。",
+                    "Demo mode: updated message in memory only.",
+                ),
             }
 
         local_msg_path = self.cfg.resolve_path(self.cfg.state_dir) / "MESSAGE.md"
@@ -2617,7 +2696,13 @@ class DeadmanWebServer:
                 "demo_mode": True,
                 "stored": bool(token),
                 "synced_secrets": {
-                    SECRET_RELEASE_TOKEN: {"ok": True, "detail": "Demo mode simulated sync"}
+                    SECRET_RELEASE_TOKEN: {
+                        "ok": True,
+                        "detail": self.demo.tr(
+                            "演示模式模拟同步完成",
+                            "Demo mode simulated sync",
+                        ),
+                    }
                 }
                 if sync_release
                 else {},
@@ -2740,7 +2825,7 @@ class DeadmanWebServer:
                 return 400, {"ok": False, "error": "invalid_repo", "detail": str(exc)}
             self.demo.cfg.github.repo = clean_repo
             if body.get("message"):
-                self.demo.message_text = str(body["message"])
+                self.demo.set_message(str(body["message"]), source="remote")
             return 200, {
                 "ok": True,
                 "demo_mode": True,
@@ -2753,7 +2838,10 @@ class DeadmanWebServer:
                     "state/cloud_state.json",
                     "state/heartbeat.json",
                 ],
-                "detail": "Demo mode: simulated private repo bootstrap.",
+                "detail": self.demo.tr(
+                    "演示模式：已模拟初始化私有延续仓库。",
+                    "Demo mode: simulated private repo bootstrap.",
+                ),
             }
 
         status, payload = bootstrap_private_repository(
@@ -2783,7 +2871,10 @@ class DeadmanWebServer:
                 return 409, {
                     "ok": False,
                     "error": "trigger_locked",
-                    "detail": "Demo trigger lock is active.",
+                    "detail": self.demo.tr(
+                        "演示模式：触发后只读锁定已激活。",
+                        "Demo trigger lock is active.",
+                    ),
                 }
             self.demo.last_alive_dt = utc_now()
             self.demo.last_alive_source = "web_console"
@@ -2794,7 +2885,7 @@ class DeadmanWebServer:
                 "last_alive_utc": format_utc_datetime(self.demo.last_alive_dt),
                 "last_alive_source": "web_console",
                 "pushed_to_cloud": True,
-                "detail": "Demo mode: timer reset.",
+                "detail": self.demo.tr("演示模式：倒计时已重置。", "Demo mode: timer reset."),
             }
 
         assert self.controller is not None
@@ -2815,7 +2906,10 @@ class DeadmanWebServer:
                 "demo_mode": True,
                 "action": "set_paused",
                 "paused": paused,
-                "detail": f"Demo mode: monitoring {'paused' if paused else 'resumed'}.",
+                "detail": self.demo.tr(
+                    "演示模式：监控已暂停。" if paused else "演示模式：监控已恢复。",
+                    f"Demo mode: monitoring {'paused' if paused else 'resumed'}.",
+                ),
             }
 
         assert self.controller is not None
@@ -2836,9 +2930,10 @@ class DeadmanWebServer:
                 "demo_mode": True,
                 "outcome": "dry_run",
                 "provider": "demo",
-                "detail": (
+                "detail": self.demo.tr(
+                    "演示模式：确认倒计时演练已安全完成（不会公开仓库）。",
                     "Demo mode: confirmation countdown preview completed safely "
-                    "(no public release)."
+                    "(no public release).",
                 ),
             }
 
@@ -2884,17 +2979,26 @@ class DeadmanWebServer:
                     {
                         "channel": "desktop",
                         "ok": True,
-                        "detail": "Demo notification simulated",
+                        "detail": self.demo.tr(
+                            "演示桌面通知已模拟发送",
+                            "Demo notification simulated",
+                        ),
                         "http_status": None,
                     },
                     {
                         "channel": "webhook:telegram",
                         "ok": True,
-                        "detail": "Demo webhook simulated",
+                        "detail": self.demo.tr(
+                            "演示 Webhook 已模拟发送",
+                            "Demo webhook simulated",
+                        ),
                         "http_status": 200,
                     },
                 ],
-                "detail": "Demo mode: simulated test notifications sent.",
+                "detail": self.demo.tr(
+                    "演示模式：模拟测试通知已发送。",
+                    "Demo mode: simulated test notifications sent.",
+                ),
             }
 
         assert self.controller is not None
@@ -2941,7 +3045,7 @@ class DeadmanWebServer:
                 "is_private": True,
                 "auth_source": "demo_memory",
                 "repo": self.demo.cfg.github.repo,
-                "detail": "ok (demo mode)",
+                "detail": self.demo.tr("连通正常（演示模式）", "ok (demo mode)"),
             }
 
         tmp_cfg = DeadmanConfig.from_dict(self.cfg.to_dict(), base_dir=self.cfg.base_dir)
@@ -2984,7 +3088,10 @@ class DeadmanWebServer:
             res = ChannelResult(
                 channel=str(wh.get("name") or f"webhook:{provider}"),
                 ok=True,
-                detail=f"demo_sent:{provider}",
+                detail=self.demo.tr(
+                    f"演示模式：已模拟发送 {provider} Webhook",
+                    f"demo_sent:{provider}",
+                ),
                 http_status=200,
             )
             return 200, {"ok": True, "demo_mode": True, "result": res.to_dict(), **res.to_dict()}
@@ -3050,7 +3157,10 @@ class DeadmanWebServer:
                 "demo_mode": True,
                 "action": "enable_workflow",
                 "workflow_state": "active",
-                "detail": "Demo mode: cloud watchdog workflow re-enabled.",
+                "detail": self.demo.tr(
+                    "演示模式：云端看门狗工作流已重新启用。",
+                    "Demo mode: cloud watchdog workflow re-enabled.",
+                ),
             }
 
         if self.controller is None or self.controller.github_sync is None:
@@ -3075,15 +3185,36 @@ class DeadmanWebServer:
 
         if self.demo is not None:
             demo_backend = self.demo
+            is_en = demo_backend.is_english()
 
             def _demo_worker(job: BackgroundJob) -> Dict[str, Any]:
-                steps = [
-                    ("discover", "Scanning AstrBot data directory (read-only)..."),
-                    ("build", "Building sanitized ZIP64 archive (4-tier plugin rules applied)..."),
-                    ("audit", "Running 7-gate independent zero-leak auditor..."),
-                    ("audit", "7/7 gates PASSED (0 hits, 148 files, 3 SQLite DBs verified)."),
-                    ("upload", "Simulating atomic upload-before-delete Release sync..."),
-                ]
+                if is_en:
+                    steps = [
+                        ("discover", "Scanning AstrBot data directory (read-only)..."),
+                        (
+                            "build",
+                            "Building sanitized ZIP64 archive (4-tier plugin rules applied)...",
+                        ),
+                        ("audit", "Running 7-gate independent zero-leak auditor..."),
+                        ("audit", "7/7 gates PASSED (0 hits, 148 files, 3 SQLite DBs verified)."),
+                        ("upload", "Simulating atomic upload-before-delete Release sync..."),
+                    ]
+                    done_detail = (
+                        "Demo mode: simulated backup sync completed with 7/7 audit PASS."
+                    )
+                else:
+                    steps = [
+                        ("discover", "正在只读扫描 AstrBot 数据目录..."),
+                        ("build", "正在构建脱敏 ZIP64 归档（应用 4 级插件策略）..."),
+                        ("audit", "正在运行 7 项独立零泄露审计门禁..."),
+                        (
+                            "audit",
+                            "7/7 项审计门禁全部通过（0 命中，已核验 148 个文件与 "
+                            "3 个 SQLite 数据库）。",
+                        ),
+                        ("upload", "正在模拟先上传后删除的原子 Release 同步..."),
+                    ]
+                    done_detail = "演示模式：模拟备份同步已完成，7/7 项零泄露审计通过。"
                 for stage, msg in steps:
                     job.append_event("log", {"stage": stage, "message": msg})
                     time.sleep(0.05)
@@ -3093,16 +3224,28 @@ class DeadmanWebServer:
                     "demo_mode": True,
                     "uploaded": True,
                     "archive_sha256": demo_backend.last_backup_sha256,
-                    "detail": "Demo mode: simulated backup sync completed with 7/7 audit PASS.",
+                    "detail": done_detail,
                 }
 
-            job, active = self.jobs.start_job("backup_sync", _demo_worker)
+            start_msg = (
+                "Started job 'backup_sync'."
+                if is_en
+                else "已启动演示模式备份同步任务。"
+            )
+            job, active = self.jobs.start_job(
+                "backup_sync",
+                _demo_worker,
+                start_message=start_msg,
+            )
             if job is None:
                 return 409, {
                     "ok": False,
                     "error": "job_already_running",
                     "active_job": active,
-                    "detail": "A backup-sync job is already running.",
+                    "detail": demo_backend.tr(
+                        "演示模式：已有备份同步任务正在运行中。",
+                        "A backup-sync job is already running.",
+                    ),
                 }
             return 202, {"ok": True, "job_id": job.job_id, "job": job.summary()}
 
@@ -3161,14 +3304,20 @@ class DeadmanWebServer:
                 return 409, {
                     "ok": False,
                     "error": "trigger_locked",
-                    "detail": "Demo trigger lock is active.",
+                    "detail": self.demo.tr(
+                        "演示模式：触发后只读锁定已激活。",
+                        "Demo trigger lock is active.",
+                    ),
                 }
             self.demo.cfg.armed = True
             return 200, {
                 "ok": True,
                 "demo_mode": True,
                 "armed": True,
-                "detail": "Demo mode: switch armed in safe rehearsal memory only.",
+                "detail": self.demo.tr(
+                    "演示模式：开关已在安全演练内存中启用。",
+                    "Demo mode: switch armed in safe rehearsal memory only.",
+                ),
             }
 
         assert self.controller is not None
@@ -3238,7 +3387,7 @@ class DeadmanWebServer:
                 "ok": True,
                 "demo_mode": True,
                 "armed": False,
-                "detail": "Demo mode: switch disarmed.",
+                "detail": self.demo.tr("演示模式：开关已解除武装。", "Demo mode: switch disarmed."),
             }
 
         assert self.controller is not None
@@ -3265,7 +3414,10 @@ class DeadmanWebServer:
                 "demo_mode": True,
                 "trigger_locked": False,
                 "armed": False,
-                "detail": "Demo mode: post-trigger lock cleared.",
+                "detail": self.demo.tr(
+                    "演示模式：触发后只读锁定已解除。",
+                    "Demo mode: post-trigger lock cleared.",
+                ),
             }
 
         assert self.controller is not None
@@ -3283,8 +3435,9 @@ class DeadmanWebServer:
             return 200, {
                 "ok": True,
                 "demo_mode": True,
-                "detail": (
-                    f"Demo mode: scheduled tasks {'installed' if install else 'uninstalled'}."
+                "detail": self.demo.tr(
+                    "演示模式：计划任务已安装。" if install else "演示模式：计划任务已卸载。",
+                    f"Demo mode: scheduled tasks {'installed' if install else 'uninstalled'}.",
                 ),
                 "tasks": list(self.demo.tasks),
             }

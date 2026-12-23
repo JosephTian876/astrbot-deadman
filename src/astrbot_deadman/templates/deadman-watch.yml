@@ -98,8 +98,8 @@ jobs:
               "paused_updated_at_utc": None,
               "warning_hours": 48.0,
               "trigger_hours": 72.0,
-              "popup_seconds": 120,
-              "cloud_grace_minutes": 30,
+              "popup_seconds": 300,
+              "cloud_grace_minutes": 15,
               "backup_interval_days": 7,
               "last_alive_utc": None,
               "last_alive_source": "",
@@ -895,9 +895,9 @@ jobs:
               except (TypeError, ValueError):
                   trigger_hours = 72.0
               try:
-                  grace_minutes = max(0.0, float(hb.get("cloud_grace_minutes", 30)))
+                  grace_minutes = max(0.0, float(hb.get("cloud_grace_minutes", 15)))
               except (TypeError, ValueError):
-                  grace_minutes = 30.0
+                  grace_minutes = 15.0
 
               threshold_hours = trigger_hours + (grace_minutes / 60.0)
               remaining_hours: Optional[float] = (

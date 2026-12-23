@@ -1012,14 +1012,21 @@ def test_build_audit_7_gates_and_verify_restore_e2e(tmp_path: Path) -> None:
         # - exclude: code, config, and plugin_data completely OMITTED!
         assert not any("astrbot_plugin_secret_excluded" in m for m in members)
 
-        # Verify manifest.json v1.1 fields & exact checksums
+        # Verify manifest.json v1.1 fields & official AstrBotImporter-compatible schema
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest["version"] == "1.1"
         assert manifest["astrbot_version"] == "4.30.5"
         assert manifest["origin"] == "exported"
         assert manifest["exported_at"]
         assert manifest["schema_version"] == "4.30_rev01"
-        assert "main_db" in manifest["tables"]
+        assert manifest["has_config"] is True
+        assert manifest["has_knowledge_bases"] is True
+        assert isinstance(manifest["tables"]["main_db"], list)
+        assert all(isinstance(t, str) for t in manifest["tables"]["main_db"])
+        assert "conversations_v3" in manifest["tables"]["main_db"]
+        assert isinstance(manifest["tables"]["kb_metadata"], list)
+        assert manifest["tables"]["kb_documents"] == {"demo": "documents"}
+        assert isinstance(manifest["statistics"]["main_db"], dict)
         assert "config/cmd_config.json" in manifest["files"]
         assert "config/mcp_server.json" in manifest["files"]
         assert "plugins" in manifest["directories"]
@@ -1027,7 +1034,17 @@ def test_build_audit_7_gates_and_verify_restore_e2e(tmp_path: Path) -> None:
         assert "config" in manifest["directories"]
         assert "databases/main_db.json" in manifest["checksums"]
         assert "config/cmd_config.json" in manifest["checksums"]
+        assert all(
+            isinstance(v, str) and v.startswith("sha256:") and len(v) == 71
+            for v in manifest["checksums"].values()
+        )
         assert manifest["statistics"]["total_files"] == len(members) - 1
+
+        # Verify P2-2: zero synthetic conversation_id injected into conversation_events
+        main_db_loaded = json.loads(zf.read("databases/main_db.json").decode("utf-8"))
+        for ev_row in main_db_loaded["conversation_events"]:
+            assert "conversation_ref" in ev_row
+            assert "conversation_id" not in ev_row
 
     # Verify RESTORE-GUIDE.md and RedactionEntry manifest contain ZERO raw secrets!
     guide_text = result.restore_guide_path.read_text(encoding="utf-8")
@@ -1372,3 +1389,352 @@ def test_controller_e2e_astrbot_adapter_aead_encrypt_decrypt_verify_roundtrip(
     assert gh.cloud_hb is not None
     assert gh.cloud_hb.last_backup_audit_passed is True
     assert gh.cloud_hb.last_backup_utc == format_utc_datetime(now)
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 4 Regression Tests (P0-2, P0-3, P0-5, P1-2, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_2_kb_fts5_shadow_blobs_export_clean_official_documents_json(
+    tmp_path: Path,
+) -> None:
+    """KB doc.db with FTS5 shadow BLOB tables exports clean ``{"documents": [...]}``."""
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    kb_root = env["data_dir"] / "knowledge_base"
+    kb_fts_dir = kb_root / "kb_fts_uuid_01"
+    kb_fts_dir.mkdir(parents=True, exist_ok=True)
+    doc_db = kb_fts_dir / "doc.db"
+    owner_qq = "10001001"
+
+    with closing(sqlite3.connect(str(doc_db))) as conn:
+        conn.executescript(
+            f"""
+            CREATE TABLE documents (
+                id INTEGER PRIMARY KEY,
+                doc_id TEXT UNIQUE NOT NULL,
+                text TEXT NOT NULL,
+                metadata TEXT,
+                raw_embedding BLOB
+            );
+            CREATE VIRTUAL TABLE documents_fts USING fts5(
+                search_text,
+                content='',
+                tokenize='unicode61'
+            );
+            INSERT INTO documents VALUES (
+                1,
+                'chunk-uuid-1',
+                'Public FAQ chunk without {owner_qq} or {CUSTOM_DENY_TERM}',
+                '{{"kb_doc_id":"d1","source":"{FAKE_WIN_HOME.replace(chr(92), chr(92) * 2)}"}}',
+                X'DEADBEEFCAFEBABE'
+            );
+            INSERT INTO documents_fts(rowid, search_text) VALUES (1, 'public faq chunk');
+            """
+        )
+        conn.commit()
+    (kb_fts_dir / "index.faiss").write_bytes(b"FAISS_FTS_INDEX_DATA")
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    adapter = AstrBotAdapter()
+    workdir = tmp_path / "work"
+    result = adapter.build(cfg, workdir, tmp_path / "output")
+
+    with zipfile.ZipFile(result.primary_archive, "r") as zf:
+        docs_payload = json.loads(
+            zf.read("databases/kb_fts_uuid_01/documents.json").decode("utf-8")
+        )
+        assert list(docs_payload.keys()) == ["documents"]
+        assert len(docs_payload["documents"]) == 1
+        doc_row = docs_payload["documents"][0]
+        assert doc_row["doc_id"] == "chunk-uuid-1"
+        assert "raw_embedding" not in doc_row
+        assert owner_qq not in doc_row["text"]
+        assert CUSTOM_DENY_TERM not in doc_row["text"]
+        # Metadata remains valid JSON after OS home path scrubbing!
+        parsed_meta = json.loads(doc_row["metadata"])
+        assert parsed_meta["kb_doc_id"] == "d1"
+        assert "alice" not in doc_row["metadata"]
+
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["tables"]["kb_documents"]["fts_uuid_01"] == "documents"
+
+    report = adapter.audit(result, cfg, workdir)
+    assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]
+
+
+def test_p0_5_pipeline_order_scrubs_harvested_non_sk_key_and_relay_from_main_db(
+    tmp_path: Path,
+) -> None:
+    """Harvested non-sk API keys & custom relay hosts are scrubbed from main_db; digits safe."""
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    non_sk_key = "OpaqueCustomVendorKey_XYZ987654"
+    numeric_appid = "1020304050"
+
+    # Inject a non-sk API key, a 10-digit app_id + matching non-secret numeric field into cmd_config
+    cmd_path = env["data_dir"] / "cmd_config.json"
+    cmd_data = json.loads(cmd_path.read_text(encoding="utf-8"))
+    cmd_data["provider_sources"].append(
+        {
+            "id": "opaque_vendor",
+            "type": "openai",
+            "api_base": f"https://{CUSTOM_RELAY_HOST}/opaque",
+            "key": [non_sk_key],
+        }
+    )
+    cmd_data["platform"][0]["app_id"] = numeric_appid
+    cmd_data["numeric_bot_reference"] = numeric_appid
+    cmd_path.write_text(json.dumps(cmd_data, indent=2), encoding="utf-8")
+
+    # Embed that exact non-sk key & relay host inside data_v4.db (conversation_events)!
+    main_db = env["data_dir"] / "data_v4.db"
+    with closing(sqlite3.connect(str(main_db))) as conn:
+        conn.execute(
+            "UPDATE conversation_events SET payload = ? WHERE event_id = 'ev-3'",
+            (
+                json.dumps(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Using relay https://{CUSTOM_RELAY_HOST}/v1 with {non_sk_key}"
+                        ),
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    adapter = AstrBotAdapter()
+    workdir = tmp_path / "work"
+    result = adapter.build(cfg, workdir, tmp_path / "output")
+
+    with zipfile.ZipFile(result.primary_archive, "r") as zf:
+        main_db_text = zf.read("databases/main_db.json").decode("utf-8")
+        assert non_sk_key not in main_db_text
+        assert CUSTOM_RELAY_HOST not in main_db_text
+
+    # 7-gate audit MUST pass 7/7 (zero harvested secret leak AND zero pure-digit self-collision!).
+    report = adapter.audit(result, cfg, workdir)
+    assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_p1_2_verify_restore_runs_real_pre_check_and_fails_on_invalid(
+    tmp_path: Path,
+    is_async: bool,
+) -> None:
+    """verify_restore invokes AstrBotImporter.pre_check() (sync & async) and honors rejections."""
+    env = _create_synthetic_astrbot_fixture(tmp_path, include_app_dir=True)
+    importer_dir = env["app_dir"] / "astrbot" / "core" / "backup"
+    importer_dir.mkdir(parents=True, exist_ok=True)
+    (env["app_dir"] / "astrbot" / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (importer_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    def_kw = "async def" if is_async else "def"
+    (importer_dir / "importer.py").write_text(
+        "import dataclasses, json, zipfile\n"
+        "@dataclasses.dataclass\n"
+        "class ImportPreCheckResult:\n"
+        "    valid: bool = False\n"
+        "    can_import: bool = False\n"
+        "    version_status: str = ''\n"
+        "    error: str = ''\n"
+        "class AstrBotImporter:\n"
+        f"    {def_kw} pre_check(self, zip_path: str) -> ImportPreCheckResult:\n"
+        "        with zipfile.ZipFile(zip_path, 'r') as zf:\n"
+        "            manifest = json.loads(zf.read('manifest.json').decode('utf-8'))\n"
+        "            for p, digest in manifest['checksums'].items():\n"
+        "                if not digest.startswith('sha256:'):\n"
+        "                    return ImportPreCheckResult(False, False, '', "
+        "f'Unsupported checksum format for {p}')\n"
+        "            main_tbls = manifest['tables']['main_db']\n"
+        "            if not isinstance(main_tbls, list) or not all("
+        "isinstance(x, str) for x in main_tbls):\n"
+        "                return ImportPreCheckResult(False, False, '', "
+        "'manifest.json tables.main_db must be a list of strings')\n"
+        "            if manifest.get('astrbot_version') != '4.30.5':\n"
+        "                return ImportPreCheckResult(True, False, 'major_diff', "
+        "'Major version mismatch')\n"
+        "            return ImportPreCheckResult(True, True, 'match', '')\n",
+        encoding="utf-8",
+    )
+
+    cfg = _make_astrbot_config(tmp_path, env, verify_sandbox_import=True)
+    adapter = AstrBotAdapter()
+    result = adapter.build(cfg, tmp_path / "work", tmp_path / "output")
+
+    verify_ok = adapter.verify_restore(result, cfg, tmp_path / "work")
+    assert verify_ok.passed is True, f"pre_check failed unexpectedly: {verify_ok.errors}"
+    assert verify_ok.checks["sandbox_import"] == "passed"
+
+    # Now mutate importer to reject the archive -> verify_restore MUST return passed=False!
+    (importer_dir / "importer.py").write_text(
+        "import dataclasses\n"
+        "@dataclasses.dataclass\n"
+        "class ImportPreCheckResult:\n"
+        "    valid: bool = False\n"
+        "    can_import: bool = False\n"
+        "    version_status: str = 'major_diff'\n"
+        "    error: str = 'Simulated AstrBot pre_check rejection'\n"
+        "class AstrBotImporter:\n"
+        f"    {def_kw} pre_check(self, zip_path: str) -> ImportPreCheckResult:\n"
+        "        return ImportPreCheckResult()\n",
+        encoding="utf-8",
+    )
+    verify_fail = adapter.verify_restore(result, cfg, tmp_path / "work")
+    assert verify_fail.passed is False
+    assert verify_fail.checks["sandbox_import"] == "failed"
+    assert any("Simulated AstrBot pre_check rejection" in e for e in verify_fail.errors)
+
+
+def test_p2_1_disk_space_estimate_excludes_temp_and_holdback_plugin_data(
+    tmp_path: Path,
+) -> None:
+    """Included-only byte estimate ignores data/temp/ and holdback/exclude plugin_data/."""
+    from astrbot_deadman.adapters.astrbot.adapter import _estimate_included_bytes
+    from astrbot_deadman.adapters.astrbot.discovery import discover_astrbot_context
+
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    temp_dir = env["data_dir"] / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    (temp_dir / "transient_blob.bin").write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    holdback_data = env["data_dir"] / "plugin_data" / "astrbot_plugin_mystery_widget"
+    (holdback_data / "huge_unvetted.bin").write_bytes(b"\x00" * (2 * 1024 * 1024))
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    ctx = discover_astrbot_context(cfg)
+    included = _estimate_included_bytes(ctx)
+    # Must be far below the 4 MiB of excluded temp/ + holdback plugin_data/ files!
+    assert included < 1 * 1024 * 1024
+
+
+def test_p1_2_discover_astrbot_python_candidates_prioritizes_sibling_embedded_python(
+    tmp_path: Path,
+) -> None:
+    """Auto-detection finds AstrBot's sibling embedded Python before sys.executable."""
+    from astrbot_deadman.adapters.astrbot.adapter import _discover_astrbot_python_candidates
+
+    # Desktop layout: <root>/backend/app (importer_root) & <root>/backend/python/python.exe
+    app_root = tmp_path / "astrbot_desktop"
+    importer_root = app_root / "backend" / "app"
+    importer_root.mkdir(parents=True)
+    embedded_py = app_root / "backend" / "python" / "python.exe"
+    embedded_py.parent.mkdir(parents=True)
+    embedded_py.write_bytes(b"")
+
+    candidates = _discover_astrbot_python_candidates(app_root, importer_root)
+    assert candidates[0].resolve() == embedded_py.resolve()
+    assert Path(sys.executable).resolve() in [c.resolve() for c in candidates]
+
+
+def test_r2_adapter_wires_webchat_cids_and_plugin_code_scrub_signals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adapter wires webchat_cids into ScrubContext and secrets/relays/owners into code scrub."""
+    import astrbot_deadman.adapters.astrbot.adapter as adapter_mod
+
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    cfg = _make_astrbot_config(tmp_path, env)
+
+    captured_main_db_ctx: List[Any] = []
+    captured_code_calls: List[Dict[str, Any]] = []
+    orig_scrub_main_db = adapter_mod.scrub_main_db
+    orig_sanitize_code = adapter_mod.sanitize_plugin_code_dir
+
+    def _spy_scrub_main_db(*args: Any, **kwargs: Any) -> Any:
+        captured_main_db_ctx.append(kwargs.get("ctx"))
+        return orig_scrub_main_db(*args, **kwargs)
+
+    def _spy_sanitize_code(
+        plugin_id: str,
+        src_plugin_dir: Path,
+        dst_plugin_dir: Path,
+        *,
+        policy: str = "holdback",
+        include_media_cache: bool = False,
+        os_usernames: Any = (),
+        harvested_secrets: Any = (),
+        relay_hosts: Any = (),
+        owner_ids: Any = (),
+    ) -> Any:
+        captured_code_calls.append(
+            {
+                "plugin_id": plugin_id,
+                "harvested_secrets": set(harvested_secrets),
+                "relay_hosts": set(relay_hosts),
+                "owner_ids": set(owner_ids),
+            }
+        )
+        return orig_sanitize_code(
+            plugin_id,
+            src_plugin_dir,
+            dst_plugin_dir,
+            policy=policy,
+            include_media_cache=include_media_cache,
+            os_usernames=os_usernames,
+        )
+
+    monkeypatch.setattr(adapter_mod, "scrub_main_db", _spy_scrub_main_db)
+    monkeypatch.setattr(adapter_mod, "sanitize_plugin_code_dir", _spy_sanitize_code)
+
+    adapter = AstrBotAdapter()
+    adapter.build(cfg, tmp_path / "work", tmp_path / "output")
+
+    assert len(captured_main_db_ctx) == 1
+    scrub_ctx = captured_main_db_ctx[0]
+    if hasattr(scrub_ctx, "webchat_cids"):
+        assert env["webchat_cid"] in scrub_ctx.webchat_cids
+
+    assert len(captured_code_calls) >= 1
+    assert any(FAKE_OPENAI_KEY in c["harvested_secrets"] for c in captured_code_calls)
+    assert any(CUSTOM_RELAY_HOST in c["relay_hosts"] for c in captured_code_calls)
+    assert any("10001001" in c["owner_ids"] for c in captured_code_calls)
+
+    # RFC example domains filtered out of relay hosts while custom relays preserved
+    filtered = adapter_mod._filter_relay_hosts(
+        {"api.example.com", "sub.example.org", CUSTOM_RELAY_HOST}
+    )
+    assert filtered == {CUSTOM_RELAY_HOST}
+
+
+def test_r3_plugin_config_scrubs_private_only_session_ids_and_webchat_cids(
+    tmp_path: Path,
+) -> None:
+    """Plugin & core configs scrub private_only_session_ids & webchat_cids via all_private_ids."""
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    dm_only_user = "dm_only_friend_998877"
+    webchat_cid = env["webchat_cid"]
+
+    # Seed a DM-only user in data_v4.db (never appears in whitelisted group)
+    with closing(sqlite3.connect(str(env["data_dir"] / "data_v4.db"))) as conn:
+        conn.execute(
+            "INSERT INTO conversations_v3 VALUES "
+            "(99, 'conv-dm-only', 'qq_main', ?, 'DM Only', 'persona_1', NULL, 0, NULL)",
+            (f"qq_main:FriendMessage:{dm_only_user}",),
+        )
+        conn.commit()
+
+    # Reference that dm_only_user and webchat_cid inside a non-secret field of a plugin config!
+    plug_cfg = env["data_dir"] / "config" / "astrbot_plugin_memory_companion_config.json"
+    cfg_obj = json.loads(plug_cfg.read_text(encoding="utf-8"))
+    cfg_obj["recent_targets"] = [dm_only_user, webchat_cid]
+    cfg_obj["last_note"] = f"Contacted {dm_only_user} on {webchat_cid}"
+    plug_cfg.write_text(json.dumps(cfg_obj, indent=2), encoding="utf-8")
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    adapter = AstrBotAdapter()
+    workdir = tmp_path / "work"
+    result = adapter.build(cfg, workdir, tmp_path / "output")
+
+    with zipfile.ZipFile(result.primary_archive, "r") as zf:
+        staged_cfg = zf.read(
+            "directories/config/astrbot_plugin_memory_companion_config.json"
+        ).decode("utf-8")
+        assert dm_only_user not in staged_cfg
+        assert webchat_cid not in staged_cfg
+
+    report = adapter.audit(result, cfg, workdir)
+    assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]

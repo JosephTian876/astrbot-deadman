@@ -210,14 +210,16 @@ def _render_overview_section(
                 f"   - 解压 `{final_zip_name}` 并检查根目录 `manifest.json` 确认版本与清单。",
                 "   - 先在新版 AstrBot 启动一次生成空白 `data/` 目录，然后停止服务。",
                 (
-                    "   - 将归档内 `directories/config/`、`directories/plugins/`、"
-                    "`directories/plugin_data/`、`directories/persona/`、"
-                    "`directories/knowledge_base/` 按需复制到新实例的 `data/` 目录。"
+                    "   - 将 `config/cmd_config.json`（及可选的 `config/mcp_server.json`）与 "
+                    "`directories/` 下的子目录（如 `directories/config/`、`directories/plugins/`、"
+                    "`directories/plugin_data/`、以及可选的 `directories/t2i_templates/`、"
+                    "`directories/skills/`）按需复制到新实例的 `data/` 目录。"
                 ),
                 (
-                    "   - 参考 `databases/main_db.json` 中的表结构（如 `conversations_v3`、"
-                    "`conversation_events`、`platform_message_history`、`preferences`），"
-                    "导入与目标版本兼容的数据表后重启。"
+                    "   - 参考 `databases/main_db.json` 中的表结构（如 `personas`、"
+                    "`conversations_v3`、`conversation_events`、`platform_message_history`、"
+                    "`preferences`）以及知识库文件 `databases/kb_metadata.json` 与 "
+                    "`databases/kb_<id>/`（文档与 FAISS 索引），按目标版本兼容结构导入后重启。"
                 ),
                 "",
             ]
@@ -268,14 +270,18 @@ def _render_overview_section(
                 f"   - Extract `{final_zip_name}` and inspect `manifest.json`.",
                 "   - Initialize a fresh AstrBot instance once to create `data/`, then stop it.",
                 (
-                    "   - Copy `directories/config/`, `directories/plugins/`, "
-                    "`directories/plugin_data/`, `directories/persona/`, and "
-                    "`directories/knowledge_base/` into your `data/` directory."
+                    "   - Copy `config/cmd_config.json` (and optional `config/mcp_server.json`) "
+                    "along with subdirectories under `directories/` (`directories/config/`, "
+                    "`directories/plugins/`, `directories/plugin_data/`, and optional "
+                    "`directories/t2i_templates/`, `directories/skills/`) into your `data/` "
+                    "directory."
                 ),
                 (
                     "   - Import compatible tables from `databases/main_db.json` "
-                    "(e.g. `conversations_v3`, `conversation_events`, "
-                    "`platform_message_history`, `preferences`) and restart AstrBot."
+                    "(e.g. `personas`, `conversations_v3`, `conversation_events`, "
+                    "`platform_message_history`, `preferences`) as well as "
+                    "`databases/kb_metadata.json` and `databases/kb_<id>/` for knowledge bases, "
+                    "then restart AstrBot."
                 ),
                 "",
             ]

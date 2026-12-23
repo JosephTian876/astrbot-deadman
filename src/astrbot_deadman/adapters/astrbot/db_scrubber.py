@@ -25,7 +25,6 @@ Key architectural properties:
 from __future__ import annotations
 
 import copy
-import fnmatch
 import json
 import logging
 import os
@@ -37,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (
     Any,
+    Collection,
     Dict,
     FrozenSet,
     Iterable,
@@ -50,6 +50,8 @@ from typing import (
 
 from astrbot_deadman.adapters.astrbot.config_scrubber import (
     DEFAULT_OFFICIAL_API_HOSTS,
+    scrub_known_indicators_in_text,
+    scrub_os_home_paths,
     scrub_plugin_config,
     scrub_text_value,
 )
@@ -57,12 +59,14 @@ from astrbot_deadman.adapters.astrbot.plugin_rules.loader import (
     JsonTransformRule,
     PluginRule,
     SqliteRule,
+    match_rule_glob,
     normalize_plugin_key,
 )
 from astrbot_deadman.adapters.astrbot.umo import (
     PRIVATE_ONLY_PLATFORMS,
     compute_anon_group_id,
     extract_group_id,
+    extract_sender_id_from_umo,
     extract_webchat_cid,
     is_group_whitelisted,
     is_private_umo,
@@ -137,7 +141,7 @@ _SENSITIVE_PREF_KEY_GLOBS: Tuple[str, ...] = (
     "private_chat:*",
 )
 
-# Runtime state / secrets stripped from plugin CODE directories (data/plugins/<name>/).
+# Runtime state / secrets / tests stripped from plugin CODE dirs (data/plugins/<name>/).
 _PLUGIN_CODE_SKIP_DIRS: FrozenSet[str] = frozenset(
     {
         "__pycache__",
@@ -151,6 +155,11 @@ _PLUGIN_CODE_SKIP_DIRS: FrozenSet[str] = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         ".cache",
+        "tests",
+        "test",
+        "__tests__",
+        "fixtures",
+        "benchmarks",
     }
 )
 
@@ -239,9 +248,66 @@ _GENERIC_TEXT_SUFFIXES: FrozenSet[str] = frozenset(
     {".txt", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"}
 )
 
-_SQLITE_PRIVATE_SCOPE_VALUES: FrozenSet[str] = frozenset(
-    {"private", "dm", "friend", "user", "owner", "direct", "p2p"}
+_PLUGIN_CODE_TEXT_SUFFIXES: FrozenSet[str] = frozenset(
+    {
+        ".bat",
+        ".cfg",
+        ".css",
+        ".csv",
+        ".htm",
+        ".html",
+        ".ini",
+        ".j2",
+        ".jinja",
+        ".jinja2",
+        ".js",
+        ".json",
+        ".jsx",
+        ".md",
+        ".mjs",
+        ".ps1",
+        ".py",
+        ".pyi",
+        ".rst",
+        ".sh",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".txt",
+        ".xml",
+        ".yaml",
+        ".yml",
+    }
 )
+_MAX_PLUGIN_CODE_TEXT_BYTES = 10 * 1024 * 1024  # 10 MiB
+
+_RULE_SKIP_DIR_NAMES: FrozenSet[str] = frozenset(
+    {
+        "browser_profile",
+        "extensions",
+        "persona_backups",
+        "huawei_health",
+        "cache",
+        ".cache",
+        "tmp",
+        "temp",
+        "logs",
+    }
+)
+
+_SQLITE_PRIVATE_SCOPE_VALUES: FrozenSet[str] = frozenset(
+    {"private", "dm", "friend", "user", "owner", "direct", "p2p", "personal", "private_pair"}
+)
+
+_SQLITE_PRIVATE_VISIBILITY_VALUES: FrozenSet[str] = frozenset(
+    {"private", "private_pair", "owner", "dm", "direct"}
+)
+
+
+def _configure_sqlite_conn(conn: sqlite3.Connection) -> None:
+    """Apply safe UTF-8 decoding and row factory so binary bytes in TEXT columns never crash."""
+    conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
+    conn.row_factory = sqlite3.Row
 
 
 class SymlinkEscapeError(ValueError):
@@ -372,6 +438,91 @@ def _fts5_is_external_content(conn: sqlite3.Connection, table_name: str) -> bool
     )
 
 
+def _fts5_is_contentless(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    if not row or not row[0]:
+        return False
+    sql_lower = str(row[0]).lower().replace(" ", "")
+    return "content=''" in sql_lower or 'content=""' in sql_lower
+
+
+def _reset_contentless_fts5_tables(conn: sqlite3.Connection) -> None:
+    """Recreate contentless (``content=''``) FTS5 tables cleanly so deleted tokens never survive."""
+    for fts_tbl in _detect_fts5_tables(conn):
+        if not _fts5_is_contentless(conn, fts_tbl):
+            continue
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (fts_tbl,),
+        ).fetchone()
+        if not row or not row[0]:
+            continue
+        create_sql = str(row[0])
+        try:
+            conn.execute(f"DROP TABLE IF EXISTS {_quote_ident(fts_tbl)}")
+            conn.execute(create_sql)
+        except sqlite3.Error as exc:
+            logger.debug("Contentless FTS5 reset skipped for %s: %s", fts_tbl, exc)
+
+
+def _save_and_drop_triggers(conn: sqlite3.Connection, table_name: str) -> List[Tuple[str, str]]:
+    """Temporarily drop triggers on ``table_name`` (e.g. append-only guards) and return SQL."""
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master "
+        "WHERE type = 'trigger' AND tbl_name = ? AND sql IS NOT NULL",
+        (table_name,),
+    ).fetchall()
+    saved = [(str(r[0]), str(r[1])) for r in rows]
+    for trg_name, _ in saved:
+        try:
+            conn.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trg_name)}")
+        except sqlite3.Error:
+            pass
+    return saved
+
+
+def _restore_triggers(conn: sqlite3.Connection, triggers: Sequence[Tuple[str, str]]) -> None:
+    for _name, create_sql in triggers:
+        try:
+            conn.execute(create_sql)
+        except sqlite3.Error:
+            pass
+
+
+def _prune_fk_orphans(conn: sqlite3.Connection, max_passes: int = 6) -> None:
+    """Cascade-delete orphaned child rows reported by ``PRAGMA foreign_key_check``."""
+    for _ in range(max_passes):
+        try:
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        except sqlite3.Error:
+            break
+        if not violations:
+            break
+        by_table: Dict[str, Set[int]] = {}
+        for v in violations:
+            child_tbl = str(v[0])
+            rid = v[1]
+            if rid is not None:
+                by_table.setdefault(child_tbl, set()).add(int(rid))
+        if not by_table:
+            break
+        deleted_any = False
+        for child_tbl, rids in by_table.items():
+            qtbl = _quote_ident(child_tbl)
+            for rid in rids:
+                try:
+                    cur = conn.execute(f"DELETE FROM {qtbl} WHERE rowid = ?", (rid,))
+                    if cur.rowcount and cur.rowcount > 0:
+                        deleted_any = True
+                except sqlite3.Error:
+                    pass
+        if not deleted_any:
+            break
+
+
 def _table_columns_info(conn: sqlite3.Connection, table_name: str) -> List[Tuple[str, str, int]]:
     """Return list of ``(col_name, declared_type_upper, pk_index)``."""
     rows = conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
@@ -382,14 +533,13 @@ def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def _match_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
-    name = rel_posix.rsplit("/", 1)[-1]
-    for pat in patterns:
-        if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(name, pat):
-            return True
-        if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
-            return True
-    return False
+def _match_any_glob(
+    rel_posix: str,
+    patterns: Sequence[str],
+    *,
+    match_basename: bool = False,
+) -> bool:
+    return match_rule_glob(rel_posix, patterns, match_basename=match_basename)
 
 
 # ---------------------------------------------------------------------------
@@ -411,12 +561,38 @@ class ScrubContext:
     plugin_rules: Dict[str, PluginRule] = field(default_factory=dict)
     include_media_cache: bool = False
     group_id_map: Dict[str, str] = field(default_factory=dict)
+    _produced_anon_ids: Set[str] = field(default_factory=set, repr=False)
     harvested_secrets: Set[str] = field(default_factory=set)
+    relay_hosts: Set[str] = field(default_factory=set)
+    harvested_relay_hosts: Set[str] = field(default_factory=set)
+    os_usernames: Set[str] = field(default_factory=set)
     harvested_os_usernames: Set[str] = field(default_factory=set)
+    private_only_session_ids: Set[str] = field(default_factory=set)
+    webchat_cids: Set[str] = field(default_factory=set)
     redactions: List[RedactionEntry] = field(default_factory=list)
 
+    def all_relay_hosts(self) -> Set[str]:
+        return set(self.relay_hosts) | set(self.harvested_relay_hosts)
+
+    def all_os_usernames(self) -> Set[str]:
+        return set(self.os_usernames) | set(self.harvested_os_usernames)
+
+    def all_private_identities(self) -> Set[str]:
+        """Return owner IDs unioned with strict private-only session IDs and WebChat CIDs."""
+        return (
+            set(self.owner_ids)
+            | set(self.private_only_session_ids)
+            | set(self.webchat_cids)
+        )
+
     def resolve_group_id(self, raw_group_id: str, platform_id: str = "") -> str:
-        """Return ``raw_group_id`` if whitelisted, else deterministic anonymized group ID."""
+        """Return ``raw_group_id`` if whitelisted, else deterministic anonymized group ID.
+
+        Idempotent: an already-anonymized group ID produced by this context is
+        returned unchanged.
+        """
+        if raw_group_id in self._produced_anon_ids or raw_group_id.startswith("anon_grp_"):
+            return raw_group_id
         if is_group_whitelisted(raw_group_id, self.whitelist_groups, platform_id=platform_id):
             self.group_id_map[raw_group_id] = raw_group_id
             return raw_group_id
@@ -424,6 +600,7 @@ class ScrubContext:
         if mapped is None:
             mapped = compute_anon_group_id(raw_group_id, self.salt)
             self.group_id_map[raw_group_id] = mapped
+            self._produced_anon_ids.add(mapped)
         return mapped
 
     def sanitize_group_umo(self, raw_umo: str) -> Optional[str]:
@@ -442,9 +619,11 @@ class ScrubContext:
     def scrub_str(self, value: str) -> str:
         scrubbed, _reasons = scrub_text_value(
             value,
-            owner_ids=self.owner_ids,
+            owner_ids=self.all_private_identities(),
             custom_denylist=self.custom_denylist,
             harvested_secrets=self.harvested_secrets,
+            relay_hosts=self.all_relay_hosts(),
+            os_usernames=self.os_usernames,
             harvested_os_usernames=self.harvested_os_usernames,
         )
         return scrubbed
@@ -455,10 +634,11 @@ class ScrubContext:
         if isinstance(value, list):
             return [self.scrub_json_value(item) for item in value]
         if isinstance(value, dict):
+            private_ids = self.all_private_identities()
             out: Dict[str, Any] = {}
             for k, v in value.items():
                 k_str = str(k)
-                if k_str in self.owner_ids:
+                if k_str in private_ids:
                     continue
                 if parse_umo(k_str) is not None and is_private_umo(
                     k_str, platform_types=self.platform_types
@@ -638,7 +818,7 @@ def scrub_main_db(
         snapshot_sqlite_readonly(src_db, snapshot_path)
 
         with closing(sqlite3.connect(str(snapshot_path))) as conn:
-            conn.row_factory = sqlite3.Row
+            _configure_sqlite_conn(conn)
             conn.execute("PRAGMA secure_delete = ON")
 
             all_tables = _list_tables(conn)
@@ -720,6 +900,73 @@ def scrub_main_db(
                     sid = str(row.get("scope_id") or "").strip()
                     if sid:
                         _classify_umo_metadata(sid)
+
+            # Separate regular group members in whitelisted groups from private-only DM users.
+            whitelisted_group_members: Set[str] = set()
+            for row in raw_tables.get("umo_senders", []):
+                raw_umo = str(row.get("umo") or "").strip()
+                sid = str(row.get("sender_id") or "").strip()
+                if not sid or sid in ctx.owner_ids:
+                    continue
+                parsed = parse_umo(raw_umo)
+                if parsed is None or is_private_umo(parsed, platform_types=ctx.platform_types):
+                    continue
+                gid = extract_group_id(parsed, ctx.owner_ids, platform_types=ctx.platform_types)
+                if gid and is_group_whitelisted(
+                    gid, ctx.whitelist_groups, platform_id=parsed.platform_id
+                ):
+                    whitelisted_group_members.add(sid)
+
+            for row in raw_tables.get("conversations_v3", []):
+                raw_umo = str(row.get("umo") or "").strip()
+                parsed = parse_umo(raw_umo)
+                if parsed is None or is_private_umo(parsed, platform_types=ctx.platform_types):
+                    continue
+                gid = extract_group_id(parsed, ctx.owner_ids, platform_types=ctx.platform_types)
+                if gid and is_group_whitelisted(
+                    gid, ctx.whitelist_groups, platform_id=parsed.platform_id
+                ):
+                    emb = extract_sender_id_from_umo(
+                        parsed, ctx.owner_ids, platform_types=ctx.platform_types
+                    )
+                    if emb and emb not in ctx.owner_ids:
+                        whitelisted_group_members.add(emb)
+
+            for row in raw_tables.get("platform_message_history", []):
+                pid = str(row.get("platform_id") or "").strip()
+                uid = str(row.get("user_id") or "").strip()
+                sid = str(row.get("sender_id") or "").strip()
+                if not pid or not uid or not sid or sid in ctx.owner_ids:
+                    continue
+                gid = extract_group_id(
+                    f"{pid}:GroupMessage:{uid}",
+                    ctx.owner_ids,
+                    platform_types=ctx.platform_types,
+                )
+                if (
+                    gid
+                    and (pid, gid) in known_group_pairs
+                    and is_group_whitelisted(gid, ctx.whitelist_groups, platform_id=pid)
+                ):
+                    whitelisted_group_members.add(sid)
+
+            known_group_ids_only = {gid for (_p, gid) in known_group_pairs}
+            private_only_session_ids: Set[str] = (
+                {
+                    s
+                    for s in private_session_ids
+                    if s
+                    and s not in ctx.owner_ids
+                    and s not in private_webchat_cids
+                    and s not in known_group_ids_only
+                    and s not in whitelisted_group_members
+                }
+                | (set(ctx.private_only_session_ids) - whitelisted_group_members)
+            )
+            # Ensure ctx.scrub_str / scrub_json_value also scrub discovered webchat CIDs
+            # and private-only DM session IDs across conversation_events & main_db tables.
+            ctx.webchat_cids.update(private_webchat_cids)
+            ctx.private_only_session_ids.update(private_only_session_ids)
 
             # Pass 2: Scrub each table cleanly.
             scrubbed_tables: Dict[str, List[Dict[str, Any]]] = {}
@@ -846,10 +1093,23 @@ def scrub_main_db(
                             continue
 
                         # Handle UMO-like user_id or compound group user_id.
+                        is_wl_group = False
                         if ":" in uid and parse_umo(uid) is not None:
                             new_umo = ctx.sanitize_group_umo(uid)
                             if new_umo is None:
                                 continue
+                            parsed_u = parse_umo(uid)
+                            gid_u = extract_group_id(
+                                uid, ctx.owner_ids, platform_types=ctx.platform_types
+                            )
+                            is_wl_group = bool(
+                                gid_u
+                                and is_group_whitelisted(
+                                    gid_u,
+                                    ctx.whitelist_groups,
+                                    platform_id=parsed_u.platform_id if parsed_u else pid,
+                                )
+                            )
                             new_uid = new_umo
                         else:
                             canonical_gid = extract_group_id(
@@ -865,6 +1125,9 @@ def scrub_main_db(
                                 or (sid and sid == uid)
                             ):
                                 continue
+                            is_wl_group = is_group_whitelisted(
+                                canonical_gid, ctx.whitelist_groups, platform_id=pid
+                            )
                             mapped_gid = ctx.resolve_group_id(canonical_gid, platform_id=pid)
                             if uid.startswith("room%"):
                                 new_uid = f"room%{mapped_gid}"
@@ -878,11 +1141,15 @@ def scrub_main_db(
                         new_row["user_id"] = new_uid
                         if sid and sid in ctx.owner_ids:
                             new_row["sender_id"] = "<OWNER>"
+                        elif sid and not is_wl_group and sid in private_only_session_ids:
+                            new_row["sender_id"] = "<REDACTED_USER>"
                         elif sid:
                             new_row["sender_id"] = ctx.scrub_str(sid)
                         if isinstance(new_row.get("sender_name"), str):
                             if sid and sid in ctx.owner_ids:
                                 new_row["sender_name"] = "Owner"
+                            elif sid and not is_wl_group and sid in private_only_session_ids:
+                                new_row["sender_name"] = "Member"
                             else:
                                 new_row["sender_name"] = ctx.scrub_str(new_row["sender_name"])
                         if new_row.get("content") is not None:
@@ -927,11 +1194,14 @@ def scrub_main_db(
                                 platform_types=ctx.platform_types,
                                 extra_official_api_hosts=ctx.extra_official_api_hosts,
                                 custom_denylist=ctx.custom_denylist,
+                                known_secrets=ctx.harvested_secrets,
+                                known_relay_hosts=ctx.all_relay_hosts(),
                                 salt=ctx.salt,
                             )
                             new_row["config"] = res.data
                             ctx.redactions.extend(res.redactions)
                             ctx.harvested_secrets.update(res.harvested_secrets)
+                            ctx.harvested_relay_hosts.update(res.harvested_relay_hosts)
                             ctx.harvested_os_usernames.update(res.harvested_os_usernames)
                         out_rows.append(new_row)
                     scrubbed_tables[tbl] = out_rows
@@ -1062,6 +1332,20 @@ def scrub_main_db(
                             continue
                         new_umo = ctx.sanitize_group_umo(raw_umo)
                         if new_umo is None:
+                            continue
+                        parsed_raw = parse_umo(raw_umo)
+                        gid = extract_group_id(
+                            raw_umo, ctx.owner_ids, platform_types=ctx.platform_types
+                        )
+                        is_wl = bool(
+                            gid
+                            and is_group_whitelisted(
+                                gid,
+                                ctx.whitelist_groups,
+                                platform_id=parsed_raw.platform_id if parsed_raw else "",
+                            )
+                        )
+                        if not is_wl and sid in private_only_session_ids:
                             continue
                         new_row = copy.deepcopy(row)
                         new_row["umo"] = new_umo
@@ -1209,10 +1493,11 @@ def scrub_kb_databases(
             "kb_media": [],
         }
         with closing(sqlite3.connect(str(snapshot_path))) as conn:
-            conn.row_factory = sqlite3.Row
+            _configure_sqlite_conn(conn)
             tables = _list_tables(conn)
+            fts_skip = _fts5_shadow_tables(conn) | set(_detect_fts5_tables(conn))
             for tbl in tables:
-                if tbl.startswith("sqlite_") or tbl == "alembic_version":
+                if tbl.startswith("sqlite_") or tbl == "alembic_version" or tbl in fts_skip:
                     continue
                 col_info = _table_columns_info(conn, tbl)
                 rows = conn.execute(f"SELECT * FROM {_quote_ident(tbl)}").fetchall()
@@ -1220,7 +1505,9 @@ def scrub_kb_databases(
                 for row in rows:
                     rec = _deserialize_row(row, col_info)
                     for col, val in list(rec.items()):
-                        if isinstance(val, str):
+                        if isinstance(val, (bytes, bytearray)):
+                            rec[col] = None
+                        elif isinstance(val, str):
                             rec[col] = ctx.scrub_str(val)
                         elif isinstance(val, (dict, list)):
                             rec[col] = ctx.scrub_json_value(val)
@@ -1274,8 +1561,18 @@ def sanitize_plugin_code_dir(
     *,
     policy: PluginPolicy = "holdback",
     include_media_cache: bool = False,
+    os_usernames: Collection[str] = (),
+    harvested_secrets: Collection[str] = (),
+    relay_hosts: Collection[str] = (),
+    owner_ids: Collection[str] = (),
 ) -> PluginScrubReport:
-    """Copy plugin source code cleanly while stripping runtime DBs, secrets, cookies, and caches."""
+    """Copy plugin source code cleanly while stripping runtime DBs, secrets, cookies, and tests.
+
+    Also scrubs OS home paths referencing real/detected ``os_usernames`` (and
+    non-placeholder usernames) plus any real configured ``harvested_secrets``,
+    ``relay_hosts``, and ``owner_ids`` from staged text/JSON/code files while
+    leaving benign documentation placeholder usernames untouched.
+    """
     report = PluginScrubReport(
         plugin_id=plugin_id,
         policy=policy,
@@ -1286,6 +1583,7 @@ def sanitize_plugin_code_dir(
 
     root = src_plugin_dir.resolve()
     dst_plugin_dir.mkdir(parents=True, exist_ok=True)
+    has_indicators = bool(harvested_secrets or relay_hosts or owner_ids)
 
     for dirpath, dirnames, filenames in os.walk(src_plugin_dir, followlinks=False):
         current = Path(dirpath)
@@ -1329,7 +1627,31 @@ def sanitize_plugin_code_dir(
 
             target_file = dst_plugin_dir / rel
             target_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, target_file)
+            copied_scrubbed = False
+            if src_file.suffix.lower() in _PLUGIN_CODE_TEXT_SUFFIXES:
+                try:
+                    if src_file.stat().st_size <= _MAX_PLUGIN_CODE_TEXT_BYTES:
+                        raw_text = src_file.read_text(encoding="utf-8")
+                        scrubbed_text, path_reasons = scrub_os_home_paths(
+                            raw_text,
+                            os_usernames=os_usernames,
+                            preserve_placeholder_users=True,
+                        )
+                        ind_reasons: List[str] = []
+                        if has_indicators:
+                            scrubbed_text, ind_reasons = scrub_known_indicators_in_text(
+                                scrubbed_text,
+                                owner_ids=owner_ids,
+                                harvested_secrets=harvested_secrets,
+                                relay_hosts=relay_hosts,
+                            )
+                        if (path_reasons or ind_reasons) and scrubbed_text != raw_text:
+                            target_file.write_text(scrubbed_text, encoding="utf-8")
+                            copied_scrubbed = True
+                except (OSError, UnicodeDecodeError):
+                    copied_scrubbed = False
+            if not copied_scrubbed:
+                shutil.copy2(src_file, target_file)
             report.files_copied += 1
 
     return report
@@ -1447,24 +1769,256 @@ def _apply_json_transform(
     return ctx.scrub_json_value(result)
 
 
+def _scrub_sqlite_table_generic(
+    conn: sqlite3.Connection,
+    tbl: str,
+    ctx: ScrubContext,
+    *,
+    deleted_rowids_by_table: Dict[str, Set[int]],
+    deleted_private_texts: Set[str],
+    drop_private_rows: bool = True,
+) -> None:
+    """Generically scrub one SQLite table (supports ROWID & WITHOUT ROWID, triggers & FKs)."""
+    col_info = _table_columns_info(conn, tbl)
+    col_names = [c[0] for c in col_info]
+    if not col_names:
+        return
+    qtable = _quote_ident(tbl)
+    qcols = ", ".join(_quote_ident(c) for c in col_names)
+    pk_cols = [c[0] for c in sorted((c for c in col_info if c[2] > 0), key=lambda c: c[2])]
+    single_int_pk = (
+        pk_cols[0]
+        if len(pk_cols) == 1
+        and any(c[0] == pk_cols[0] and "INT" in c[1] for c in col_info)
+        else None
+    )
+
+    has_rowid = True
+    try:
+        rows = conn.execute(f"SELECT rowid AS _dm_rowid, {qcols} FROM {qtable}").fetchall()
+    except sqlite3.Error:
+        has_rowid = False
+        if not pk_cols:
+            return
+        try:
+            rows = conn.execute(f"SELECT {qcols} FROM {qtable}").fetchall()
+        except sqlite3.Error:
+            return
+
+    if not rows:
+        return
+
+    where_clause = (
+        "rowid = ?"
+        if has_rowid
+        else " AND ".join(f"{_quote_ident(c)} = ?" for c in pk_cols)
+    )
+    private_ids = ctx.all_private_identities()
+    to_delete: List[Tuple[Any, ...]] = []
+    to_update: List[Tuple[Dict[str, Any], Tuple[Any, ...]]] = []
+
+    for row in rows:
+        key_tuple: Tuple[Any, ...] = (
+            (int(row["_dm_rowid"]),)
+            if has_rowid
+            else tuple(row[c] for c in pk_cols)
+        )
+        drop = False
+        updates: Dict[str, Any] = {}
+
+        for col in col_names:
+            val = row[col]
+            col_l = col.lower()
+
+            if isinstance(val, int) and not isinstance(val, bool):
+                sval_int = str(val)
+                if col_l in (
+                    "user_id",
+                    "owner_id",
+                    "sender_id",
+                    "creator",
+                    "qq",
+                    "uid",
+                    "member_id",
+                ):
+                    if drop_private_rows and sval_int in private_ids:
+                        drop = True
+                        break
+                    if sval_int in private_ids:
+                        updates[col] = 0
+                    continue
+                if col_l in ("group_id", "chat_id", "room_id", "channel_id", "gid"):
+                    if drop_private_rows and sval_int in private_ids:
+                        drop = True
+                        break
+                    mapped = ctx.resolve_group_id(sval_int)
+                    if mapped != sval_int and mapped.isdigit():
+                        updates[col] = int(mapped)
+                    continue
+                if (
+                    col != single_int_pk
+                    and len(sval_int) >= 5
+                    and sval_int in private_ids
+                ):
+                    updates[col] = 0
+                continue
+
+            if not isinstance(val, str) or not val:
+                continue
+            sval = val.strip()
+            if not sval:
+                continue
+
+            # Unconditionally drop rows belonging to inherently private-only platforms
+            # (e.g. webchat, wecom, weixin_oc) in both unmatched and rule-handled tables.
+            if (
+                col_l in ("platform", "platform_id")
+                and normalize_platform_type(sval) in PRIVATE_ONLY_PLATFORMS
+            ):
+                drop = True
+                break
+
+            if drop_private_rows:
+                if col_l in ("scope", "scope_type", "scope_kind", "chat_type", "session_type"):
+                    if sval.lower() in _SQLITE_PRIVATE_SCOPE_VALUES:
+                        drop = True
+                        break
+                if col_l == "visibility" and sval.lower() in _SQLITE_PRIVATE_VISIBILITY_VALUES:
+                    drop = True
+                    break
+                if col_l in (
+                    "session_id",
+                    "scope_id",
+                    "source_key",
+                    "namespace_scope",
+                ):
+                    compact_lower = sval.replace(" ", "").lower()
+                    if (
+                        ":friendmessage:" in compact_lower
+                        or ":othermessage:" in compact_lower
+                        or "webchat!" in compact_lower
+                        or '"kind":"private"' in compact_lower
+                    ):
+                        drop = True
+                        break
+
+            if col_l in ("umo", "unified_msg_origin", "session_umo") or (
+                ":" in sval and parse_umo(sval) is not None
+            ):
+                new_umo = ctx.sanitize_group_umo(sval)
+                if new_umo is None:
+                    if drop_private_rows:
+                        drop = True
+                        break
+                    updates[col] = "<REDACTED_PRIVATE_UMO>"
+                    continue
+                if new_umo != val:
+                    updates[col] = new_umo
+                continue
+
+            if col_l in (
+                "user_id",
+                "owner_id",
+                "sender_id",
+                "creator",
+                "native_account_id",
+                "actor",
+            ):
+                if sval in private_ids or sval.startswith("webchat!"):
+                    if drop_private_rows:
+                        drop = True
+                        break
+                    updates[col] = "<REDACTED_OWNER>"
+                    continue
+
+            if col_l in ("group_id", "chat_id", "room_id", "channel_id", "gid"):
+                if sval in private_ids or sval.startswith("webchat!"):
+                    if drop_private_rows:
+                        drop = True
+                        break
+                    updates[col] = "<REDACTED_OWNER>"
+                    continue
+                mapped = ctx.resolve_group_id(sval)
+                if mapped != val:
+                    updates[col] = mapped
+                continue
+
+            cleaned = ctx.scrub_str(val)
+            if cleaned != val:
+                updates[col] = cleaned
+
+        if drop:
+            to_delete.append(key_tuple)
+            if has_rowid:
+                deleted_rowids_by_table.setdefault(tbl, set()).add(int(key_tuple[0]))
+            for col in col_names:
+                cell = row[col]
+                if isinstance(cell, str) and len(cell.strip()) >= 8:
+                    deleted_private_texts.add(cell.strip())
+        elif updates:
+            to_update.append((updates, key_tuple))
+
+    if not to_delete and not to_update:
+        return
+
+    saved_triggers = _save_and_drop_triggers(conn, tbl)
+    try:
+        for key_tuple in to_delete:
+            try:
+                conn.execute(f"DELETE FROM {qtable} WHERE {where_clause}", key_tuple)
+            except sqlite3.Error:
+                pass
+
+        for updates, key_tuple in to_update:
+            set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in updates)
+            try:
+                conn.execute(
+                    f"UPDATE {qtable} SET {set_clause} WHERE {where_clause}",
+                    (*updates.values(), *key_tuple),
+                )
+            except sqlite3.IntegrityError:
+                # UNIQUE constraint collision after anonymizing/scrubbing -> delete duplicate row.
+                try:
+                    conn.execute(f"DELETE FROM {qtable} WHERE {where_clause}", key_tuple)
+                except sqlite3.Error:
+                    pass
+            except sqlite3.Error:
+                pass
+    finally:
+        _restore_triggers(conn, saved_triggers)
+
+
 def _scrub_sqlite_with_rule(
     db_path: Path,
     rules: Sequence[SqliteRule],
     ctx: ScrubContext,
 ) -> None:
-    """Apply declarative ``SqliteRule`` definitions with ``secure_delete=ON`` and ``VACUUM``."""
+    """Apply declarative ``SqliteRule`` definitions PLUS mandatory defense-in-depth scrubbing.
+
+    Every non-truncated, non-FTS-shadow user table not explicitly handled by the
+    rule is automatically scrubbed by ``_scrub_sqlite_table_generic()`` (and
+    unlisted columns of rule-handled tables receive a safety-net text scrub),
+    followed by FK orphan pruning, FTS5 cleanup/rebuild, ``secure_delete=ON``,
+    and ``VACUUM``.
+    """
     with closing(sqlite3.connect(str(db_path))) as conn:
-        conn.row_factory = sqlite3.Row
+        _configure_sqlite_conn(conn)
         conn.execute("PRAGMA secure_delete = ON")
         existing_tables = set(_list_tables(conn))
+        fts_tables = set(_detect_fts5_tables(conn))
+        fts_shadows = _fts5_shadow_tables(conn)
         fts_to_rebuild: List[str] = []
         deleted_rowids_by_table: Dict[str, Set[int]] = {}
         deleted_private_texts: Set[str] = set()
+        truncated_tables: Set[str] = set()
+        rule_handled_tables: Set[str] = set()
 
         for rule in rules:
             # 1. Truncate private/audit/cache tables.
             for tbl in rule.truncate_tables:
                 if tbl in existing_tables:
+                    truncated_tables.add(tbl)
+                    rule_handled_tables.add(tbl)
                     try:
                         for r in conn.execute(f"SELECT * FROM {_quote_ident(tbl)}").fetchall():
                             for cell in tuple(r):
@@ -1472,12 +2026,17 @@ def _scrub_sqlite_with_rule(
                                     deleted_private_texts.add(cell.strip())
                     except sqlite3.Error:
                         pass
-                    conn.execute(f"DELETE FROM {_quote_ident(tbl)}")
+                    saved_trgs = _save_and_drop_triggers(conn, tbl)
+                    try:
+                        conn.execute(f"DELETE FROM {_quote_ident(tbl)}")
+                    finally:
+                        _restore_triggers(conn, saved_trgs)
 
             # 2. Delete private rows dynamically checking column existence.
             for pf in rule.delete_where_private:
-                if pf.table not in existing_tables:
+                if pf.table not in existing_tables or pf.table in truncated_tables:
                     continue
+                rule_handled_tables.add(pf.table)
                 cols = {c[0] for c in _table_columns_info(conn, pf.table)}
                 qtable = _quote_ident(pf.table)
 
@@ -1503,7 +2062,14 @@ def _scrub_sqlite_with_rule(
                     if not should_del and pf.umo_column and pf.umo_column in cols:
                         uval = str(row[pf.umo_column] or "").strip()
                         if uval:
-                            if uval.startswith("webchat!") or uval in ctx.owner_ids:
+                            uval_compact = uval.replace(" ", "").lower()
+                            if (
+                                uval.startswith("webchat!")
+                                or uval in ctx.owner_ids
+                                or ":friendmessage:" in uval_compact
+                                or ":othermessage:" in uval_compact
+                                or '"kind":"private"' in uval_compact
+                            ):
                                 should_del = True
                             elif parse_umo(uval) is not None:
                                 if ctx.sanitize_group_umo(uval) is None:
@@ -1528,13 +2094,19 @@ def _scrub_sqlite_with_rule(
                             if isinstance(cell, str) and len(cell.strip()) >= 8:
                                 deleted_private_texts.add(cell.strip())
 
-                for rid in rowids_to_delete:
-                    conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (rid,))
+                if rowids_to_delete:
+                    saved_trgs = _save_and_drop_triggers(conn, pf.table)
+                    try:
+                        for rid in rowids_to_delete:
+                            conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (rid,))
+                    finally:
+                        _restore_triggers(conn, saved_trgs)
 
             # 3. Anonymize group columns.
             for gcol in rule.anonymize_group_columns:
-                if gcol.table not in existing_tables:
+                if gcol.table not in existing_tables or gcol.table in truncated_tables:
                     continue
+                rule_handled_tables.add(gcol.table)
                 cols = {c[0] for c in _table_columns_info(conn, gcol.table)}
                 if gcol.column not in cols:
                     continue
@@ -1551,34 +2123,42 @@ def _scrub_sqlite_with_rule(
                     anon_rows = conn.execute(sql).fetchall()
                 except sqlite3.OperationalError:
                     continue
-                for row in anon_rows:
-                    raw_val = row[1]
-                    if raw_val is None:
-                        continue
-                    sval = str(raw_val).strip()
-                    if not sval:
-                        continue
-                    plat = str(row[2] or "").strip() if has_plat else ""
-                    if gcol.is_umo or parse_umo(sval) is not None:
-                        new_val = ctx.sanitize_group_umo(sval)
-                        if new_val is None:
-                            conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
+                saved_trgs = _save_and_drop_triggers(conn, gcol.table)
+                try:
+                    for row in anon_rows:
+                        raw_val = row[1]
+                        if raw_val is None:
                             continue
-                    else:
-                        if sval in ctx.owner_ids or sval.startswith("webchat!"):
-                            conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
+                        sval = str(raw_val).strip()
+                        if not sval:
                             continue
-                        new_val = ctx.resolve_group_id(sval, platform_id=plat)
-                    if new_val != sval:
-                        conn.execute(
-                            f"UPDATE {qtable} SET {qcol} = ? WHERE rowid = ?",
-                            (new_val, row[0]),
-                        )
+                        plat = str(row[2] or "").strip() if has_plat else ""
+                        if gcol.is_umo or parse_umo(sval) is not None:
+                            new_val = ctx.sanitize_group_umo(sval)
+                            if new_val is None:
+                                conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
+                                continue
+                        else:
+                            if sval in ctx.owner_ids or sval.startswith("webchat!"):
+                                conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
+                                continue
+                            new_val = ctx.resolve_group_id(sval, platform_id=plat)
+                        if new_val != sval:
+                            try:
+                                conn.execute(
+                                    f"UPDATE {qtable} SET {qcol} = ? WHERE rowid = ?",
+                                    (new_val, row[0]),
+                                )
+                            except sqlite3.IntegrityError:
+                                conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (row[0],))
+                finally:
+                    _restore_triggers(conn, saved_trgs)
 
             # 4. Scrub text/JSON columns.
             for tcol in rule.scrub_text_columns:
-                if tcol.table not in existing_tables:
+                if tcol.table not in existing_tables or tcol.table in truncated_tables:
                     continue
+                rule_handled_tables.add(tcol.table)
                 cols = {c[0] for c in _table_columns_info(conn, tcol.table)}
                 valid_cols = [c for c in tcol.columns if c in cols]
                 if not valid_cols:
@@ -1591,30 +2171,63 @@ def _scrub_sqlite_with_rule(
                     ).fetchall()
                 except sqlite3.OperationalError:
                     continue
-                for row in t_rows:
-                    updates: Dict[str, Any] = {}
-                    for c in valid_cols:
-                        val = row[c]
-                        if isinstance(val, str) and val:
-                            cleaned = ctx.scrub_str(val)
-                            if cleaned != val:
-                                updates[c] = cleaned
-                    if updates:
-                        set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in updates)
-                        conn.execute(
-                            f"UPDATE {qtable} SET {set_clause} WHERE rowid = ?",
-                            (*updates.values(), row["_dm_rowid"]),
-                        )
+                saved_trgs = _save_and_drop_triggers(conn, tcol.table)
+                try:
+                    for row in t_rows:
+                        updates: Dict[str, Any] = {}
+                        for c in valid_cols:
+                            val = row[c]
+                            if isinstance(val, str) and val:
+                                cleaned = ctx.scrub_str(val)
+                                if cleaned != val:
+                                    updates[c] = cleaned
+                        if updates:
+                            set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in updates)
+                            try:
+                                conn.execute(
+                                    f"UPDATE {qtable} SET {set_clause} WHERE rowid = ?",
+                                    (*updates.values(), row["_dm_rowid"]),
+                                )
+                            except sqlite3.IntegrityError:
+                                conn.execute(
+                                    f"DELETE FROM {qtable} WHERE rowid = ?",
+                                    (row["_dm_rowid"],),
+                                )
+                finally:
+                    _restore_triggers(conn, saved_trgs)
 
             fts_to_rebuild.extend(rule.fts_rebuild_tables)
 
-        # Also clean standalone FTS5 tables (not external-content) so deleted rows don't survive.
+        # 5. Mandatory defense-in-depth: run generic scrubber on EVERY non-truncated,
+        #    non-FTS-shadow user table not explicitly handled by the rule (and safety-net
+        #    column scrub on rule-handled tables so zero unlisted columns leak!).
+        user_tables = [
+            t
+            for t in sorted(existing_tables)
+            if not t.startswith("sqlite_")
+            and t not in fts_tables
+            and t not in fts_shadows
+            and t not in truncated_tables
+        ]
+        for tbl in user_tables:
+            _scrub_sqlite_table_generic(
+                conn,
+                tbl,
+                ctx,
+                deleted_rowids_by_table=deleted_rowids_by_table,
+                deleted_private_texts=deleted_private_texts,
+                drop_private_rows=(tbl not in rule_handled_tables),
+            )
+
+        # 6. Cascade-prune orphaned FK children & clean standalone/contentless FTS5 tables.
+        _prune_fk_orphans(conn)
         _scrub_standalone_fts5_tables(
             conn,
             ctx,
             deleted_rowids_by_table=deleted_rowids_by_table,
             deleted_private_texts=deleted_private_texts,
         )
+        _reset_contentless_fts5_tables(conn)
         _finalize_sqlite_hygiene(conn, db_path, fts_tables=fts_to_rebuild)
 
 
@@ -1630,7 +2243,7 @@ def _scrub_standalone_fts5_tables(
     del_texts = deleted_private_texts or set()
 
     for fts_tbl in _detect_fts5_tables(conn):
-        if _fts5_is_external_content(conn, fts_tbl):
+        if _fts5_is_external_content(conn, fts_tbl) or _fts5_is_contentless(conn, fts_tbl):
             continue
         col_info = _table_columns_info(conn, fts_tbl)
         col_names = [c[0] for c in col_info]
@@ -1689,7 +2302,7 @@ def _scrub_standalone_fts5_tables(
 def scrub_sqlite_generic(db_path: Path, ctx: ScrubContext) -> None:
     """Generically scrub ANY unknown plugin SQLite DB with ``secure_delete=ON`` + ``VACUUM``."""
     with closing(sqlite3.connect(str(db_path))) as conn:
-        conn.row_factory = sqlite3.Row
+        _configure_sqlite_conn(conn)
         conn.execute("PRAGMA secure_delete = ON")
 
         fts_tables = set(_detect_fts5_tables(conn))
@@ -1703,81 +2316,23 @@ def scrub_sqlite_generic(db_path: Path, ctx: ScrubContext) -> None:
         deleted_private_texts: Set[str] = set()
 
         for tbl in tables:
-            col_info = _table_columns_info(conn, tbl)
-            col_names = [c[0] for c in col_info]
-            if not col_names:
-                continue
-            qtable = _quote_ident(tbl)
-            qcols = ", ".join(_quote_ident(c) for c in col_names)
+            _scrub_sqlite_table_generic(
+                conn,
+                tbl,
+                ctx,
+                deleted_rowids_by_table=deleted_rowids_by_table,
+                deleted_private_texts=deleted_private_texts,
+                drop_private_rows=True,
+            )
 
-            try:
-                rows = conn.execute(f"SELECT rowid AS _dm_rowid, {qcols} FROM {qtable}").fetchall()
-            except sqlite3.Error:
-                continue
-
-            for row in rows:
-                drop = False
-                updates: Dict[str, Any] = {}
-                for col in col_names:
-                    val = row[col]
-                    if not isinstance(val, str) or not val:
-                        continue
-                    col_l = col.lower()
-                    sval = val.strip()
-
-                    # Drop rows clearly scoped to private chats or owner identities.
-                    if col_l in ("scope", "scope_type", "chat_type", "session_type"):
-                        if sval.lower() in _SQLITE_PRIVATE_SCOPE_VALUES:
-                            drop = True
-                            break
-                    if col_l in ("umo", "unified_msg_origin", "session_umo") or (
-                        ":" in sval and parse_umo(sval) is not None
-                    ):
-                        new_umo = ctx.sanitize_group_umo(sval)
-                        if new_umo is None:
-                            drop = True
-                            break
-                        if new_umo != val:
-                            updates[col] = new_umo
-                        continue
-                    if col_l in ("user_id", "owner_id", "sender_id", "creator"):
-                        if sval in ctx.owner_ids or sval.startswith("webchat!"):
-                            drop = True
-                            break
-                    if col_l in ("group_id", "chat_id", "room_id", "channel_id"):
-                        if sval in ctx.owner_ids or sval.startswith("webchat!"):
-                            drop = True
-                            break
-                        mapped = ctx.resolve_group_id(sval)
-                        if mapped != val:
-                            updates[col] = mapped
-                        continue
-
-                    cleaned = ctx.scrub_str(val)
-                    if cleaned != val:
-                        updates[col] = cleaned
-
-                if drop:
-                    rid = int(row["_dm_rowid"])
-                    deleted_rowids_by_table.setdefault(tbl, set()).add(rid)
-                    for col in col_names:
-                        cell = row[col]
-                        if isinstance(cell, str) and len(cell.strip()) >= 8:
-                            deleted_private_texts.add(cell.strip())
-                    conn.execute(f"DELETE FROM {qtable} WHERE rowid = ?", (rid,))
-                elif updates:
-                    set_clause = ", ".join(f"{_quote_ident(c)} = ?" for c in updates)
-                    conn.execute(
-                        f"UPDATE {qtable} SET {set_clause} WHERE rowid = ?",
-                        (*updates.values(), row["_dm_rowid"]),
-                    )
-
+        _prune_fk_orphans(conn)
         _scrub_standalone_fts5_tables(
             conn,
             ctx,
             deleted_rowids_by_table=deleted_rowids_by_table,
             deleted_private_texts=deleted_private_texts,
         )
+        _reset_contentless_fts5_tables(conn)
         _finalize_sqlite_hygiene(conn, db_path, fts_tables=fts_tables)
 
 
@@ -1865,7 +2420,11 @@ def scrub_plugin_data(
 
         for dirpath, dirnames, filenames in os.walk(src_data_dir, followlinks=False):
             current = Path(dirpath)
-            dirnames[:] = [d for d in dirnames if d.lower() not in _PLUGIN_CODE_SKIP_DIRS]
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d.lower() not in _PLUGIN_CODE_SKIP_DIRS and d.lower() not in _RULE_SKIP_DIR_NAMES
+            ]
             for fname in filenames:
                 if fname.lower().endswith(SQLITE_SIDECAR_SUFFIXES):
                     continue
@@ -1880,12 +2439,12 @@ def scrub_plugin_data(
                 if rel_posix in written_resets:
                     continue
 
-                # Evaluate exclude_globs then default_action/include_globs.
-                if _match_any_glob(rel_posix, data_rule.exclude_globs):
+                # Evaluate exclude_globs (any depth) then default_action/include_globs (strict).
+                if _match_any_glob(rel_posix, data_rule.exclude_globs, match_basename=True):
                     report.files_skipped += 1
                     continue
                 if data_rule.default_action == "deny" and not _match_any_glob(
-                    rel_posix, data_rule.include_globs
+                    rel_posix, data_rule.include_globs, match_basename=False
                 ):
                     report.files_skipped += 1
                     continue
@@ -1898,7 +2457,7 @@ def scrub_plugin_data(
                     matched_sq = [
                         sr
                         for sr in data_rule.sqlite
-                        if _match_any_glob(rel_posix, (sr.path_glob,))
+                        if _match_any_glob(rel_posix, (sr.path_glob,), match_basename=False)
                     ]
                     if matched_sq:
                         _scrub_sqlite_with_rule(dst_file, matched_sq, ctx)
@@ -1916,7 +2475,7 @@ def scrub_plugin_data(
                     matched_tx = [
                         tx
                         for tx in data_rule.json_transforms
-                        if _match_any_glob(rel_posix, (tx.path_glob,))
+                        if _match_any_glob(rel_posix, (tx.path_glob,), match_basename=False)
                     ]
                     for tx in matched_tx:
                         transformed = _apply_json_transform(transformed, tx, ctx)
@@ -1997,11 +2556,14 @@ def scrub_plugin_data(
                         platform_types=ctx.platform_types,
                         extra_official_api_hosts=ctx.extra_official_api_hosts,
                         custom_denylist=ctx.custom_denylist,
+                        known_secrets=ctx.harvested_secrets,
+                        known_relay_hosts=ctx.all_relay_hosts(),
                         salt=ctx.salt,
                     )
                     cleaned_obj: Any = res.data
                     ctx.redactions.extend(res.redactions)
                     ctx.harvested_secrets.update(res.harvested_secrets)
+                    ctx.harvested_relay_hosts.update(res.harvested_relay_hosts)
                     ctx.harvested_os_usernames.update(res.harvested_os_usernames)
                 else:
                     cleaned_obj = ctx.scrub_json_value(raw_obj)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import os
@@ -108,6 +109,16 @@ _SPLIT_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
 _PART_SUFFIX_RE = re.compile(r"\.part(\d+)$", re.IGNORECASE)
 _VERSION_MAJOR_MINOR_RE = re.compile(r"^v?(\d+\.\d+)")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_SQLITE_SIDECAR_SUFFIXES: Tuple[str, ...] = ("-wal", "-shm", "-journal")
+_FTS_SHADOW_SUFFIXES: Tuple[str, ...] = (
+    "_fts",
+    "_data",
+    "_idx",
+    "_docsize",
+    "_content",
+    "_config",
+)
+_PROBE_JSON_MARKER = "__DEADMAN_PROBE_JSON__:"
 
 _IGNORED_EXTRA_DIRS: FrozenSet[str] = frozenset(
     {
@@ -232,10 +243,13 @@ def _atomic_write_text(path: Path, content: str) -> Path:
 
 
 def _filter_harvested_secrets(raw_secrets: Iterable[str]) -> Set[str]:
+    """Keep non-numeric secrets of length >= 8 for cross-file scrubbing & Gate 4."""
     cleaned: Set[str] = set()
     for item in raw_secrets:
         val = str(item).strip()
-        if len(val) < 6:
+        if len(val) < 8:
+            continue
+        if val.isdigit():
             continue
         lower = val.lower()
         if lower in _SAFE_HARVEST_IGNORE:
@@ -246,6 +260,208 @@ def _filter_harvested_secrets(raw_secrets: Iterable[str]) -> Set[str]:
     return cleaned
 
 
+_NON_REAL_OS_USERNAMES: FrozenSet[str] = frozenset(
+    {
+        "redacted",
+        "redacted_path",
+        "placeholder",
+        "yourname",
+        "your_name",
+        "your-name",
+        "your_user",
+        "your-user",
+        "username",
+        "<user>",
+        "<username>",
+        "***",
+        "****",
+    }
+)
+
+
+def _filter_os_usernames(raw_usernames: Iterable[str]) -> Set[str]:
+    cleaned: Set[str] = set()
+    for item in raw_usernames:
+        val = str(item).strip()
+        if not val:
+            continue
+        if val.lower() in _NON_REAL_OS_USERNAMES:
+            continue
+        cleaned.add(val)
+    return cleaned
+
+
+def _parse_manifest_sha256(expected_val: Any) -> Optional[str]:
+    """Parse ``sha256:<64-hex>`` (official AstrBot format) or legacy bare ``<64-hex>``."""
+    if not isinstance(expected_val, str):
+        return None
+    cleaned = expected_val.strip().lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[len("sha256:") :].strip()
+    if len(cleaned) != 64 or any(c not in "0123456789abcdef" for c in cleaned):
+        return None
+    return cleaned
+
+
+def _compile_relay_host_patterns(
+    relay_hosts: Iterable[str],
+) -> List[Tuple[str, re.Pattern[str]]]:
+    patterns: List[Tuple[str, re.Pattern[str]]] = []
+    unique_hosts = {str(h).strip().lower() for h in relay_hosts if str(h).strip()}
+    for host in sorted(unique_hosts, key=len, reverse=True):
+        patterns.append(
+            (
+                host,
+                re.compile(
+                    r"(?<![A-Za-z0-9-])" + re.escape(host) + r"(?![A-Za-z0-9-])",
+                    re.IGNORECASE,
+                ),
+            )
+        )
+    return patterns
+
+
+def _scrub_str_harvested(
+    text: str,
+    *,
+    ordered_secrets: Sequence[str],
+    relay_patterns: Sequence[Tuple[str, re.Pattern[str]]],
+) -> str:
+    """Defense-in-depth scrub of harvested non-numeric secrets & custom relay hosts."""
+    if not text or (not ordered_secrets and not relay_patterns):
+        return text
+    current = text
+    for secret in ordered_secrets:
+        if secret in current:
+            current = current.replace(secret, "<REDACTED_SECRET>")
+    if relay_patterns:
+        lower = current.lower()
+        for host, pat in relay_patterns:
+            if host in lower:
+                current = pat.sub("<REDACTED_RELAY>", current)
+                lower = current.lower()
+    return current
+
+
+def _scrub_obj_harvested_json_safe(
+    value: Any,
+    *,
+    ordered_secrets: Sequence[str],
+    relay_patterns: Sequence[Tuple[str, re.Pattern[str]]],
+) -> Any:
+    """Recursively scrub harvested secrets/relay hosts and strip non-JSON-serializable bytes."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    if isinstance(value, str):
+        return _scrub_str_harvested(
+            value,
+            ordered_secrets=ordered_secrets,
+            relay_patterns=relay_patterns,
+        )
+    if isinstance(value, list):
+        return [
+            _scrub_obj_harvested_json_safe(
+                item,
+                ordered_secrets=ordered_secrets,
+                relay_patterns=relay_patterns,
+            )
+            for item in value
+        ]
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                continue
+            new_k = _scrub_str_harvested(
+                str(k),
+                ordered_secrets=ordered_secrets,
+                relay_patterns=relay_patterns,
+            )
+            out[new_k] = _scrub_obj_harvested_json_safe(
+                v,
+                ordered_secrets=ordered_secrets,
+                relay_patterns=relay_patterns,
+            )
+        return out
+    return value
+
+
+def _scrub_text_with_harvest(
+    text: str,
+    *,
+    owner_ids: Iterable[str],
+    custom_denylist: Sequence[str],
+    harvested_secrets: Set[str],
+    relay_hosts: Iterable[str],
+    harvested_os_usernames: Set[str],
+) -> Tuple[str, List[str]]:
+    """Call ``scrub_text_value`` with duck-typed relay/secret args plus defense-in-depth."""
+    kwargs: Dict[str, Any] = {
+        "owner_ids": owner_ids,
+        "custom_denylist": custom_denylist,
+        "harvested_secrets": harvested_secrets,
+        "harvested_os_usernames": harvested_os_usernames,
+    }
+    try:
+        params = inspect.signature(scrub_text_value).parameters
+    except (TypeError, ValueError):
+        params = {}
+    relay_set = {str(h).strip().lower() for h in relay_hosts if str(h).strip()}
+    if "relay_hosts" in params:
+        kwargs["relay_hosts"] = relay_set
+    elif "harvested_relay_hosts" in params:
+        kwargs["harvested_relay_hosts"] = relay_set
+
+    scrubbed, reasons = scrub_text_value(text, **kwargs)
+    ordered_secrets = sorted(_filter_harvested_secrets(harvested_secrets), key=len, reverse=True)
+    relay_patterns = _compile_relay_host_patterns(relay_set)
+    after = _scrub_str_harvested(
+        scrubbed,
+        ordered_secrets=ordered_secrets,
+        relay_patterns=relay_patterns,
+    )
+    if after != scrubbed:
+        reasons = [*reasons, "harvested_secret_or_relay"]
+    return after, reasons
+
+
+def _post_scrub_staged_json_files(
+    paths: Sequence[Path],
+    *,
+    ordered_secrets: Sequence[str],
+    relay_patterns: Sequence[Tuple[str, re.Pattern[str]]],
+) -> None:
+    """Eliminate cross-config secret/relay-host leaks after all configs are harvested."""
+    if not ordered_secrets and not relay_patterns:
+        return
+    for cfg_path in paths:
+        if not cfg_path.is_file():
+            continue
+        try:
+            raw_text = cfg_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        raw_lower = raw_text.lower()
+        needs_scrub = any(s in raw_text for s in ordered_secrets) or any(
+            h in raw_lower for h, _pat in relay_patterns
+        )
+        if not needs_scrub:
+            continue
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            continue
+        cleaned = _scrub_obj_harvested_json_safe(
+            parsed,
+            ordered_secrets=ordered_secrets,
+            relay_patterns=relay_patterns,
+        )
+        _atomic_write_text(cfg_path, json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n")
+
+
+_RFC_EXAMPLE_DOMAINS: Tuple[str, ...] = ("example.com", "example.org", "example.net")
+
+
 def _filter_relay_hosts(
     raw_hosts: Iterable[str],
     extra_official_hosts: Iterable[str] = (),
@@ -253,11 +469,15 @@ def _filter_relay_hosts(
     official = DEFAULT_OFFICIAL_API_HOSTS | frozenset(
         h.strip().lower() for h in extra_official_hosts if h and h.strip()
     )
-    return {
-        norm
-        for host in raw_hosts
-        if (norm := str(host).strip().lower()) and norm not in official
-    }
+    filtered: Set[str] = set()
+    for host in raw_hosts:
+        norm = str(host).strip().lower()
+        if not norm or norm in official:
+            continue
+        if any(norm == dom or norm.endswith(f".{dom}") for dom in _RFC_EXAMPLE_DOMAINS):
+            continue
+        filtered.add(norm)
+    return filtered
 
 
 def _collect_excluded_plugin_names(
@@ -321,6 +541,9 @@ def _detect_main_db_schema_version(
 def _finalize_main_db_tables(
     raw_tables: Mapping[str, List[Dict[str, Any]]],
     scrub_ctx: ScrubContext,
+    *,
+    ordered_secrets: Sequence[str] = (),
+    relay_patterns: Sequence[Tuple[str, re.Pattern[str]]] = (),
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Enforce cross-schema ``main_db.json`` invariants expected by importer & Gate 7."""
     tables: Dict[str, List[Dict[str, Any]]] = {
@@ -328,7 +551,6 @@ def _finalize_main_db_tables(
     }
 
     # 1. Defensively scrub conversations_v3.user_id if present alongside umo.
-    id_to_cid: Dict[Any, str] = {}
     if "conversations_v3" in tables:
         for conv in tables["conversations_v3"]:
             if "user_id" in conv and isinstance(conv["user_id"], str) and conv["user_id"].strip():
@@ -338,18 +560,11 @@ def _finalize_main_db_tables(
                     conv["user_id"] = rewritten
                 else:
                     conv["user_id"] = scrub_ctx.scrub_str(uid_val)
-            resolved_cid = conv.get("cid") or conv.get("conversation_id") or conv.get("id")
-            if conv.get("id") is not None and resolved_cid is not None:
-                id_to_cid[conv["id"]] = str(resolved_cid)
 
-    # 2. Ensure conversation_events carries conversation_id when only conversation_ref exists
-    #    and guarantee zero NULL payloads (including non-terminal context.rebased rows).
+    # 2. Guarantee zero NULL payloads on conversation_events (preserving native schema
+    #    columns such as conversation_ref without injecting synthetic fields).
     if "conversation_events" in tables:
         for ev in tables["conversation_events"]:
-            if "cid" not in ev and "conversation_id" not in ev and "conversation_ref" in ev:
-                mapped_cid = id_to_cid.get(ev["conversation_ref"])
-                if mapped_cid is not None:
-                    ev["conversation_id"] = mapped_cid
             if ev.get("payload") is None:
                 kind = str(ev.get("type") or "").strip()
                 ev["payload"] = {"messages": []} if kind == "context.rebased" else {}
@@ -363,7 +578,109 @@ def _finalize_main_db_tables(
             and str(row.get("platform_type") or "").strip().lower() != "webchat"
         ]
 
+    # 4. Defense-in-depth scrub of harvested non-numeric secrets & custom relay hosts
+    #    plus JSON-safety stripping of any stray binary values.
+    if ordered_secrets or relay_patterns:
+        for tbl_name, rows in list(tables.items()):
+            tables[tbl_name] = [
+                _scrub_obj_harvested_json_safe(
+                    row,
+                    ordered_secrets=ordered_secrets,
+                    relay_patterns=relay_patterns,
+                )
+                for row in rows
+            ]
+
     return tables
+
+
+def _compute_included_dir_bytes(target_dir: Path, root_dir: Path) -> int:
+    """Safely sum byte sizes of files inside ``target_dir`` without escaping ``root_dir``."""
+    if not target_dir.is_dir():
+        return 0
+    try:
+        ensure_within_root(target_dir, root_dir)
+    except SecurityPathError:
+        return 0
+
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(target_dir, followlinks=False):
+        current = Path(dirpath)
+        kept: List[str] = []
+        for d in dirnames:
+            if d.lower() in _IGNORED_EXTRA_DIRS:
+                continue
+            sub = current / d
+            if sub.is_symlink():
+                try:
+                    ensure_within_root(sub, root_dir)
+                except SecurityPathError:
+                    continue
+            kept.append(d)
+        dirnames[:] = kept
+
+        for fname in filenames:
+            if fname.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+                continue
+            fpath = current / fname
+            if fpath.is_symlink():
+                try:
+                    ensure_within_root(fpath, root_dir)
+                except SecurityPathError:
+                    continue
+            try:
+                total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _estimate_included_bytes(ctx: AstrBotDiscoveryContext) -> int:
+    """Estimate bytes strictly over paths that ``AstrBotAdapter.build()`` will include."""
+    total = 0
+    seen_files: Set[Path] = set()
+
+    def _add_file(path: Optional[Path]) -> None:
+        nonlocal total
+        if path is None or not path.is_file():
+            return
+        try:
+            resolved = ensure_within_root(path, ctx.data_dir)
+        except SecurityPathError:
+            return
+        if resolved in seen_files:
+            return
+        seen_files.add(resolved)
+        try:
+            total += resolved.stat().st_size
+        except OSError:
+            pass
+
+    _add_file(ctx.main_db_path)
+    _add_file(ctx.cmd_config_path)
+    _add_file(ctx.data_dir / "mcp_server.json")
+    for ab_file in ctx.abconf_files:
+        _add_file(ab_file)
+
+    for sub_name in ("knowledge_base", "t2i_templates", "skills"):
+        total += _compute_included_dir_bytes(ctx.data_dir / sub_name, ctx.data_dir)
+
+    for plugin in ctx.summary.plugins:
+        pid = plugin.plugin_id
+        policy = plugin.effective_policy
+        if policy == "exclude":
+            continue
+        code_dir = ctx.plugin_code_dirs.get(pid)
+        if code_dir is not None:
+            total += _compute_included_dir_bytes(code_dir, ctx.data_dir)
+        for cfg_file in ctx.plugin_config_files.get(pid, []):
+            _add_file(cfg_file)
+        if policy in ("rule", "generic_scrub"):
+            data_dir = ctx.plugin_data_dirs.get(pid)
+            if data_dir is not None:
+                total += _compute_included_dir_bytes(data_dir, ctx.data_dir)
+
+    return total
 
 
 def _is_forbidden_archive_file(path: Path, *, under_plugins: bool = False) -> bool:
@@ -378,10 +695,26 @@ def _is_forbidden_archive_file(path: Path, *, under_plugins: bool = False) -> bo
     return False
 
 
-def _enforce_clean_plugin_code_dir(dst_code_dir: Path) -> None:
-    """Defense-in-depth removal of any forbidden runtime/credential files in staged code."""
+def _enforce_clean_plugin_code_dir(
+    dst_code_dir: Path,
+    *,
+    os_usernames: Iterable[str] = (),
+) -> None:
+    """Defense-in-depth removal of forbidden runtime/credential files & real OS home paths."""
     if not dst_code_dir.is_dir():
         return
+    uname_patterns: List[Tuple[str, re.Pattern[str]]] = [
+        (
+            uname.lower(),
+            re.compile(
+                r"(?i)(?:[A-Za-z]:(?:\\+|/)Users(?:\\+|/)|/(?:Users|home)/)"
+                + re.escape(uname)
+                + r"(?:(?:\\+|/)[^\s\"'`,;)]*)?"
+            ),
+        )
+        for uname in sorted(_filter_os_usernames(os_usernames), key=len, reverse=True)
+    ]
+
     for root, _dirs, files in os.walk(dst_code_dir, topdown=False):
         cur = Path(root)
         for fname in files:
@@ -391,6 +724,24 @@ def _enforce_clean_plugin_code_dir(dst_code_dir: Path) -> None:
                     fpath.unlink(missing_ok=True)
                 except OSError:
                     pass
+                continue
+            if uname_patterns and fpath.suffix.lower() in _SCRUBBABLE_TEXT_SUFFIXES:
+                try:
+                    text = fpath.read_text(encoding="utf-8-sig", errors="replace")
+                except OSError:
+                    continue
+                lower = text.lower()
+                changed = False
+                for uname_lower, pat in uname_patterns:
+                    if uname_lower in lower and pat.search(text):
+                        text = pat.sub("<REDACTED_PATH>", text)
+                        lower = text.lower()
+                        changed = True
+                if changed:
+                    try:
+                        _atomic_write_text(fpath, text)
+                    except OSError:
+                        pass
         try:
             if not any(cur.iterdir()):
                 cur.rmdir()
@@ -398,35 +749,114 @@ def _enforce_clean_plugin_code_dir(dst_code_dir: Path) -> None:
             pass
 
 
+def _is_fts_or_shadow_table(
+    table_name: str,
+    table_sql: Optional[str],
+    fts_bases: Set[str],
+) -> bool:
+    """Return True if a SQLite table is an FTS virtual table or an FTS5 shadow table."""
+    lower_name = table_name.lower()
+    if lower_name in fts_bases:
+        return True
+    if any(lower_name.endswith(suf) for suf in _FTS_SHADOW_SUFFIXES):
+        return True
+    for base in fts_bases:
+        if lower_name.startswith(f"{base}_"):
+            return True
+    if table_sql:
+        lower_sql = table_sql.lower()
+        if "virtual table" in lower_sql or "using fts5" in lower_sql or "using fts4" in lower_sql:
+            return True
+    return False
+
+
 def _dump_sqlite_tables_scrubbed(
     src_db: Path,
     *,
     scrub_ctx: ScrubContext,
     workdir: Path,
+    ordered_secrets: Sequence[str] = (),
+    relay_patterns: Sequence[Tuple[str, re.Pattern[str]]] = (),
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Snapshot a KB SQLite file strictly read-only and export scrubbed tables as JSON."""
+    """Snapshot a KB SQLite file read-only and export official ``{"documents": [...]}`` JSON.
+
+    Skips SQLite FTS5 virtual & shadow tables (``*_fts``, ``*_data``, ``*_idx``,
+    ``*_docsize``, ``*_content``, ``*_config``) and safely strips any remaining
+    ``bytes``/BLOB cells so ``json.dumps()`` never fails.
+    """
     snap_dir = Path(tempfile.mkdtemp(prefix="astrbot_kb_doc_", dir=str(workdir)))
     try:
         snap_path = snap_dir / "doc.snapshot.db"
         snapshot_sqlite_readonly(src_db, snap_path)
         tables_out: Dict[str, List[Dict[str, Any]]] = {}
         with closing(sqlite3.connect(str(snap_path))) as conn:
+            conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
             conn.row_factory = sqlite3.Row
             tbl_rows = conn.execute(
-                "SELECT name FROM sqlite_master "
+                "SELECT name, sql FROM sqlite_master "
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ).fetchall()
-            for (tbl_name,) in tbl_rows:
-                if tbl_name == "alembic_version":
+
+            fts_bases: Set[str] = set()
+            for tbl_name, tbl_sql in tbl_rows:
+                name_str = str(tbl_name)
+                sql_str = str(tbl_sql or "").lower()
+                if (
+                    "using fts5" in sql_str
+                    or "using fts4" in sql_str
+                    or "virtual table" in sql_str
+                    or name_str.lower().endswith("_fts")
+                ):
+                    fts_bases.add(name_str.lower())
+
+            for tbl_name, tbl_sql in tbl_rows:
+                name_str = str(tbl_name)
+                if name_str == "alembic_version":
                     continue
-                quoted = '"' + str(tbl_name).replace('"', '""') + '"'
+                if _is_fts_or_shadow_table(name_str, tbl_sql, fts_bases):
+                    continue
+                quoted = '"' + name_str.replace('"', '""') + '"'
                 rows = conn.execute(f"SELECT * FROM {quoted}").fetchall()
                 cleaned_rows: List[Dict[str, Any]] = []
                 for row in rows:
-                    rec = {k: row[k] for k in row.keys()}
-                    cleaned_rows.append(scrub_ctx.scrub_json_value(rec))
-                tables_out[str(tbl_name)] = cleaned_rows
-        return tables_out
+                    rec: Dict[str, Any] = {}
+                    for k in row.keys():
+                        val = row[k]
+                        if isinstance(val, (bytes, bytearray, memoryview)):
+                            # Never pass binary BLOBs to json.dumps().
+                            continue
+                        if (
+                            name_str == "documents"
+                            and k == "metadata"
+                            and isinstance(val, str)
+                            and val.strip().startswith("{")
+                        ):
+                            try:
+                                parsed_meta = json.loads(val)
+                            except json.JSONDecodeError:
+                                rec[k] = val
+                            else:
+                                scrubbed_meta = scrub_ctx.scrub_json_value(parsed_meta)
+                                scrubbed_meta = _scrub_obj_harvested_json_safe(
+                                    scrubbed_meta,
+                                    ordered_secrets=ordered_secrets,
+                                    relay_patterns=relay_patterns,
+                                )
+                                rec[k] = json.dumps(scrubbed_meta, ensure_ascii=False)
+                                continue
+                        rec[k] = val
+                    scrubbed_rec = scrub_ctx.scrub_json_value(rec)
+                    scrubbed_rec = _scrub_obj_harvested_json_safe(
+                        scrubbed_rec,
+                        ordered_secrets=ordered_secrets,
+                        relay_patterns=relay_patterns,
+                    )
+                    cleaned_rows.append(scrubbed_rec)
+                tables_out[name_str] = cleaned_rows
+
+        if "documents" in tables_out:
+            return {"documents": tables_out["documents"]}
+        return tables_out if tables_out else {"documents": []}
     finally:
         shutil.rmtree(snap_dir, ignore_errors=True)
 
@@ -437,23 +867,33 @@ def _stage_knowledge_bases(
     staging_dir: Path,
     scrub_ctx: ScrubContext,
     workdir: Path,
-) -> int:
-    """Stage ``databases/kb_metadata.json`` and ``databases/kb_<id>`` artifacts."""
+    ordered_secrets: Sequence[str] = (),
+    relay_patterns: Sequence[Tuple[str, re.Pattern[str]]] = (),
+) -> List[str]:
+    """Stage ``databases/kb_metadata.json`` and ``databases/kb_<id>`` artifacts.
+
+    Returns the sorted list of exported canonical ``kb_id`` values.
+    """
     kb_root = ctx.data_dir / "knowledge_base"
     if not kb_root.is_dir():
-        return 0
+        return []
     try:
         ensure_within_root(kb_root, ctx.data_dir)
     except SecurityPathError:
         logger.warning("Skipping knowledge_base symlink escaping data_dir: %s", kb_root)
-        return 0
+        return []
 
-    kb_exported = 0
+    exported_kb_ids: List[str] = []
     kb_db = kb_root / "kb.db"
     if kb_db.is_file():
         try:
             ensure_within_root(kb_db, ctx.data_dir)
             kb_meta = scrub_kb_databases(kb_root, ctx=scrub_ctx, workdir=workdir)
+            kb_meta = _scrub_obj_harvested_json_safe(
+                kb_meta,
+                ordered_secrets=ordered_secrets,
+                relay_patterns=relay_patterns,
+            )
             meta_dst = staging_dir / "databases" / "kb_metadata.json"
             _atomic_write_text(meta_dst, json.dumps(kb_meta, indent=2, ensure_ascii=False) + "\n")
         except SecurityPathError:
@@ -467,6 +907,7 @@ def _stage_knowledge_bases(
         except SecurityPathError:
             continue
 
+        kb_id = entry.name[3:] if entry.name.startswith("kb_") else entry.name
         kb_dir_name = entry.name if entry.name.startswith("kb_") else f"kb_{entry.name}"
         dst_kb_dir = staging_dir / "databases" / kb_dir_name
         exported_any = False
@@ -478,6 +919,11 @@ def _stage_knowledge_bases(
                 raw_text = docs_json.read_text(encoding="utf-8-sig")
                 parsed = json.loads(raw_text) if raw_text.strip() else {}
                 scrubbed_docs = scrub_ctx.scrub_json_value(parsed)
+                scrubbed_docs = _scrub_obj_harvested_json_safe(
+                    scrubbed_docs,
+                    ordered_secrets=ordered_secrets,
+                    relay_patterns=relay_patterns,
+                )
                 _atomic_write_text(
                     dst_kb_dir / "documents.json",
                     json.dumps(scrubbed_docs, indent=2, ensure_ascii=False) + "\n",
@@ -486,11 +932,12 @@ def _stage_knowledge_bases(
             except (SecurityPathError, OSError, json.JSONDecodeError, UnicodeDecodeError):
                 pass
         else:
-            # Fallback for live AstrBot KB folders storing documents in a SQLite DB.
-            for candidate in sorted(entry.iterdir(), key=lambda p: p.name):
+            # Live AstrBot KB folders store document chunks in doc.db (with FTS5 shadow tables).
+            candidates = sorted(entry.iterdir(), key=lambda p: (p.name != "doc.db", p.name))
+            for candidate in candidates:
                 if not candidate.is_file() or candidate.name.startswith("."):
                     continue
-                if any(candidate.name.lower().endswith(s) for s in ("-wal", "-shm", "-journal")):
+                if any(candidate.name.lower().endswith(s) for s in _SQLITE_SIDECAR_SUFFIXES):
                     continue
                 try:
                     ensure_within_root(candidate, ctx.data_dir)
@@ -498,7 +945,11 @@ def _stage_knowledge_bases(
                     continue
                 if is_sqlite_file(candidate):
                     dumped = _dump_sqlite_tables_scrubbed(
-                        candidate, scrub_ctx=scrub_ctx, workdir=workdir
+                        candidate,
+                        scrub_ctx=scrub_ctx,
+                        workdir=workdir,
+                        ordered_secrets=ordered_secrets,
+                        relay_patterns=relay_patterns,
                     )
                     _atomic_write_text(
                         dst_kb_dir / "documents.json",
@@ -518,9 +969,9 @@ def _stage_knowledge_bases(
                 pass
 
         if exported_any:
-            kb_exported += 1
+            exported_kb_ids.append(kb_id)
 
-    return kb_exported
+    return exported_kb_ids
 
 
 def _stage_extra_directory(
@@ -573,6 +1024,11 @@ def _stage_extra_directory(
             dst_file = dst_dir / rel_posix
             archive_rel = f"{archive_prefix}/{rel_posix}"
 
+            private_ids = (
+                scrub_ctx.all_private_identities()
+                if hasattr(scrub_ctx, "all_private_identities")
+                else scrub_ctx.owner_ids
+            )
             if src_file.suffix.lower() == ".json":
                 try:
                     res = scrub_config_file(
@@ -580,7 +1036,7 @@ def _stage_extra_directory(
                         dst_file,
                         archive_rel_path=archive_rel,
                         is_main_config=False,
-                        owner_ids=scrub_ctx.owner_ids,
+                        owner_ids=private_ids,
                         whitelist_groups=scrub_ctx.whitelist_groups,
                         platform_types=scrub_ctx.platform_types,
                         extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
@@ -597,11 +1053,12 @@ def _stage_extra_directory(
             elif src_file.suffix.lower() in _SCRUBBABLE_TEXT_SUFFIXES:
                 try:
                     text = src_file.read_text(encoding="utf-8-sig", errors="replace")
-                    scrubbed, reasons = scrub_text_value(
+                    scrubbed, reasons = _scrub_text_with_harvest(
                         text,
-                        owner_ids=scrub_ctx.owner_ids,
+                        owner_ids=private_ids,
                         custom_denylist=scrub_ctx.custom_denylist,
                         harvested_secrets=harvested_secrets,
+                        relay_hosts=harvested_relay_hosts,
                         harvested_os_usernames=harvested_os_usernames,
                     )
                     if reasons:
@@ -856,34 +1313,127 @@ def _find_astrbot_importer_root(app_dir: Path) -> Optional[Path]:
     return None
 
 
+def _discover_astrbot_python_candidates(
+    app_dir: Optional[Path],
+    importer_root: Path,
+) -> List[Path]:
+    """Find AstrBot's sibling embedded Python / venv interpreters before ``sys.executable``."""
+    raw_candidates: List[Path] = [
+        importer_root.parent / "python" / "python.exe",
+        importer_root.parent / "python" / "bin" / "python3",
+        importer_root.parent / "python" / "bin" / "python",
+        importer_root / ".venv" / "Scripts" / "python.exe",
+        importer_root / ".venv" / "bin" / "python",
+        importer_root / "venv" / "Scripts" / "python.exe",
+        importer_root / "venv" / "bin" / "python",
+        importer_root.parent / ".venv" / "Scripts" / "python.exe",
+        importer_root.parent / ".venv" / "bin" / "python",
+    ]
+    if app_dir is not None:
+        raw_candidates.extend(
+            [
+                app_dir / "backend" / "python" / "python.exe",
+                app_dir / "backend" / "python" / "bin" / "python3",
+                app_dir / "python" / "python.exe",
+                app_dir / "python" / "bin" / "python3",
+                app_dir / "python" / "bin" / "python",
+                app_dir.parent / "python" / "python.exe",
+                app_dir.parent / "python" / "bin" / "python3",
+                app_dir.parent / "python" / "bin" / "python",
+                app_dir / ".venv" / "Scripts" / "python.exe",
+                app_dir / ".venv" / "bin" / "python",
+                app_dir.parent / ".venv" / "Scripts" / "python.exe",
+                app_dir.parent / ".venv" / "bin" / "python",
+            ]
+        )
+    raw_candidates.append(Path(sys.executable))
+
+    seen: Set[str] = set()
+    ordered: List[Path] = []
+    for candidate in raw_candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            key = os.path.normcase(str(candidate.resolve()))
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            ordered.append(candidate)
+    return ordered
+
+
 def _run_sandbox_importer_subprocess(
     *,
     zip_path: Path,
     importer_root: Path,
     sandbox_dir: Path,
+    app_dir: Optional[Path] = None,
 ) -> Tuple[str, Optional[str]]:
-    """Run an isolated subprocess probe invoking AstrBot's backup importer if available.
+    """Run an isolated subprocess invoking ``AstrBotImporter.pre_check()`` if available.
 
-    Returns ``(status_label, error_message_or_none)``.
+    Auto-detects AstrBot's sibling embedded Python / virtualenv before falling back to
+    ``sys.executable``. Returns ``(status_label, error_message_or_none)``.
     """
     sandbox_data = sandbox_dir / "data"
     sandbox_data.mkdir(parents=True, exist_ok=True)
     probe_script = (
-        "import inspect, json, sys, traceback\n"
+        "import asyncio, inspect, json, sys\n"
         "from pathlib import Path\n"
+        f"MARKER = {_PROBE_JSON_MARKER!r}\n"
+        "def emit(obj):\n"
+        "    print(MARKER + json.dumps(obj, ensure_ascii=True), flush=True)\n"
         "try:\n"
         "    from astrbot.core.backup import importer as imp_mod\n"
         "except ModuleNotFoundError as exc:\n"
-        "    print(json.dumps({'status': 'skipped_missing_runtime_deps', 'detail': str(exc)}))\n"
+        "    emit({'status': 'skipped_missing_runtime_deps', 'detail': str(exc)})\n"
         "    sys.exit(0)\n"
         "except Exception as exc:\n"
-        "    print(json.dumps({'status': 'skipped_importer_load_error', 'detail': str(exc)}))\n"
+        "    emit({'status': 'skipped_importer_load_error', 'detail': str(exc)})\n"
         "    sys.exit(0)\n"
         "zip_path = Path(sys.argv[1])\n"
+        "sandbox_data = Path(sys.argv[2])\n"
         "importer_cls = getattr(imp_mod, 'AstrBotImporter', None)\n"
         "if importer_cls is None:\n"
-        "    print(json.dumps({'status': 'skipped_no_importer_class'}))\n"
+        "    emit({'status': 'skipped_no_importer_class'})\n"
         "    sys.exit(0)\n"
+        "pre_check_fn = getattr(importer_cls, 'pre_check', None)\n"
+        "if callable(pre_check_fn):\n"
+        "    try:\n"
+        "        inst = importer_cls.__new__(importer_cls)\n"
+        "        inst.main_db = None\n"
+        "        inst.kb_manager = None\n"
+        "        inst.config_path = str(sandbox_data / 'cmd_config.json')\n"
+        "        inst.kb_root_dir = str(sandbox_data / 'knowledge_base')\n"
+        "        res = inst.pre_check(str(zip_path))\n"
+        "        if inspect.isawaitable(res):\n"
+        "            res = asyncio.run(res)\n"
+        "        if isinstance(res, dict):\n"
+        "            valid = bool(res.get('valid', False))\n"
+        "            can_import = bool(res.get('can_import', False))\n"
+        "            err = str(res.get('error') or '')\n"
+        "            ver_status = str(res.get('version_status') or '')\n"
+        "            b_ver = str(res.get('backup_version') or '')\n"
+        "            c_ver = str(res.get('current_version') or '')\n"
+        "        else:\n"
+        "            valid = bool(getattr(res, 'valid', False))\n"
+        "            can_import = bool(getattr(res, 'can_import', False))\n"
+        "            err = str(getattr(res, 'error', '') or '')\n"
+        "            ver_status = str(getattr(res, 'version_status', '') or '')\n"
+        "            b_ver = str(getattr(res, 'backup_version', '') or '')\n"
+        "            c_ver = str(getattr(res, 'current_version', '') or '')\n"
+        "        if not valid or not can_import:\n"
+        "            detail = err or (\n"
+        "                f'pre_check rejected archive (valid={valid}, can_import={can_import}, '\n"
+        "                f'version_status={ver_status}, backup={b_ver}, current={c_ver})'\n"
+        "            )\n"
+        "            emit({'status': 'failed', 'detail': detail})\n"
+        "            sys.exit(2)\n"
+        "        emit({'status': 'passed', 'detail': f'pre_check ok ({ver_status})'})\n"
+        "        sys.exit(0)\n"
+        "    except Exception as exc:\n"
+        "        emit({'status': 'failed', 'detail': str(exc)})\n"
+        "        sys.exit(2)\n"
         "check_fn = getattr(importer_cls, 'validate_backup_file', None) or getattr(\n"
         "    importer_cls, 'check_backup_file', None\n"
         ")\n"
@@ -891,16 +1441,18 @@ def _run_sandbox_importer_subprocess(
         "    try:\n"
         "        sig = inspect.signature(check_fn)\n"
         "        if len(sig.parameters) == 1:\n"
-        "            check_fn(str(zip_path))\n"
+        "            res = check_fn(str(zip_path))\n"
         "        else:\n"
         "            inst = importer_cls.__new__(importer_cls)\n"
-        "            check_fn(inst, str(zip_path))\n"
-        "        print(json.dumps({'status': 'passed'}))\n"
+        "            res = check_fn(inst, str(zip_path))\n"
+        "        if inspect.isawaitable(res):\n"
+        "            asyncio.run(res)\n"
+        "        emit({'status': 'passed'})\n"
         "    except Exception as exc:\n"
-        "        print(json.dumps({'status': 'failed', 'detail': str(exc)}))\n"
+        "        emit({'status': 'failed', 'detail': str(exc)})\n"
         "        sys.exit(2)\n"
         "else:\n"
-        "    print(json.dumps({'status': 'passed_module_loaded'}))\n"
+        "    emit({'status': 'passed_module_loaded'})\n"
     )
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
@@ -908,38 +1460,80 @@ def _run_sandbox_importer_subprocess(
         f"{importer_root}{os.pathsep}{existing_pp}" if existing_pp else str(importer_root)
     )
     env["ASTRBOT_ROOT"] = str(sandbox_dir)
+    env["PYTHONIOENCODING"] = "utf-8"
 
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", probe_script, str(zip_path.resolve())],
-            cwd=str(sandbox_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return "failed", "Sandbox AstrBot import check timed out after 60s."
-    except OSError as exc:
-        return "skipped_subprocess_error", f"Unable to launch sandbox subprocess: {exc}"
+    py_candidates = _discover_astrbot_python_candidates(app_dir, importer_root)
+    last_skipped: Tuple[str, Optional[str]] = ("skipped_subprocess_error", None)
 
-    stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    if stdout_lines:
+    for py_exe in py_candidates:
         try:
-            payload = json.loads(stdout_lines[-1])
+            proc = subprocess.run(
+                [
+                    str(py_exe),
+                    "-c",
+                    probe_script,
+                    str(zip_path.resolve()),
+                    str(sandbox_data.resolve()),
+                ],
+                cwd=str(sandbox_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "failed", "Sandbox AstrBot import check timed out after 60s."
+        except OSError as exc:
+            last_skipped = (
+                "skipped_subprocess_error",
+                f"Unable to launch sandbox subprocess: {exc}",
+            )
+            continue
+
+        payload: Optional[Dict[str, Any]] = None
+        for line in reversed(proc.stdout.splitlines()):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(_PROBE_JSON_MARKER):
+                raw_json = stripped[len(_PROBE_JSON_MARKER) :]
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                        break
+                except json.JSONDecodeError:
+                    continue
+
+        if payload is None:
+            stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            if stdout_lines:
+                try:
+                    parsed = json.loads(stdout_lines[-1])
+                    if isinstance(parsed, dict):
+                        payload = parsed
+                except json.JSONDecodeError:
+                    pass
+
+        if payload is not None:
             status = str(payload.get("status") or "unknown")
             detail = str(payload.get("detail") or "")
             if status == "failed":
                 return "failed", f"Sandbox AstrBot import validation failed: {detail}"
+            if status == "skipped_missing_runtime_deps":
+                last_skipped = (status, None)
+                continue
             return status, None
-        except json.JSONDecodeError:
-            pass
 
-    if proc.returncode != 0:
-        stderr_tail = (proc.stderr or "").strip()[-300:]
-        return "failed", f"Sandbox import subprocess exited {proc.returncode}: {stderr_tail}"
-    return "passed", None
+        if proc.returncode != 0:
+            stderr_tail = (proc.stderr or "").strip()[-300:]
+            return "failed", f"Sandbox import subprocess exited {proc.returncode}: {stderr_tail}"
+        return "passed", None
+
+    return last_skipped
 
 
 class AstrBotAdapter(ArchiveAdapter):
@@ -990,10 +1584,13 @@ class AstrBotAdapter(ArchiveAdapter):
         output_path.mkdir(parents=True, exist_ok=True)
 
         _emit_progress(progress_cb, "preflight", "Checking free disk space")
+        included_bytes = _estimate_included_bytes(ctx)
+        if ctx.summary.estimated_size_bytes > 0:
+            included_bytes = min(included_bytes, ctx.summary.estimated_size_bytes)
         for label, directory in (("workdir", workdir_path), ("output_dir", output_path)):
             ok_space, free_bytes, needed_bytes = check_free_disk_space(
                 directory,
-                ctx.summary.estimated_size_bytes,
+                included_bytes,
                 multiplier=2.5,
             )
             if not ok_space:
@@ -1020,6 +1617,17 @@ class AstrBotAdapter(ArchiveAdapter):
             plugin_rules=dict(ctx.matched_rules),
             include_media_cache=bool(cfg.archive.astrbot.include_media_cache),
         )
+        if hasattr(scrub_ctx, "private_only_session_ids"):
+            scrub_ctx.private_only_session_ids.update(
+                getattr(ctx, "private_only_session_ids", set())
+            )
+        if hasattr(scrub_ctx, "webchat_cids"):
+            scrub_ctx.webchat_cids.update(getattr(ctx, "webchat_cids", set()))
+        private_identities: Set[str] = (
+            set(scrub_ctx.all_private_identities())
+            if hasattr(scrub_ctx, "all_private_identities")
+            else set(scrub_ctx.owner_ids)
+        )
         schema_keys = extract_astrbot_schema_secret_keys(ctx.app_dir)
 
         all_redactions: List[RedactionEntry] = []
@@ -1033,40 +1641,20 @@ class AstrBotAdapter(ArchiveAdapter):
             staging_dir = temp_dir / "staging"
             staging_dir.mkdir(parents=True, exist_ok=True)
 
-            # 1. Main database -> databases/main_db.json
-            _emit_progress(progress_cb, "main_db", "Sanitizing AstrBot main database")
-            schema_version = _detect_main_db_schema_version(ctx.main_db_path, ctx.astrbot_version)
-            main_db_tables: Dict[str, List[Dict[str, Any]]] = {}
-            if ctx.main_db_path is not None and ctx.main_db_path.is_file():
-                ensure_within_root(ctx.main_db_path, ctx.data_dir)
-                main_res = scrub_main_db(ctx.main_db_path, ctx=scrub_ctx, workdir=temp_dir)
-                main_db_tables = _finalize_main_db_tables(main_res.tables, scrub_ctx)
-                dropped_private_umos.update(main_res.dropped_private_umos)
+            # 1. Core, multi-profile abconf_*.json, and plugin configs FIRST so all
+            #    harvested secrets, relay hosts, and OS usernames feed into DB/KB/plugin scrubbing.
+            _emit_progress(progress_cb, "config", "Scrubbing core, profile, and plugin configs")
+            staged_config_files: List[Path] = []
 
-            _atomic_write_text(
-                staging_dir / "databases" / "main_db.json",
-                json.dumps(main_db_tables, indent=2, ensure_ascii=False) + "\n",
-            )
-
-            # 2. Knowledge base -> databases/kb_metadata.json & databases/kb_<id>/...
-            _emit_progress(progress_cb, "knowledge_base", "Sanitizing knowledge base databases")
-            kb_exported_count = _stage_knowledge_bases(
-                ctx=ctx,
-                staging_dir=staging_dir,
-                scrub_ctx=scrub_ctx,
-                workdir=temp_dir,
-            )
-
-            # 3. Core configs -> config/cmd_config.json & optional config/mcp_server.json
-            _emit_progress(progress_cb, "config", "Scrubbing core and MCP configuration files")
             if ctx.cmd_config_path is not None and ctx.cmd_config_path.is_file():
                 ensure_within_root(ctx.cmd_config_path, ctx.data_dir)
+                cmd_dst = staging_dir / "config" / "cmd_config.json"
                 cmd_res = scrub_config_file(
                     ctx.cmd_config_path,
-                    staging_dir / "config" / "cmd_config.json",
+                    cmd_dst,
                     archive_rel_path="config/cmd_config.json",
                     is_main_config=True,
-                    owner_ids=scrub_ctx.owner_ids,
+                    owner_ids=private_identities,
                     whitelist_groups=scrub_ctx.whitelist_groups,
                     platform_types=scrub_ctx.platform_types,
                     excluded_plugins=scrub_ctx.excluded_plugins,
@@ -1076,6 +1664,7 @@ class AstrBotAdapter(ArchiveAdapter):
                     custom_denylist=scrub_ctx.custom_denylist,
                     salt=scrub_ctx.salt,
                 )
+                staged_config_files.append(cmd_dst)
                 all_redactions.extend(cmd_res.redactions)
                 harvested_secrets.update(cmd_res.harvested_secrets)
                 harvested_relay_hosts.update(cmd_res.harvested_relay_hosts)
@@ -1085,18 +1674,20 @@ class AstrBotAdapter(ArchiveAdapter):
             if mcp_src.is_file():
                 try:
                     ensure_within_root(mcp_src, ctx.data_dir)
+                    mcp_dst = staging_dir / "config" / "mcp_server.json"
                     mcp_res = scrub_config_file(
                         mcp_src,
-                        staging_dir / "config" / "mcp_server.json",
+                        mcp_dst,
                         archive_rel_path="config/mcp_server.json",
                         is_main_config=False,
-                        owner_ids=scrub_ctx.owner_ids,
+                        owner_ids=private_identities,
                         whitelist_groups=scrub_ctx.whitelist_groups,
                         platform_types=scrub_ctx.platform_types,
                         extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
                         custom_denylist=scrub_ctx.custom_denylist,
                         salt=scrub_ctx.salt,
                     )
+                    staged_config_files.append(mcp_dst)
                     all_redactions.extend(mcp_res.redactions)
                     harvested_secrets.update(mcp_res.harvested_secrets)
                     harvested_relay_hosts.update(mcp_res.harvested_relay_hosts)
@@ -1104,9 +1695,132 @@ class AstrBotAdapter(ArchiveAdapter):
                 except SecurityPathError:
                     logger.warning("Skipping mcp_server.json symlink escaping data_dir.")
 
+            _emit_progress(progress_cb, "plugin_configs", "Scrubbing profile and plugin configs")
+            for ab_file in ctx.abconf_files:
+                try:
+                    ensure_within_root(ab_file, ctx.data_dir)
+                except SecurityPathError:
+                    continue
+                rel = f"directories/config/{ab_file.name}"
+                ab_dst = staging_dir / rel
+                ab_res = scrub_config_file(
+                    ab_file,
+                    ab_dst,
+                    archive_rel_path=rel,
+                    is_main_config=True,
+                    owner_ids=private_identities,
+                    whitelist_groups=scrub_ctx.whitelist_groups,
+                    platform_types=scrub_ctx.platform_types,
+                    excluded_plugins=scrub_ctx.excluded_plugins,
+                    extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
+                    astrbot_schema_secret_keys=schema_keys,
+                    app_dir=ctx.app_dir,
+                    custom_denylist=scrub_ctx.custom_denylist,
+                    salt=scrub_ctx.salt,
+                )
+                staged_config_files.append(ab_dst)
+                all_redactions.extend(ab_res.redactions)
+                harvested_secrets.update(ab_res.harvested_secrets)
+                harvested_relay_hosts.update(ab_res.harvested_relay_hosts)
+                harvested_os_usernames.update(ab_res.harvested_os_usernames)
+
+            for plugin in ctx.summary.plugins:
+                if plugin.effective_policy == "exclude":
+                    continue
+                for cfg_file in ctx.plugin_config_files.get(plugin.plugin_id, []):
+                    try:
+                        ensure_within_root(cfg_file, ctx.data_dir)
+                    except SecurityPathError:
+                        continue
+                    rel = f"directories/config/{cfg_file.name}"
+                    p_dst = staging_dir / rel
+                    p_res = scrub_config_file(
+                        cfg_file,
+                        p_dst,
+                        archive_rel_path=rel,
+                        is_main_config=False,
+                        plugin_dir=ctx.plugin_code_dirs.get(plugin.plugin_id),
+                        plugin_rule=ctx.matched_rules.get(plugin.plugin_id),
+                        owner_ids=private_identities,
+                        whitelist_groups=scrub_ctx.whitelist_groups,
+                        platform_types=scrub_ctx.platform_types,
+                        extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
+                        custom_denylist=scrub_ctx.custom_denylist,
+                        salt=scrub_ctx.salt,
+                    )
+                    staged_config_files.append(p_dst)
+                    all_redactions.extend(p_res.redactions)
+                    harvested_secrets.update(p_res.harvested_secrets)
+                    harvested_relay_hosts.update(p_res.harvested_relay_hosts)
+                    harvested_os_usernames.update(p_res.harvested_os_usernames)
+
+            # Populate ScrubContext with filtered non-numeric secrets, relay hosts, and OS users
+            # BEFORE scrubbing main_db, KBs, plugins, and plugin_data!
+            filtered_secrets = _filter_harvested_secrets(harvested_secrets)
+            filtered_relay_hosts = _filter_relay_hosts(
+                harvested_relay_hosts,
+                cfg.archive.astrbot.extra_official_api_hosts,
+            )
+            filtered_os_usernames = _filter_os_usernames(harvested_os_usernames)
+
+            scrub_ctx.harvested_secrets.update(filtered_secrets)
+            scrub_ctx.harvested_os_usernames.update(filtered_os_usernames)
+            if hasattr(scrub_ctx, "os_usernames"):
+                scrub_ctx.os_usernames.update(filtered_os_usernames)
+            if hasattr(scrub_ctx, "relay_hosts"):
+                scrub_ctx.relay_hosts.update(filtered_relay_hosts)
+            if hasattr(scrub_ctx, "harvested_relay_hosts"):
+                scrub_ctx.harvested_relay_hosts.update(filtered_relay_hosts)
+
+            ordered_secrets = sorted(filtered_secrets, key=len, reverse=True)
+            relay_patterns = _compile_relay_host_patterns(filtered_relay_hosts)
+
+            # Eliminate any cross-config occurrences of harvested secrets or relay hosts.
+            _post_scrub_staged_json_files(
+                staged_config_files,
+                ordered_secrets=ordered_secrets,
+                relay_patterns=relay_patterns,
+            )
+
+            # 2. Main database -> databases/main_db.json (now receives harvested secrets & relays!)
+            _emit_progress(progress_cb, "main_db", "Sanitizing AstrBot main database")
+            schema_version = _detect_main_db_schema_version(ctx.main_db_path, ctx.astrbot_version)
+            main_db_tables: Dict[str, List[Dict[str, Any]]] = {}
+            if ctx.main_db_path is not None and ctx.main_db_path.is_file():
+                ensure_within_root(ctx.main_db_path, ctx.data_dir)
+                main_res = scrub_main_db(ctx.main_db_path, ctx=scrub_ctx, workdir=temp_dir)
+                main_db_tables = _finalize_main_db_tables(
+                    main_res.tables,
+                    scrub_ctx,
+                    ordered_secrets=ordered_secrets,
+                    relay_patterns=relay_patterns,
+                )
+                dropped_private_umos.update(main_res.dropped_private_umos)
+
+            _atomic_write_text(
+                staging_dir / "databases" / "main_db.json",
+                json.dumps(main_db_tables, indent=2, ensure_ascii=False) + "\n",
+            )
+
+            # 3. Knowledge base -> databases/kb_metadata.json & databases/kb_<id>/...
+            _emit_progress(progress_cb, "knowledge_base", "Sanitizing knowledge base databases")
+            exported_kb_ids = _stage_knowledge_bases(
+                ctx=ctx,
+                staging_dir=staging_dir,
+                scrub_ctx=scrub_ctx,
+                workdir=temp_dir,
+                ordered_secrets=ordered_secrets,
+                relay_patterns=relay_patterns,
+            )
+            kb_exported_count = len(exported_kb_ids)
+
             # 4. Plugin code directories -> directories/plugins/<name>/...
             _emit_progress(progress_cb, "plugins", "Sanitizing plugin code directories")
             plugin_dispositions: Dict[str, Dict[str, Any]] = {}
+            try:
+                code_fn_params = inspect.signature(sanitize_plugin_code_dir).parameters
+            except (TypeError, ValueError):
+                code_fn_params = {}
             for plugin in ctx.summary.plugins:
                 pid = plugin.plugin_id
                 policy = plugin.effective_policy
@@ -1120,14 +1834,32 @@ class AstrBotAdapter(ArchiveAdapter):
                     except SecurityPathError:
                         continue
                     dst_code = staging_dir / "directories" / "plugins" / src_code.name
+                    code_kwargs: Dict[str, Any] = {
+                        "policy": policy,
+                        "include_media_cache": bool(cfg.archive.astrbot.include_media_cache),
+                    }
+                    if "os_usernames" in code_fn_params:
+                        code_kwargs["os_usernames"] = filtered_os_usernames
+                    elif "harvested_os_usernames" in code_fn_params:
+                        code_kwargs["harvested_os_usernames"] = filtered_os_usernames
+                    if "harvested_secrets" in code_fn_params:
+                        code_kwargs["harvested_secrets"] = filtered_secrets
+                    if "relay_hosts" in code_fn_params:
+                        code_kwargs["relay_hosts"] = filtered_relay_hosts
+                    if "owner_ids" in code_fn_params:
+                        code_kwargs["owner_ids"] = private_identities
+                    if "ctx" in code_fn_params:
+                        code_kwargs["ctx"] = scrub_ctx
                     code_rep = sanitize_plugin_code_dir(
                         pid,
                         src_code,
                         dst_code,
-                        policy=policy,
-                        include_media_cache=bool(cfg.archive.astrbot.include_media_cache),
+                        **code_kwargs,
                     )
-                    _enforce_clean_plugin_code_dir(dst_code)
+                    _enforce_clean_plugin_code_dir(
+                        dst_code,
+                        os_usernames=filtered_os_usernames,
+                    )
                     plugin_dispositions[pid]["code_files"] = code_rep.files_copied
                     plugin_dispositions[pid]["code_skipped"] = code_rep.files_skipped
 
@@ -1158,63 +1890,7 @@ class AstrBotAdapter(ArchiveAdapter):
                 plugin_dispositions[pid]["data_files"] = data_rep.files_copied
                 plugin_dispositions[pid]["sqlite_scrubbed"] = data_rep.sqlite_scrubbed
 
-            # 6. Multi-profile abconf_*.json & plugin *_config.json -> directories/config/...
-            _emit_progress(progress_cb, "plugin_configs", "Scrubbing profile and plugin configs")
-            for ab_file in ctx.abconf_files:
-                try:
-                    ensure_within_root(ab_file, ctx.data_dir)
-                except SecurityPathError:
-                    continue
-                rel = f"directories/config/{ab_file.name}"
-                ab_res = scrub_config_file(
-                    ab_file,
-                    staging_dir / rel,
-                    archive_rel_path=rel,
-                    is_main_config=True,
-                    owner_ids=scrub_ctx.owner_ids,
-                    whitelist_groups=scrub_ctx.whitelist_groups,
-                    platform_types=scrub_ctx.platform_types,
-                    excluded_plugins=scrub_ctx.excluded_plugins,
-                    extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
-                    astrbot_schema_secret_keys=schema_keys,
-                    app_dir=ctx.app_dir,
-                    custom_denylist=scrub_ctx.custom_denylist,
-                    salt=scrub_ctx.salt,
-                )
-                all_redactions.extend(ab_res.redactions)
-                harvested_secrets.update(ab_res.harvested_secrets)
-                harvested_relay_hosts.update(ab_res.harvested_relay_hosts)
-                harvested_os_usernames.update(ab_res.harvested_os_usernames)
-
-            for plugin in ctx.summary.plugins:
-                if plugin.effective_policy == "exclude":
-                    continue
-                for cfg_file in ctx.plugin_config_files.get(plugin.plugin_id, []):
-                    try:
-                        ensure_within_root(cfg_file, ctx.data_dir)
-                    except SecurityPathError:
-                        continue
-                    rel = f"directories/config/{cfg_file.name}"
-                    p_res = scrub_config_file(
-                        cfg_file,
-                        staging_dir / rel,
-                        archive_rel_path=rel,
-                        is_main_config=False,
-                        plugin_dir=ctx.plugin_code_dirs.get(plugin.plugin_id),
-                        plugin_rule=ctx.matched_rules.get(plugin.plugin_id),
-                        owner_ids=scrub_ctx.owner_ids,
-                        whitelist_groups=scrub_ctx.whitelist_groups,
-                        platform_types=scrub_ctx.platform_types,
-                        extra_official_api_hosts=scrub_ctx.extra_official_api_hosts,
-                        custom_denylist=scrub_ctx.custom_denylist,
-                        salt=scrub_ctx.salt,
-                    )
-                    all_redactions.extend(p_res.redactions)
-                    harvested_secrets.update(p_res.harvested_secrets)
-                    harvested_relay_hosts.update(p_res.harvested_relay_hosts)
-                    harvested_os_usernames.update(p_res.harvested_os_usernames)
-
-            # 7. Optional directories/t2i_templates/ & directories/skills/
+            # 6. Optional directories/t2i_templates/ & directories/skills/
             _emit_progress(progress_cb, "extras", "Staging t2i_templates and skills")
             for extra_name in ("t2i_templates", "skills"):
                 _stage_extra_directory(
@@ -1234,7 +1910,7 @@ class AstrBotAdapter(ArchiveAdapter):
             harvested_secrets.update(scrub_ctx.harvested_secrets)
             harvested_os_usernames.update(scrub_ctx.harvested_os_usernames)
 
-            # 8. Build manifest.json (version="1.1") with exact SHA-256 checksums for all members.
+            # 7. Build official AstrBot v1.1 manifest.json (AstrBotImporter.pre_check compatible).
             _emit_progress(progress_cb, "manifest", "Generating manifest.json (v1.1)")
             exported_at_iso = format_utc_datetime(utc_now()) or ""
             ordered_members: List[Tuple[str, Path]] = []
@@ -1249,7 +1925,7 @@ class AstrBotAdapter(ArchiveAdapter):
             checksums_map: Dict[str, str] = {}
             total_uncompressed_bytes = 0
             for rel_posix, fpath in ordered_members:
-                checksums_map[rel_posix] = compute_file_sha256(fpath)
+                checksums_map[rel_posix] = f"sha256:{compute_file_sha256(fpath)}"
                 total_uncompressed_bytes += fpath.stat().st_size
 
             dirs_root = staging_dir / "directories"
@@ -1263,20 +1939,41 @@ class AstrBotAdapter(ArchiveAdapter):
                 else []
             )
             config_files = [rel for rel, _ in ordered_members if rel.startswith("config/")]
-            manifest_tables: Dict[str, Dict[str, int]] = {
-                "main_db": {tbl: len(rows) for tbl, rows in sorted(main_db_tables.items())}
+
+            main_db_row_counts: Dict[str, int] = {
+                tbl: len(rows) for tbl, rows in sorted(main_db_tables.items())
             }
+            kb_meta_table_names: List[str] = []
+            kb_meta_row_counts: Dict[str, int] = {}
+            kb_meta_has_rows = False
             kb_meta_staged = staging_dir / "databases" / "kb_metadata.json"
             if kb_meta_staged.is_file():
                 try:
                     kb_meta_loaded = json.loads(kb_meta_staged.read_text(encoding="utf-8"))
                     if isinstance(kb_meta_loaded, Mapping):
-                        manifest_tables["kb_metadata"] = {
+                        kb_meta_table_names = sorted(str(k) for k in kb_meta_loaded.keys())
+                        kb_meta_row_counts = {
                             str(k): len(v) if isinstance(v, list) else 0
                             for k, v in sorted(kb_meta_loaded.items())
                         }
+                        kb_meta_has_rows = bool(kb_meta_row_counts.get("knowledge_bases"))
                 except (OSError, json.JSONDecodeError):
                     pass
+
+            kb_document_tables: Dict[str, str] = {
+                kb_id: "documents" for kb_id in sorted(exported_kb_ids)
+            }
+            manifest_tables: Dict[str, Any] = {
+                "main_db": sorted(main_db_tables.keys()),
+                "kb_metadata": kb_meta_table_names,
+                "kb_documents": kb_document_tables,
+            }
+
+            has_config = (
+                "config/cmd_config.json" in checksums_map
+                or "config/mcp_server.json" in checksums_map
+            )
+            has_knowledge_bases = bool(kb_document_tables) or kb_meta_has_rows
 
             whitelisted_group_count = sum(1 for g in ctx.summary.groups if g.whitelisted)
             anonymized_group_count = sum(1 for g in ctx.summary.groups if not g.whitelisted)
@@ -1285,12 +1982,16 @@ class AstrBotAdapter(ArchiveAdapter):
                 "astrbot_version": ctx.astrbot_version,
                 "exported_at": exported_at_iso,
                 "origin": "exported",
+                "has_knowledge_bases": has_knowledge_bases,
+                "has_config": has_config,
                 "schema_version": schema_version,
                 "tables": manifest_tables,
                 "files": config_files,
                 "directories": present_directories,
                 "checksums": checksums_map,
                 "statistics": {
+                    "main_db": main_db_row_counts,
+                    "kb_metadata": kb_meta_row_counts,
                     "total_files": len(ordered_members),
                     "total_bytes": total_uncompressed_bytes,
                     "main_db_tables": len(main_db_tables),
@@ -1398,7 +2099,7 @@ class AstrBotAdapter(ArchiveAdapter):
                     harvested_relay_hosts,
                     cfg.archive.astrbot.extra_official_api_hosts,
                 ),
-                os_usernames=set(harvested_os_usernames),
+                os_usernames=_filter_os_usernames(harvested_os_usernames),
                 dropped_private_umos=set(dropped_private_umos),
                 excluded_plugins=set(excluded_plugins),
             )
@@ -1463,16 +2164,27 @@ class AstrBotAdapter(ArchiveAdapter):
             private_umos.update(cached.dropped_private_umos)
             excluded_plugins.update(cached.excluded_plugins)
 
+        webchat_cids = set(getattr(ctx, "webchat_cids", set()))
+        raw_private_only = getattr(ctx, "private_only_session_ids", None)
+        if raw_private_only is not None:
+            private_only_sids = set(raw_private_only)
+            effective_private_sids = webchat_cids | private_only_sids
+        else:
+            private_only_sids = set()
+            effective_private_sids = set(ctx.private_session_ids)
+
         audit_ctx = AuditContext(
             owner_ids=set(ctx.owner_ids),
             private_umos=private_umos,
-            private_session_ids=set(ctx.private_session_ids),
+            private_session_ids=effective_private_sids,
+            webchat_cids=webchat_cids,
+            private_only_session_ids=private_only_sids,
             harvested_secrets=_filter_harvested_secrets(harvested_secrets),
             relay_hosts=_filter_relay_hosts(
                 relay_hosts,
                 cfg.archive.astrbot.extra_official_api_hosts,
             ),
-            os_usernames=os_usernames,
+            os_usernames=_filter_os_usernames(os_usernames),
             excluded_plugins=excluded_plugins,
             custom_denylist=list(cfg.archive.custom_denylist),
             whitelisted_group_ids=set(ctx.whitelisted_group_ids)
@@ -1698,6 +2410,17 @@ class AstrBotAdapter(ArchiveAdapter):
                                             f"(got {raw_ver!r})."
                                         )
                                         manifest_errs += 1
+                                    tables_meta = manifest.get("tables")
+                                    if isinstance(tables_meta, dict) and "main_db" in tables_meta:
+                                        declared_main = tables_meta["main_db"]
+                                        if not isinstance(declared_main, list) or not all(
+                                            isinstance(t, str) for t in declared_main
+                                        ):
+                                            errors.append(
+                                                "manifest.json tables.main_db must be a list "
+                                                "of strings."
+                                            )
+                                            manifest_errs += 1
                                     checksums = manifest.get("checksums")
                                     if not isinstance(checksums, dict):
                                         errors.append(
@@ -1705,7 +2428,15 @@ class AstrBotAdapter(ArchiveAdapter):
                                         )
                                         manifest_errs += 1
                                     else:
-                                        for mem_path, expected_hex in checksums.items():
+                                        for mem_path, expected_raw in checksums.items():
+                                            expected_hex = _parse_manifest_sha256(expected_raw)
+                                            if expected_hex is None:
+                                                errors.append(
+                                                    f"manifest.json malformed SHA-256 digest "
+                                                    f"for '{mem_path}'."
+                                                )
+                                                manifest_errs += 1
+                                                continue
                                             actual_hex = member_hashes.get(str(mem_path))
                                             if actual_hex is None:
                                                 errors.append(
@@ -1715,7 +2446,7 @@ class AstrBotAdapter(ArchiveAdapter):
                                                 manifest_errs += 1
                                             elif not hmac.compare_digest(
                                                 actual_hex.lower(),
-                                                str(expected_hex).strip().lower(),
+                                                expected_hex,
                                             ):
                                                 errors.append(
                                                     f"manifest.json checksum mismatch for "
@@ -1778,6 +2509,7 @@ class AstrBotAdapter(ArchiveAdapter):
                             zip_path=zip_path,
                             importer_root=importer_root,
                             sandbox_dir=sandbox_dir,
+                            app_dir=app_path,
                         )
                         checks["sandbox_import"] = status
                         if err:

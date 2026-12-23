@@ -659,6 +659,7 @@ class AstrBotChatActivityProvider(ActivityProvider):
     """
 
     _CONV_JOIN_CANDIDATES: Tuple[Tuple[str, str], ...] = (
+        ("id", "conversation_ref"),
         ("conversation_id", "conversation_id"),
         ("cid", "conversation_id"),
         ("cid", "cid"),

@@ -1017,3 +1017,106 @@ def test_astrbot_chat_readonly_enforcement_mixed_ts_and_empty_activity(tmp_path:
     assert sig.healthy is True
     assert sig.last_alive_utc == datetime(2026, 6, 15, 11, 30, 0, tzinfo=timezone.utc)
     assert sig.idle_seconds == 1800.0
+
+
+def test_astrbot_chat_v4305_id_conversation_ref_join(tmp_path: Path) -> None:
+    """Regression: AstrBot 4.30.5 conversations_v3(id) == conversation_events(conversation_ref)."""
+    assert AstrBotChatActivityProvider._CONV_JOIN_CANDIDATES[0] == ("id", "conversation_ref")
+
+    db_path = tmp_path / "data_v4.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE conversations_v3 (
+                id INTEGER PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                umo TEXT NOT NULL,
+                updated_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE conversation_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_ref INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                payload TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        insert_conv_sql = (
+            "INSERT INTO conversations_v3 (id, conversation_id, umo, updated_at) "
+            "VALUES (?, ?, ?, ?)"
+        )
+        conn.execute(
+            insert_conv_sql,
+            (101, "uuid-owner-dm", "telegram:FriendMessage:tg_owner_1", "2026-06-15 11:59:00"),
+        )
+        conn.execute(
+            insert_conv_sql,
+            (102, "uuid-stranger-dm", "telegram:FriendMessage:stranger_9", "2026-06-15 11:59:00"),
+        )
+        conn.execute(
+            insert_conv_sql,
+            (103, "uuid-group-chat", "telegram:GroupMessage:grp_1", "2026-06-15 11:59:00"),
+        )
+
+        # Genuine owner turn via conversation_ref -> conversations_v3.id
+        conn.execute(
+            "INSERT INTO conversation_events (conversation_ref, type, payload, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                101,
+                "turn.started",
+                json.dumps({"trigger": {"kind": "agent"}}),
+                "2026-06-15 10:42:17.500000",
+            ),
+        )
+        # Autonomous cron turn on owner DM must be ignored
+        conn.execute(
+            "INSERT INTO conversation_events (conversation_ref, type, payload, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                101,
+                "turn.started",
+                json.dumps({"trigger": {"kind": "cron"}}),
+                "2026-06-15 11:55:00.000000",
+            ),
+        )
+        # Newer stranger DM and group chat turns must be ignored
+        conn.execute(
+            "INSERT INTO conversation_events (conversation_ref, type, payload, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                102,
+                "turn.started",
+                json.dumps({"trigger": {"kind": "agent"}}),
+                "2026-06-15 11:58:00.000000",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO conversation_events (conversation_ref, type, payload, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                103,
+                "turn.started",
+                json.dumps({"trigger": {"kind": "im_wake"}}),
+                "2026-06-15 11:59:00.000000",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    provider = AstrBotChatActivityProvider(
+        db_path=db_path,
+        owner_ids=["tg_owner_1"],
+        clock=_fixed_clock,
+    )
+    sig = provider.probe()
+    assert sig.healthy is True
+    assert sig.last_alive_utc == datetime(2026, 6, 15, 10, 42, 17, 500000, tzinfo=timezone.utc)
+    assert "source=conversation_events" in sig.detail

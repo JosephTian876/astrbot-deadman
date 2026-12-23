@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import json
 import re
 from dataclasses import dataclass, field
@@ -87,6 +88,13 @@ DEFAULT_OFFICIAL_API_HOSTS: FrozenSet[str] = frozenset(
         "api.sambanova.ai",
         "api.githubcopilot.com",
         "models.inference.ai.azure.com",
+        "aistudio.google.com",
+        "api.fish.audio",
+        "fish.audio",
+        "api.github.com",
+        "github.com",
+        "huggingface.co",
+        "api-inference.huggingface.co",
         # Official messaging platform APIs
         "open.feishu.cn",
         "open.larksuite.com",
@@ -110,7 +118,11 @@ DEFAULT_OFFICIAL_API_HOSTS: FrozenSet[str] = frozenset(
         "127.0.0.1",
         "0.0.0.0",
         "example.com",
+        ".example.com",
         "example.org",
+        ".example.org",
+        "example.net",
+        ".example.net",
         "misskey.example",
         "chat.example.com",
     }
@@ -288,7 +300,7 @@ VALUE_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
             + r" KEY-----)?"
         ),
     ),
-    ("credentialed_url", re.compile(r"(?i)\b(?:https?|wss?|socks5h?)://[^/\s:@]+:[^/\s@]+@[^\s]+")),
+    ("credentialed_url", re.compile(r"(?i)\b(?:https?|wss?|socks5h?)://[^/\s:@]{1,128}:[^/\s@]{1,256}@[^\s]{1,512}")),
     (
         "discord_webhook",
         re.compile(r"discord(?:app)?\.com/api/webhooks/\d{10,}/[A-Za-z0-9_-]{20,}"),
@@ -312,6 +324,31 @@ VALUE_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("cookie_sessdata", re.compile(r"(?i)\bSESSDATA=[^;\s\"']+")),
 )
 
+# 100%-sound C-speed literal substring pre-checks for VALUE_SECRET_PATTERNS
+# (avoids running 20 full regex passes over multi-MB base64/text payloads).
+_VALUE_SECRET_FAST_HINTS: Mapping[str, Tuple[str, ...]] = {
+    "api_key_sk": ("sk" + "-",),
+    "google_api_key": ("AI" + "za",),
+    "github_token": ("_",),
+    "github_fine_pat": ("github_" + "pat_",),
+    "slack_token": ("xo" + "x",),
+    "slack_app_token": ("xa" + "pp-",),
+    "telegram_bot_token": (":",),
+    "discord_bot_token": (".",),
+    "aws_access_key": ("AK" + "IA",),
+    "lark_app_id": ("cli_",),
+    "huggingface_token": ("hf" + "_",),
+    "jwt_token": ("eyJ",),
+    "pem_private_key": ("-----BEGIN ",),
+    "credentialed_url": ("://", "@"),
+    "discord_webhook": ("/api/webhooks/",),
+    "slack_webhook": ("hooks.slack.com/services/",),
+    "feishu_webhook": ("open.feishu.cn/open-apis/",),
+    "dingtalk_webhook": ("oapi.dingtalk.com/robot/",),
+    "wecom_webhook": ("qyapi.weixin.qq.com/cgi-bin/",),
+    "cookie_sessdata": ("=",),
+}
+
 _WINDOWS_HOME_RE = re.compile(
     r"(?i)[A-Za-z]:(?:\\+|/)Users(?:\\+|/)([A-Za-z0-9._-]+)(?:(?:\\+|/)[^\s\"'`,;)]*)?"
 )
@@ -321,11 +358,105 @@ _MACOS_HOME_RE = re.compile(
 _LINUX_HOME_RE = re.compile(
     r"(?<![A-Za-z0-9_])/home/([A-Za-z0-9._-]+)(?:/[^\s\"'`,;)]*)?"
 )
+# Linear-time, boundary-anchored, length-bounded inline private UMO regex (zero O(L^2) ReDoS).
 _PRIVATE_UMO_INLINE_RE = re.compile(
-    r"[^\s\"'`,;]+:(?:FriendMessage|OtherMessage):[^\s\"'`,;]+"
-    r"|webchat![^\s\"'`,;!]+![^\s\"'`,;]+"
+    r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{1,64}:(?:FriendMessage|OtherMessage):[^\s\"'`,;<>]{1,256}"
+    r"|(?<![A-Za-z0-9_.-])webchat![^\s\"'`,;<>!]{1,64}![^\s\"'`,;<>]{1,256}"
 )
 _URL_SCHEME_RE = re.compile(r"(?i)^(?:https?|wss?|socks5h?)://")
+
+# Common benign placeholder values excluded from global secret harvesting & doc-path scrubbing.
+_SAFE_HARVEST_PLACEHOLDERS: FrozenSet[str] = frozenset(
+    {
+        "astrbot",
+        "changeme",
+        "change_me",
+        "default",
+        "example",
+        "example.com",
+        "example.org",
+        "false",
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "none",
+        "null",
+        "placeholder",
+        "redacted",
+        "true",
+        "your-api-key",
+        "your_api_key",
+    }
+)
+
+# Benign documentation/example usernames left untouched when scrubbing third-party plugin code/docs.
+BENIGN_DOC_PLACEHOLDER_USERS: FrozenSet[str] = frozenset(
+    {
+        "admin",
+        "administrator",
+        "alice",
+        "bob",
+        "charlie",
+        "default",
+        "demo",
+        "example",
+        "guest",
+        "me",
+        "name",
+        "owner",
+        "placeholder",
+        "public",
+        "redacted",
+        "redacted_path",
+        "root",
+        "runner",
+        "test",
+        "testuser",
+        "ubuntu",
+        "user",
+        "username",
+        "xxx",
+        "your-user",
+        "your_name",
+        "your_user",
+        "yourname",
+    }
+)
+
+
+def is_harvestable_secret(value: str) -> bool:
+    """Return True iff ``value`` is suitable for global substring secret harvesting/scrubbing.
+
+    Requires ``len >= 8`` and rejects pure-digit numeric strings (ports, timestamps,
+    numeric app/group IDs) and benign placeholders so harvesting a secret key field
+    never causes false self-collisions against unrelated numeric fields.
+    """
+    cleaned = value.strip()
+    if len(cleaned) < 8:
+        return False
+    if cleaned.isdigit():
+        return False
+    lower = cleaned.lower()
+    if lower in _SAFE_HARVEST_PLACEHOLDERS:
+        return False
+    if lower.startswith(("<redacted", "[redacted")):
+        return False
+    return True
+
+
+def _normalize_relay_host(raw: str) -> Optional[str]:
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if "://" in text:
+        host = _extract_host(text)
+    else:
+        host = text.split("/", 1)[0].split(":", 1)[0].strip().lower()
+    if not host or len(host) < 4:
+        return None
+    if host in _SAFE_HARVEST_PLACEHOLDERS or _is_official_host(host, DEFAULT_OFFICIAL_API_HOSTS):
+        return None
+    return host
 
 
 def _value_type_name(value: Any) -> str:
@@ -382,10 +513,10 @@ def _sanitize_key_segment(segment: str, owner_ids: Collection[str]) -> str:
 
 
 def _harvest_strings(value: Any, target: Set[str]) -> None:
-    """Harvest non-trivial secret string values into in-memory auditor set (never serialized)."""
+    """Harvest non-trivial, non-pure-digit secret strings into in-memory set (never serialized)."""
     if isinstance(value, str):
         cleaned = value.strip()
-        if len(cleaned) >= 6:
+        if is_harvestable_secret(cleaned):
             target.add(cleaned)
     elif isinstance(value, list):
         for item in value:
@@ -541,19 +672,35 @@ def extract_plugin_schema_secret_keys(plugin_dir: Optional[Path]) -> Set[str]:
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=2048)
+def _compile_id_boundary_re(identifier: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(identifier) + r"(?![A-Za-z0-9])")
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_host_boundary_re(host: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z0-9-])" + re.escape(host) + r"(?![A-Za-z0-9-])", re.IGNORECASE)
+
+
 def _replace_owner_ids_in_text(text: str, owner_ids: Collection[str]) -> Tuple[str, bool]:
+    hits = [s for x in owner_ids if (s := str(x).strip()) and s in text]
+    if not hits:
+        return text, False
     changed = False
     result = text
-    for oid in sorted((str(x).strip() for x in owner_ids if str(x).strip()), key=len, reverse=True):
+    for oid in sorted(set(hits), key=len, reverse=True):
         if oid not in result:
             continue
         if result == oid:
             return "<REDACTED_OWNER>", True
-        # Boundary-aware match so short numeric IDs don't corrupt unrelated floats/words,
-        # while exact delimited tokens (including @user:server or digits) are scrubbed.
-        pattern = re.compile(
-            r"(?<![A-Za-z0-9])" + re.escape(oid) + r"(?![A-Za-z0-9])"
-        )
+        # Long unique IDs (9+ chars, or 8+ non-numeric chars) use direct substring
+        # replacement so composite keys with alphanumeric prefixes (e.g. a<id>, 8<id>)
+        # never survive raw-byte SQLite scans; shorter IDs stay boundary-guarded.
+        if len(oid) >= 9 or (len(oid) >= 8 and not oid.isdigit()):
+            result = result.replace(oid, "<REDACTED_OWNER>")
+            changed = True
+            continue
+        pattern = _compile_id_boundary_re(oid)
         new_text, count = pattern.subn("<REDACTED_OWNER>", result)
         if count > 0:
             result = new_text
@@ -561,15 +708,161 @@ def _replace_owner_ids_in_text(text: str, owner_ids: Collection[str]) -> Tuple[s
     return result, changed
 
 
+def scrub_known_indicators_in_text(
+    text: str,
+    *,
+    owner_ids: Collection[str] = (),
+    harvested_secrets: Collection[str] = (),
+    relay_hosts: Collection[str] = (),
+) -> Tuple[str, List[str]]:
+    """Scrub known harvested secrets, custom relay hosts, and owner/private IDs from code/text.
+
+    Leaves unrelated code tokens, synthetic test syntax, and official vendor hosts intact.
+    """
+    if not text:
+        return text, []
+
+    current = text
+    reasons: List[str] = []
+
+    if harvested_secrets:
+        secret_hits = [
+            s
+            for raw_s in harvested_secrets
+            if isinstance(raw_s, str)
+            and is_harvestable_secret(raw_s)
+            and (s := raw_s.strip()) in current
+        ]
+        for secret in sorted(set(secret_hits), key=len, reverse=True):
+            if secret in current:
+                current = current.replace(secret, "<REDACTED_SECRET>")
+                reasons.append("harvested_secret")
+
+    if relay_hosts:
+        norm_hosts = sorted(
+            {
+                norm
+                for raw_h in relay_hosts
+                if (norm := _normalize_relay_host(raw_h)) is not None
+            },
+            key=len,
+            reverse=True,
+        )
+        if norm_hosts:
+            lower_current = current.lower()
+            for host in norm_hosts:
+                if host not in lower_current:
+                    continue
+                new_text, count = _compile_host_boundary_re(host).subn("<REDACTED_HOST>", current)
+                if count > 0:
+                    current = new_text
+                    lower_current = current.lower()
+                    reasons.append("relay_host")
+
+    if owner_ids:
+        current, owner_hit = _replace_owner_ids_in_text(current, owner_ids)
+        if owner_hit:
+            reasons.append("owner_id")
+
+    return current, reasons
+
+
+def scrub_os_home_paths(
+    text: str,
+    *,
+    os_usernames: Collection[str] = (),
+    harvested_os_usernames: Optional[Set[str]] = None,
+    preserve_placeholder_users: bool = True,
+) -> Tuple[str, List[str]]:
+    """Scrub OS user home paths while optionally preserving benign doc placeholder usernames.
+
+    Any username explicitly listed in ``os_usernames`` is ALWAYS scrubbed (even if it
+    overlaps with a placeholder name). When ``preserve_placeholder_users=True``,
+    benign documentation examples (e.g. ``/home/user``, ``C:\\Users\\alice``) are left
+    intact while real/non-placeholder usernames are scrubbed to ``<REDACTED_PATH>``.
+    """
+    if not text:
+        return text, []
+
+    explicit_lower = {
+        str(u).strip().lower() for u in os_usernames if str(u).strip()
+    }
+    current = text
+    reasons: List[str] = []
+
+    has_win_hint = ":\\" in current or ":/" in current
+    has_mac_hint = "/Users/" in current
+    has_linux_hint = "/home/" in current
+
+    def _make_replacer(os_label: str) -> Any:
+        hit_flag = False
+
+        def _replace(match: re.Match[str]) -> str:
+            nonlocal hit_flag
+            uname = match.group(1).strip()
+            uname_lower = uname.lower()
+            if uname_lower in explicit_lower:
+                hit_flag = True
+                if harvested_os_usernames is not None and uname:
+                    harvested_os_usernames.add(uname)
+                return "<REDACTED_PATH>"
+            if preserve_placeholder_users and uname_lower in BENIGN_DOC_PLACEHOLDER_USERS:
+                return match.group(0)
+            hit_flag = True
+            if harvested_os_usernames is not None and uname:
+                harvested_os_usernames.add(uname)
+            return "<REDACTED_PATH>"
+
+        return _replace, lambda: hit_flag
+
+    for os_label, hint, path_re in (
+        ("windows", has_win_hint, _WINDOWS_HOME_RE),
+        ("macos", has_mac_hint, _MACOS_HOME_RE),
+        ("linux", has_linux_hint, _LINUX_HOME_RE),
+    ):
+        if not hint:
+            continue
+        replacer, did_hit = _make_replacer(os_label)
+        updated = path_re.sub(replacer, current)
+        if did_hit():
+            current = updated
+            reasons.append(f"os_home_path:{os_label}")
+
+    # Also catch explicit tilde home references (~<real_user>/...) when os_usernames is provided.
+    if explicit_lower and "~" in current:
+        for uname in sorted(
+            {str(u).strip() for u in os_usernames if str(u).strip()},
+            key=len,
+            reverse=True,
+        ):
+            tilde_re = re.compile(
+                r"(?<![A-Za-z0-9_])~" + re.escape(uname) + r"(?:/[^\s\"'`,;)]*)?",
+                re.IGNORECASE,
+            )
+            new_text, count = tilde_re.subn("<REDACTED_PATH>", current)
+            if count > 0:
+                current = new_text
+                reasons.append("os_home_path:tilde")
+
+    return current, reasons
+
+
 def scrub_text_value(
     text: str,
     *,
     owner_ids: Collection[str] = (),
     custom_denylist: Sequence[str] = (),
-    harvested_secrets: Optional[Set[str]] = None,
+    harvested_secrets: Optional[Collection[str]] = None,
+    relay_hosts: Collection[str] = (),
+    os_usernames: Collection[str] = (),
     harvested_os_usernames: Optional[Set[str]] = None,
+    preserve_placeholder_home_paths: bool = False,
 ) -> Tuple[str, List[str]]:
-    """Scrub secrets, OS home paths, private UMOs, owner IDs, and denylist words from text.
+    """Scrub secrets, relay hosts, OS home paths, private UMOs, owner IDs, and denylist words.
+
+    ``harvested_secrets`` may be any ``Collection[str]`` of previously harvested
+    secrets to scrub out of ``text``; if it is a mutable ``set``, newly matched
+    regex secrets are also added to it in-place for downstream auditing.
 
     Returns ``(scrubbed_text, list_of_reasons)``.
     """
@@ -578,38 +871,82 @@ def scrub_text_value(
 
     current = text
     reasons: List[str] = []
+    known_secrets = tuple(harvested_secrets) if harvested_secrets else ()
+    mutable_secret_set = harvested_secrets if isinstance(harvested_secrets, set) else None
 
-    # 1. Secret token / credential / webhook regexes
+    # 1. Secret token / credential / webhook regexes (gated by C-speed literal hints)
     for rule_name, pattern in VALUE_SECRET_PATTERNS:
+        hints = _VALUE_SECRET_FAST_HINTS.get(rule_name)
+        if hints and not all(h in current for h in hints):
+            continue
+        if rule_name == "cookie_sessdata" and "sessdata=" not in current.lower():
+            continue
         matches = list(pattern.finditer(current))
         if matches:
-            if harvested_secrets is not None:
+            if mutable_secret_set is not None:
                 for m in matches:
-                    if len(m.group(0)) >= 6:
-                        harvested_secrets.add(m.group(0))
+                    if is_harvestable_secret(m.group(0)):
+                        mutable_secret_set.add(m.group(0))
             current = pattern.sub("<REDACTED_SECRET>", current)
             reasons.append(f"value_token:{rule_name}")
 
-    # 2. OS user home paths (Windows, macOS, Linux)
-    for os_label, path_re in (
-        ("windows", _WINDOWS_HOME_RE),
-        ("macos", _MACOS_HOME_RE),
-        ("linux", _LINUX_HOME_RE),
-    ):
-        matches = list(path_re.finditer(current))
-        if matches:
-            if harvested_os_usernames is not None:
-                for m in matches:
-                    uname = m.group(1).strip()
-                    if uname:
-                        harvested_os_usernames.add(uname)
-            current = path_re.sub("<REDACTED_PATH>", current)
-            reasons.append(f"os_home_path:{os_label}")
+    # 1b. Known harvested secrets (non-sk-* vendor keys, passwords, custom tokens)
+    if known_secrets:
+        valid_secrets = sorted(
+            {
+                s.strip()
+                for s in known_secrets
+                if isinstance(s, str) and is_harvestable_secret(s)
+            },
+            key=len,
+            reverse=True,
+        )
+        for secret in valid_secrets:
+            if secret in current:
+                current = current.replace(secret, "<REDACTED_SECRET>")
+                reasons.append("harvested_secret")
 
-    # 3. Private UMOs (FriendMessage / OtherMessage / webchat!...)
-    if _PRIVATE_UMO_INLINE_RE.search(current):
-        current = _PRIVATE_UMO_INLINE_RE.sub("<REDACTED_PRIVATE_UMO>", current)
-        reasons.append("private_umo")
+    # 1c. Known custom relay / proxy hostnames
+    if relay_hosts:
+        norm_hosts = sorted(
+            {
+                norm
+                for raw_h in relay_hosts
+                if (norm := _normalize_relay_host(raw_h)) is not None
+            },
+            key=len,
+            reverse=True,
+        )
+        if norm_hosts:
+            lower_current = current.lower()
+            for host in norm_hosts:
+                if host not in lower_current:
+                    continue
+                new_text, count = _compile_host_boundary_re(host).subn("<REDACTED_HOST>", current)
+                if count > 0:
+                    current = new_text
+                    lower_current = current.lower()
+                    reasons.append("relay_host")
+
+    # 2. OS user home paths (Windows, macOS, Linux)
+    current, path_reasons = scrub_os_home_paths(
+        current,
+        os_usernames=os_usernames,
+        harvested_os_usernames=harvested_os_usernames,
+        preserve_placeholder_users=preserve_placeholder_home_paths,
+    )
+    if path_reasons:
+        reasons.extend(path_reasons)
+
+    # 3. Private UMOs (FriendMessage / OtherMessage / webchat!...) with fast literal pre-check
+    if (
+        ":FriendMessage:" in current
+        or ":OtherMessage:" in current
+        or "webchat!" in current
+    ):
+        if _PRIVATE_UMO_INLINE_RE.search(current):
+            current = _PRIVATE_UMO_INLINE_RE.sub("<REDACTED_PRIVATE_UMO>", current)
+            reasons.append("private_umo")
 
     # 4. Owner IDs
     if owner_ids:
@@ -621,6 +958,8 @@ def scrub_text_value(
     for word in custom_denylist:
         cleaned = str(word).strip()
         if not cleaned:
+            continue
+        if cleaned.lower() not in current.lower():
             continue
         word_re = re.compile(re.escape(cleaned), re.IGNORECASE)
         if word_re.search(current):
@@ -973,7 +1312,8 @@ def _scrub_generic_node(
         if isinstance(node, str) and node.strip() and _URL_KEY_RE.search(lower_key):
             raw_url = node.strip()
             if _has_webhook_or_cred_secret(raw_url):
-                harvested_secrets.add(raw_url)
+                if is_harvestable_secret(raw_url):
+                    harvested_secrets.add(raw_url)
                 _record_redaction(
                     redactions,
                     file_path=file_path,
@@ -1121,6 +1461,7 @@ def _scrub_generic_node(
             owner_ids=owner_ids,
             custom_denylist=custom_denylist,
             harvested_secrets=harvested_secrets,
+            relay_hosts=harvested_relay_hosts,
             harvested_os_usernames=harvested_os_usernames,
         )
         if reasons:
@@ -1136,6 +1477,60 @@ def _scrub_generic_node(
     return node
 
 
+def _scrub_residual_harvested_in_tree(
+    node: Any,
+    *,
+    file_path: str,
+    key_path: str,
+    harvested_secrets: Collection[str],
+    relay_hosts: Collection[str],
+    redactions: List[RedactionEntry],
+) -> Any:
+    """Second lightweight pass guaranteeing zero self-collision of harvested secrets/relays."""
+    if not harvested_secrets and not relay_hosts:
+        return node
+    if isinstance(node, dict):
+        return {
+            k: _scrub_residual_harvested_in_tree(
+                v,
+                file_path=file_path,
+                key_path=f"{key_path}.{k}" if key_path else str(k),
+                harvested_secrets=harvested_secrets,
+                relay_hosts=relay_hosts,
+                redactions=redactions,
+            )
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [
+            _scrub_residual_harvested_in_tree(
+                elem,
+                file_path=file_path,
+                key_path=f"{key_path}[{idx}]" if key_path else f"[{idx}]",
+                harvested_secrets=harvested_secrets,
+                relay_hosts=relay_hosts,
+                redactions=redactions,
+            )
+            for idx, elem in enumerate(node)
+        ]
+    if isinstance(node, str) and node:
+        cleaned, reasons = scrub_text_value(
+            node,
+            harvested_secrets=harvested_secrets,
+            relay_hosts=relay_hosts,
+        )
+        if reasons and cleaned != node:
+            _record_redaction(
+                redactions,
+                file_path=file_path,
+                key_path=key_path or "<root>",
+                reason=",".join(dict.fromkeys(reasons)),
+                value_type="string",
+            )
+            return cleaned
+    return node
+
+
 def scrub_astrbot_main_config(
     raw_config: Mapping[str, Any],
     *,
@@ -1148,6 +1543,8 @@ def scrub_astrbot_main_config(
     astrbot_schema_secret_keys: Optional[Set[str]] = None,
     app_dir: Optional[Path] = None,
     custom_denylist: Sequence[str] = (),
+    known_secrets: Collection[str] = (),
+    known_relay_hosts: Collection[str] = (),
     salt: str = "astrbot-deadman",
 ) -> ConfigScrubResult:
     """Scrub AstrBot ``cmd_config.json`` or any multi-profile ``config/abconf_<uuid>.json``."""
@@ -1379,6 +1776,25 @@ def scrub_astrbot_main_config(
     ):
         scrubbed["dashboard"]["username"] = "astrbot"
 
+    all_secrets = harvested_secrets | {
+        s.strip() for s in known_secrets if isinstance(s, str) and is_harvestable_secret(s)
+    }
+    all_relays = harvested_relay_hosts | {
+        h
+        for raw_h in known_relay_hosts
+        if (h := _normalize_relay_host(raw_h)) is not None
+        and not _is_official_host(h, official_hosts)
+    }
+    if all_secrets or all_relays:
+        scrubbed = _scrub_residual_harvested_in_tree(
+            scrubbed,
+            file_path=file_path,
+            key_path="",
+            harvested_secrets=all_secrets,
+            relay_hosts=all_relays,
+            redactions=redactions,
+        )
+
     return ConfigScrubResult(
         data=scrubbed,
         redactions=redactions,
@@ -1400,6 +1816,8 @@ def scrub_plugin_config(
     platform_types: Optional[Mapping[str, str]] = None,
     extra_official_api_hosts: Iterable[str] = (),
     custom_denylist: Sequence[str] = (),
+    known_secrets: Collection[str] = (),
+    known_relay_hosts: Collection[str] = (),
     salt: str = "astrbot-deadman",
 ) -> ConfigScrubResult:
     """Scrub a plugin's configuration JSON using schema + declarative rule + 3-layer engine."""
@@ -1473,6 +1891,25 @@ def scrub_plugin_config(
         harvested_os_usernames=harvested_os_usernames,
     )
 
+    all_secrets = harvested_secrets | {
+        s.strip() for s in known_secrets if isinstance(s, str) and is_harvestable_secret(s)
+    }
+    all_relays = harvested_relay_hosts | {
+        h
+        for raw_h in known_relay_hosts
+        if (h := _normalize_relay_host(raw_h)) is not None
+        and not _is_official_host(h, official_hosts)
+    }
+    if all_secrets or all_relays:
+        scrubbed = _scrub_residual_harvested_in_tree(
+            scrubbed,
+            file_path=file_path,
+            key_path="",
+            harvested_secrets=all_secrets,
+            relay_hosts=all_relays,
+            redactions=redactions,
+        )
+
     return ConfigScrubResult(
         data=scrubbed,
         redactions=redactions,
@@ -1498,6 +1935,8 @@ def scrub_config_file(
     astrbot_schema_secret_keys: Optional[Set[str]] = None,
     app_dir: Optional[Path] = None,
     custom_denylist: Sequence[str] = (),
+    known_secrets: Collection[str] = (),
+    known_relay_hosts: Collection[str] = (),
     salt: str = "astrbot-deadman",
 ) -> ConfigScrubResult:
     """Read, scrub, and write a JSON configuration file cleanly."""
@@ -1518,6 +1957,8 @@ def scrub_config_file(
             astrbot_schema_secret_keys=astrbot_schema_secret_keys,
             app_dir=app_dir,
             custom_denylist=custom_denylist,
+            known_secrets=known_secrets,
+            known_relay_hosts=known_relay_hosts,
             salt=salt,
         )
     else:
@@ -1531,6 +1972,8 @@ def scrub_config_file(
             platform_types=platform_types,
             extra_official_api_hosts=extra_official_api_hosts,
             custom_denylist=custom_denylist,
+            known_secrets=known_secrets,
+            known_relay_hosts=known_relay_hosts,
             salt=salt,
         )
 
@@ -1543,6 +1986,7 @@ def scrub_config_file(
 
 
 __all__ = [
+    "BENIGN_DOC_PLACEHOLDER_USERS",
     "BUILTIN_ASTRBOT_SCHEMA_SECRET_KEYS",
     "ConfigScrubResult",
     "DEFAULT_OFFICIAL_API_HOSTS",
@@ -1550,8 +1994,11 @@ __all__ = [
     "VALUE_SECRET_PATTERNS",
     "extract_astrbot_schema_secret_keys",
     "extract_plugin_schema_secret_keys",
+    "is_harvestable_secret",
     "scrub_astrbot_main_config",
     "scrub_config_file",
+    "scrub_known_indicators_in_text",
+    "scrub_os_home_paths",
     "scrub_plugin_config",
     "scrub_text_value",
 ]

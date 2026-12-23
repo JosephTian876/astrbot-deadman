@@ -995,6 +995,73 @@ def test_windows_task_scheduler_mock_commands_and_custom_prefix() -> None:
     assert any("/Delete" in cmd and "CustomDeadmanTick" in cmd for cmd in ran)
 
 
+def test_windows_task_scheduler_gbk_output_no_unicode_decode_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test: GBK schtasks.exe bytes (e.g. b'\\xb4\\xed\\xce\\xf3') never crash."""
+    import locale
+
+    win = WindowsTaskSchedulerProvider(which_fn=lambda b: b)
+
+    # Verify platform-appropriate encoding and mandatory errors="replace"
+    monkeypatch.setattr(sys, "platform", "linux")
+    posix_kwargs = win._subprocess_kwargs()
+    assert posix_kwargs["encoding"] == "utf-8"
+    assert posix_kwargs["errors"] == "replace"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda _do_setlocale=True: "cp936")
+    win_kwargs = win._subprocess_kwargs()
+    assert win_kwargs["encoding"] == "cp936"
+    assert win_kwargs["errors"] == "replace"
+
+    # Simulate UTF-8 mode (PYTHONUTF8=1) receiving raw GBK bytes b"\xb4\xed\xce\xf3" ("错误")
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda _do_setlocale=True: "utf-8")
+
+    def real_gbk_stderr_run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del cmd
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                r"import sys; sys.stderr.buffer.write(b'\xb4\xed\xce\xf3: missing\n'); sys.exit(1)",
+            ],
+            **kwargs,
+        )
+
+    win_utf8_mode = WindowsTaskSchedulerProvider(
+        run_fn=real_gbk_stderr_run,
+        which_fn=lambda b: b,
+    )
+    inspected = win_utf8_mode.inspect()
+    assert len(inspected) == 2
+    assert all(entry["exists"] is False and entry["status"] == "missing" for entry in inspected)
+
+    # Under native GBK/cp936 locale, Chinese "找不到" decodes cleanly so missing task uninstalls OK
+    monkeypatch.setattr(locale, "getpreferredencoding", lambda _do_setlocale=True: "gbk")
+
+    def real_gbk_not_found_run(cmd: List[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del cmd
+        gbk_msg = "错误: 系统找不到指定的文件。\n".encode("gbk")
+        assert gbk_msg.startswith(b"\xb4\xed\xce\xf3")
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.stderr.buffer.write({gbk_msg!r}); sys.exit(1)",
+            ],
+            **kwargs,
+        )
+
+    win_gbk_mode = WindowsTaskSchedulerProvider(
+        run_fn=real_gbk_not_found_run,
+        which_fn=lambda b: b,
+    )
+    ok, msg = win_gbk_mode.uninstall({})
+    assert ok is True
+    assert "none present" in msg
+
+
 def test_daemon_scheduler_and_auto_detection(tmp_path: Path) -> None:
     pid_file = tmp_path / "daemon.pid"
     pid_file.write_text(str(os.getpid()), encoding="utf-8")

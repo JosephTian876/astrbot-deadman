@@ -32,36 +32,51 @@
   "data_rules": {
     "default_action": "deny",
     "include_globs": [
-      "*.db",
-      "*.sqlite",
-      "*.sqlite3",
-      "**/*.db",
-      "**/*.sqlite3",
-      "*.json",
-      "**/*.json"
+      "video_watch.sqlite3",
+      "*.json"
     ],
     "exclude_globs": [
-      "**/*cookie*",
-      "**/*session*",
-      "**/*credential*",
-      "**/downloads/**",
+      "browser_profile/**",
+      "**/browser_profile/**",
+      "extensions/**",
+      "**/extensions/**",
+      "persona_backups/**",
+      "**/persona_backups/**",
+      "huawei_health/**",
+      "**/huawei_health/**",
+      "*health*.db",
+      "*health*.sqlite*",
+      "operations.sqlite3",
+      "cache/**",
       "**/cache/**",
-      "**/*.mp4",
-      "**/*.flv",
-      "**/*.mkv",
-      "**/*.jpg",
-      "**/*.jpeg",
-      "**/*.png",
-      "**/*.webp",
-      "**/*.log",
-      "**/*-wal",
-      "**/*-shm",
-      "**/*-journal"
+      "tmp/**",
+      "**/tmp/**",
+      "temp/**",
+      "**/temp/**",
+      "logs/**",
+      "**/logs/**",
+      "downloads/**",
+      "**/downloads/**",
+      "*cookie*",
+      "*session*",
+      "*credential*",
+      "*.mp4",
+      "*.flv",
+      "*.mkv",
+      "*.jpg",
+      "*.jpeg",
+      "*.png",
+      "*.webp",
+      "*.log",
+      "*.bak*",
+      "*-wal",
+      "*-shm",
+      "*-journal"
     ],
     "reset_json": {},
     "json_transforms": [
       {
-        "path_glob": "**/*.json",
+        "path_glob": "*.json",
         "clear_keys": [
           "cookie",
           "cookies",
@@ -95,8 +110,13 @@
     ],
     "sqlite": [
       {
-        "path_glob": "**/*.db",
+        "path_glob": "video_watch.sqlite3",
         "truncate_tables": [
+          "replied_comments",
+          "douyin_replied_comments",
+          "comment_verifications",
+          "gate_audit",
+          "watchlist",
           "auth_sessions",
           "cookies",
           "private_subscriptions",
@@ -129,32 +149,13 @@
           { "table": "push_targets", "column": "umo", "is_umo": true },
           { "table": "watch_history", "column": "group_id", "is_umo": false }
         ],
-        "fts_rebuild_tables": [],
+        "fts_rebuild_tables": [
+          "videos_fts"
+        ],
         "scrub_text_columns": [
+          { "table": "videos", "columns": ["title", "description", "summary", "author", "tags", "metadata"] },
           { "table": "watch_history", "columns": ["title", "note", "metadata"] }
         ]
-      },
-      {
-        "path_glob": "**/*.sqlite*",
-        "truncate_tables": [
-          "auth_sessions",
-          "cookies",
-          "private_subscriptions"
-        ],
-        "delete_where_private": [
-          {
-            "table": "subscriptions",
-            "umo_column": "umo",
-            "user_column": "user_id",
-            "group_column": "group_id"
-          }
-        ],
-        "anonymize_group_columns": [
-          { "table": "subscriptions", "column": "group_id", "is_umo": false },
-          { "table": "subscriptions", "column": "umo", "is_umo": true }
-        ],
-        "fts_rebuild_tables": [],
-        "scrub_text_columns": []
       }
     ]
   },

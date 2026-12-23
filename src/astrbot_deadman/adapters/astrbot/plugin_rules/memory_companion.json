@@ -29,35 +29,53 @@
   "data_rules": {
     "default_action": "deny",
     "include_globs": [
-      "*.db",
-      "*.sqlite",
-      "*.sqlite3",
-      "**/*.db",
-      "**/*.sqlite",
-      "**/*.sqlite3",
-      "*.json",
-      "**/*.json"
+      "memory_companion.db",
+      "req041_scoped.db",
+      "*.json"
     ],
     "exclude_globs": [
+      "browser_profile/**",
+      "**/browser_profile/**",
+      "extensions/**",
+      "**/extensions/**",
+      "persona_backups/**",
+      "**/persona_backups/**",
+      "huawei_health/**",
+      "**/huawei_health/**",
+      "*health*.db",
+      "*health*.sqlite*",
+      "operations.sqlite3",
+      "cache/**",
       "**/cache/**",
+      ".cache/**",
       "**/.cache/**",
+      "tmp/**",
+      "**/tmp/**",
+      "temp/**",
+      "**/temp/**",
+      "logs/**",
+      "**/logs/**",
+      "private/**",
       "**/private/**",
+      "dm/**",
       "**/dm/**",
-      "**/*.log",
-      "**/*.jsonl",
-      "**/*backup*",
-      "**/*-wal",
-      "**/*-shm",
-      "**/*-journal"
+      "*.log",
+      "*.jsonl",
+      "*.bak*",
+      "*backup*",
+      "*-wal",
+      "*-shm",
+      "*-journal"
     ],
     "reset_json": {},
     "json_transforms": [
       {
-        "path_glob": "**/*.json",
+        "path_glob": "*.json",
         "clear_keys": [
           "owner_id",
           "owner_ids",
-          "api_key"
+          "api_key",
+          "backup"
         ],
         "drop_private_keys_in": [
           "sessions",
@@ -85,23 +103,123 @@
     ],
     "sqlite": [
       {
-        "path_glob": "**/*.db",
+        "path_glob": "memory_companion.db",
         "truncate_tables": [
           "private_memories",
           "dm_memories",
           "user_profiles",
           "owner_notes",
           "extraction_logs",
-          "pending_tasks"
+          "pending_tasks",
+          "injection_logs",
+          "emotion_event_deliveries",
+          "emotion_events",
+          "memory_mutation_ledger",
+          "external_api_audit_logs",
+          "import_batches",
+          "shadow_rebuild_dirty"
         ],
         "delete_where_private": [
           {
             "table": "memories",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct", "personal"],
+            "user_column": "subject_id",
+            "group_column": "group_id"
+          },
+          {
+            "table": "memories",
             "umo_column": "umo",
             "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct", "personal"],
             "user_column": "user_id",
             "group_column": "group_id"
+          },
+          {
+            "table": "memory_person_links",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"],
+            "user_column": "user_id"
+          },
+          {
+            "table": "timeline",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "knowledge_nodes",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "knowledge_edges",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "knowledge_node_aliases",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "relationship_edges",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "capture_sources",
+            "umo_column": "source_key"
+          },
+          {
+            "table": "summary_batches",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "memory_image_assets",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "message_source_tombstones",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "portrait_evidence",
+            "umo_column": "session_id",
+            "scope_column": "scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "portrait_facts",
+            "scope_column": "source_scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "portrait_scope_capabilities",
+            "scope_column": "source_scope",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "person_weights",
+            "user_column": "user_id"
+          },
+          {
+            "table": "identities",
+            "scope_column": "platform",
+            "private_scope_values": ["webchat", "dashboard", "wecom", "weixin_oc", "weixin_official_account"]
+          },
+          {
+            "table": "session_revisions",
+            "umo_column": "session_id"
           },
           {
             "table": "episodes",
@@ -118,80 +236,75 @@
             "private_scope_values": ["private", "dm", "friend", "user", "owner"],
             "user_column": "user_id",
             "group_column": "group_id"
-          },
-          {
-            "table": "scoped_memories",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
-          },
-          {
-            "table": "memory_items",
-            "umo_column": "umo",
-            "scope_column": "scope",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
           }
         ],
         "anonymize_group_columns": [
           { "table": "memories", "column": "group_id", "is_umo": false },
           { "table": "memories", "column": "umo", "is_umo": true },
+          { "table": "memories", "column": "session_id", "is_umo": true },
+          { "table": "timeline", "column": "group_id", "is_umo": false },
+          { "table": "timeline", "column": "session_id", "is_umo": true },
+          { "table": "knowledge_nodes", "column": "group_id", "is_umo": false },
+          { "table": "knowledge_nodes", "column": "session_id", "is_umo": true },
+          { "table": "knowledge_edges", "column": "group_id", "is_umo": false },
+          { "table": "knowledge_edges", "column": "session_id", "is_umo": true },
+          { "table": "summary_batches", "column": "session_id", "is_umo": true },
+          { "table": "session_revisions", "column": "session_id", "is_umo": true },
           { "table": "episodes", "column": "group_id", "is_umo": false },
           { "table": "episodes", "column": "umo", "is_umo": true },
           { "table": "facts", "column": "group_id", "is_umo": false },
-          { "table": "facts", "column": "umo", "is_umo": true },
-          { "table": "scoped_memories", "column": "group_id", "is_umo": false },
-          { "table": "scoped_memories", "column": "umo", "is_umo": true },
-          { "table": "memory_items", "column": "group_id", "is_umo": false },
-          { "table": "memory_items", "column": "umo", "is_umo": true }
+          { "table": "facts", "column": "umo", "is_umo": true }
         ],
         "fts_rebuild_tables": [
           "memories_fts",
-          "episodes_fts",
-          "facts_fts",
-          "memory_fts",
-          "scoped_memories_fts"
-        ],
-        "scrub_text_columns": [
-          { "table": "memories", "columns": ["content", "summary", "metadata", "tags"] },
-          { "table": "episodes", "columns": ["content", "summary", "metadata"] },
-          { "table": "facts", "columns": ["content", "summary", "metadata"] },
-          { "table": "scoped_memories", "columns": ["content", "summary", "metadata"] },
-          { "table": "memory_items", "columns": ["content", "summary", "metadata"] }
-        ]
-      },
-      {
-        "path_glob": "**/*.sqlite*",
-        "truncate_tables": [
-          "private_memories",
-          "dm_memories",
-          "user_profiles",
-          "owner_notes"
-        ],
-        "delete_where_private": [
-          {
-            "table": "memories",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
-          }
-        ],
-        "anonymize_group_columns": [
-          { "table": "memories", "column": "group_id", "is_umo": false },
-          { "table": "memories", "column": "umo", "is_umo": true }
-        ],
-        "fts_rebuild_tables": [
-          "memories_fts",
+          "timeline_source_fts",
+          "knowledge_label_trgm",
+          "knowledge_label_cjk_fts",
           "memory_fts"
         ],
         "scrub_text_columns": [
-          { "table": "memories", "columns": ["content", "summary", "metadata"] }
+          {
+            "table": "memories",
+            "columns": ["content", "evidence", "summary", "metadata", "tags", "subject_name", "object_name"]
+          },
+          {
+            "table": "timeline",
+            "columns": ["content", "summary", "metadata"]
+          },
+          {
+            "table": "knowledge_nodes",
+            "columns": ["label", "summary", "metadata"]
+          },
+          {
+            "table": "identities",
+            "columns": ["display_name", "aliases"]
+          },
+          {
+            "table": "episodes",
+            "columns": ["content", "summary", "metadata"]
+          },
+          {
+            "table": "facts",
+            "columns": ["content", "summary", "metadata"]
+          }
         ]
+      },
+      {
+        "path_glob": "req041_scoped.db",
+        "truncate_tables": [],
+        "delete_where_private": [
+          {
+            "table": "scoped_records",
+            "umo_column": "namespace_scope"
+          },
+          {
+            "table": "scoped_namespace_operations",
+            "umo_column": "namespace_scope"
+          }
+        ],
+        "anonymize_group_columns": [],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
       }
     ]
   },

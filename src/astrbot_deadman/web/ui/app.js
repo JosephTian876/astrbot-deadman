@@ -49,6 +49,10 @@
     configDirty: false,
     messageDirty: false,
     onboardingAutoOpened: false,
+    initialLangAdopted: false,
+    theme: 'dark',
+    logStatus: 'idle',
+    wizDryrunStatus: null,
 
     // Draft collections for Rules tab
     adapterDraft: 'astrbot',
@@ -60,6 +64,8 @@
     denylistDraft: [],
     pluginPoliciesDraft: {},
     discoveredData: null,
+    discoveredCandidates: [],
+    discoveredAdapter: null,
     webhooksDraft: [],
     contactsDraft: [],
     pendingSecretsDraft: {},
@@ -69,6 +75,7 @@
     wizAdapter: 'astrbot',
     wizIntervalHours: 3,
     wizDiscovery: null,
+    wizCandidates: [],
     wizWhitelist: [],
     wizPluginPolicies: {},
 
@@ -151,8 +158,11 @@
     bigClock: $('big-clock'),
     clockSub: $('clock-sub'),
     livenessSignalsBar: $('liveness-signals-bar'),
+    rulerLabels: document.querySelector('.ruler-labels'),
+    rulerStartLabel: document.querySelector('.ruler-lbl-start'),
     rulerWarnLabel: $('ruler-warn-label'),
     rulerTriggerLabel: $('ruler-trigger-label'),
+    rulerEndLabel: document.querySelector('.ruler-lbl-end'),
     rulerWarnZone: $('ruler-warn-zone'),
     rulerFinalZone: $('ruler-final-zone'),
     scaleFill: $('scale-fill'),
@@ -748,8 +758,37 @@
   /* ==========================================================================
      Theme & Language Switching
      ========================================================================== */
-  function applyTheme(theme) {
+  function renderLogStatusBadge() {
+    if (!dom.logStatusBadge) return;
+    const map = {
+      idle: { key: 'log.idle', cls: 'tag-neutral' },
+      running: { key: 'log.running', cls: 'tag-warn' },
+      done: { key: 'log.done', cls: 'tag-ok' },
+      failed: { key: 'log.failed', cls: 'tag-danger' },
+    };
+    const entry = map[state.logStatus] || map.idle;
+    setTag(dom.logStatusBadge, t(entry.key), entry.cls);
+  }
+
+  function setLogStatus(status) {
+    state.logStatus = ['idle', 'running', 'done', 'failed'].includes(status) ? status : 'idle';
+    renderLogStatusBadge();
+  }
+
+  function renderWizDryrunBadge() {
+    if (!dom.wizDryrunBadge || !state.wizDryrunStatus) return;
+    if (state.wizDryrunStatus === 'running') {
+      setTag(dom.wizDryrunBadge, t('log.running'), 'tag-warn');
+    } else if (state.wizDryrunStatus === 'pass') {
+      setTag(dom.wizDryrunBadge, t('archive.audit_pass'), 'tag-ok');
+    } else if (state.wizDryrunStatus === 'fail') {
+      setTag(dom.wizDryrunBadge, t('archive.audit_fail'), 'tag-danger');
+    }
+  }
+
+  function applyTheme(theme, persist = true) {
     const normalized = theme === 'light' ? 'light' : 'dark';
+    state.theme = normalized;
     document.documentElement.dataset.theme = normalized;
     const metaTheme = document.querySelector('meta[name="theme-color"]');
     if (metaTheme) {
@@ -758,10 +797,12 @@
     if (dom.themeToggleText) {
       dom.themeToggleText.textContent = normalized === 'light' ? t('common.theme_dark') : t('common.theme_light');
     }
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
-    } catch (_err) {
-      // ignore
+    if (persist) {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, normalized);
+      } catch (_err) {
+        // ignore
+      }
     }
   }
 
@@ -773,7 +814,33 @@
     } catch (_err) {
       saved = 'dark';
     }
-    applyTheme(saved);
+    applyTheme(saved, false);
+  }
+
+  async function syncDemoLanguage(lang) {
+    if (!state.online || !state.bootstrap || !state.bootstrap.demo_mode) return;
+    try {
+      const normalized = String(lang || '').toLowerCase().startsWith('en') ? 'en' : 'zh';
+      await apiPost('/api/config', { profile: { language: normalized }, sync_cloud: false });
+      await loadBootstrap(false, true);
+      if (state.discoveredData && state.discoveredAdapter) {
+        const qs = new URLSearchParams({ adapter: state.discoveredAdapter });
+        const pathVal = state.discoveredAdapter === 'folder'
+          ? (dom.cfgFolderSourceDir ? dom.cfgFolderSourceDir.value.trim() : '')
+          : (dom.cfgAstrbotDataDir ? dom.cfgAstrbotDataDir.value.trim() : '');
+        if (pathVal) qs.set('path', pathVal);
+        const res = await apiGet(`/api/discover?${qs.toString()}`);
+        if (res.ok && res.data && res.data.discovery) {
+          state.discoveredData = res.data.discovery;
+          state.discoveredCandidates = Array.isArray(res.data.candidates) ? res.data.candidates : state.discoveredCandidates;
+          renderRulesDiscoveryInfo();
+          renderRulesDiscoveredGroups();
+          renderRulesPluginTable();
+        }
+      }
+    } catch (_err) {
+      // non-fatal demo sync
+    }
   }
 
   function applyLanguage(lang, persist = true) {
@@ -782,11 +849,21 @@
     if (dom.langToggleText) {
       dom.langToggleText.textContent = t('common.lang_toggle');
     }
-    applyTheme(document.documentElement.dataset.theme || 'dark');
+    applyTheme(state.theme, false);
+    renderLogStatusBadge();
+    renderWizDryrunBadge();
     populateWebhookProviderSelect();
     updateArchModalContent();
+    syncWizardAdapterUI();
+    syncWizardIntervalUI();
+    renderWizardDiscoveryInfo();
+    renderWizardAuditSummary();
     if (state.bootstrap) {
       renderAll(false);
+      setStatusLine(state.online ? t('common.online') : t('common.offline'));
+      if (persist && state.bootstrap.demo_mode && state.online) {
+        syncDemoLanguage(I18N.getLang());
+      }
     }
   }
 
@@ -807,6 +884,9 @@
       el.hidden = !active;
       el.classList.toggle('is-active', active);
     });
+    if (viewName === 'overview') {
+      updateDynamicClockTick();
+    }
   }
 
   function jumpToPatCard() {
@@ -852,17 +932,28 @@
       state.bootstrap = data;
       state.lastSyncLocalMs = Date.now();
 
-      // Adopt server language on first load only if user hasn't explicitly chosen in localStorage
-      if (I18N && data.profile && data.profile.language) {
-        let hasSavedLang = false;
-        try {
-          hasSavedLang = Boolean(window.localStorage.getItem(I18N.STORAGE_KEY));
-        } catch (_err) {
-          hasSavedLang = false;
+      // Adopt server language ONCE on first bootstrap only if user hasn't explicitly chosen in localStorage
+      if (!state.initialLangAdopted) {
+        state.initialLangAdopted = true;
+        if (I18N && data.profile && data.profile.language) {
+          let hasSavedLang = false;
+          try {
+            hasSavedLang = Boolean(window.localStorage.getItem(I18N.STORAGE_KEY));
+          } catch (_err) {
+            hasSavedLang = false;
+          }
+          if (!hasSavedLang) {
+            const targetLang = String(data.profile.language).toLowerCase().startsWith('en') ? 'en' : 'zh';
+            if (targetLang !== I18N.getLang()) {
+              I18N.setLang(data.profile.language, false);
+              if (dom.langToggleText) dom.langToggleText.textContent = t('common.lang_toggle');
+              populateWebhookProviderSelect();
+              updateArchModalContent();
+            }
+          }
         }
-        if (!hasSavedLang) {
-          I18N.setLang(data.profile.language, false);
-        }
+        applyTheme(state.theme, false);
+        renderLogStatusBadge();
       }
 
       renderAll(true);
@@ -1181,6 +1272,55 @@
     });
   }
 
+  function layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct) {
+    const popupShort = formatPopupShort(popupSec);
+    const containerW = dom.rulerLabels ? dom.rulerLabels.clientWidth : 0;
+    const isNarrow = (containerW > 0 && containerW < 460) || (containerW === 0 && window.innerWidth <= 520);
+
+    if (dom.rulerWarnLabel) {
+      dom.rulerWarnLabel.textContent = t('overview.ruler_warn', { h: warnH });
+    }
+    if (dom.rulerTriggerLabel) {
+      dom.rulerTriggerLabel.textContent = t(
+        isNarrow ? 'overview.ruler_trigger_compact' : 'overview.ruler_trigger',
+        { h: trigH, p: popupShort }
+      );
+    }
+
+    if (!dom.rulerWarnLabel || !dom.rulerTriggerLabel) return;
+
+    if (containerW <= 0) {
+      const safeTrigPct = isNarrow ? clamp(trigPct, 66, 70) : clamp(trigPct, 68, 78);
+      const safeWarnPct = clamp(warnPct, 18, safeTrigPct - 16);
+      dom.rulerWarnLabel.style.left = `${safeWarnPct}%`;
+      dom.rulerWarnLabel.style.transform = 'translateX(-50%)';
+      dom.rulerTriggerLabel.style.left = `${safeTrigPct}%`;
+      dom.rulerTriggerLabel.style.transform = 'translateX(-100%)';
+      return;
+    }
+
+    const gap = 12;
+    const wStart = dom.rulerStartLabel ? dom.rulerStartLabel.offsetWidth : 0;
+    const wWarn = dom.rulerWarnLabel.offsetWidth;
+    const wTrig = dom.rulerTriggerLabel.offsetWidth;
+    const wEnd = dom.rulerEndLabel ? dom.rulerEndLabel.offsetWidth : 0;
+
+    const maxTrigLeft = Math.max(0, containerW - wEnd - gap - wTrig);
+    const minTrigLeft = Math.min(maxTrigLeft, wStart + gap + wWarn + gap);
+    const desiredTrigLeft = (trigPct / 100) * containerW - wTrig;
+    const trigLeft = clamp(desiredTrigLeft, minTrigLeft, maxTrigLeft);
+
+    const maxWarnLeft = Math.max(0, trigLeft - gap - wWarn);
+    const minWarnLeft = Math.min(maxWarnLeft, wStart + gap);
+    const desiredWarnLeft = (warnPct / 100) * containerW - wWarn / 2;
+    const warnLeft = clamp(desiredWarnLeft, minWarnLeft, maxWarnLeft);
+
+    dom.rulerWarnLabel.style.left = `${warnLeft.toFixed(1)}px`;
+    dom.rulerWarnLabel.style.transform = 'none';
+    dom.rulerTriggerLabel.style.left = `${trigLeft.toFixed(1)}px`;
+    dom.rulerTriggerLabel.style.transform = 'none';
+  }
+
   function updateDynamicClockTick() {
     const b = state.bootstrap;
     if (!b || !b.status) return;
@@ -1196,14 +1336,7 @@
     // Position ruler zones dynamically
     const warnPct = clamp((warnH / totalScaleH) * 100, 10, 80);
     const trigPct = clamp((trigH / totalScaleH) * 100, warnPct + 6, 95);
-    if (dom.rulerWarnLabel) {
-      dom.rulerWarnLabel.textContent = t('overview.ruler_warn', { h: warnH });
-      dom.rulerWarnLabel.style.left = `${warnPct}%`;
-    }
-    if (dom.rulerTriggerLabel) {
-      dom.rulerTriggerLabel.textContent = t('overview.ruler_trigger', { h: trigH, p: formatPopupShort(popupSec) });
-      dom.rulerTriggerLabel.style.left = `${trigPct}%`;
-    }
+    layoutRulerLabels(warnH, trigH, popupSec, warnPct, trigPct);
     if (dom.rulerWarnZone) {
       dom.rulerWarnZone.style.left = `${warnPct}%`;
       dom.rulerWarnZone.style.width = `${Math.max(0, trigPct - warnPct)}%`;
@@ -1471,7 +1604,22 @@
       dom.cloudWatchdogInfo.textContent = t('rules.watchdog_note', { days: watchdogDays });
     }
 
-    if (!syncIfClean || state.configDirty) return;
+    if (!syncIfClean || state.configDirty) {
+      selectCloudInterval(state.cloudIntervalDraft, false);
+      selectProxyMode(state.githubProxyMode, false);
+      renderWhitelistChips();
+      renderDenylistChips();
+      renderRulesDiscoveryInfo();
+      renderRulesDiscoveredGroups();
+      renderRulesPluginTable();
+      renderWebhookList('webhook');
+      renderWebhookList('contact');
+      updatePassphraseStrengthUI();
+      if (dom.configValidationMsg && !dom.configValidationMsg.classList.contains('is-hidden')) {
+        validateConfigDraft();
+      }
+      return;
+    }
 
     const prof = cfg.profile || {};
     const timing = cfg.timing || {};
@@ -1521,8 +1669,13 @@
 
     state.denylistDraft = Array.isArray(arch.custom_denylist) ? [...arch.custom_denylist] : [];
     renderDenylistChips();
+    renderRulesDiscoveryInfo();
 
     if (dom.cfgEncryptionEnabled) dom.cfgEncryptionEnabled.checked = Boolean(arch.encryption_enabled);
+    if (dom.cryptoPassphraseDrawer) {
+      dom.cryptoPassphraseDrawer.classList.toggle('is-collapsed', !arch.encryption_enabled);
+    }
+    updatePassphraseStrengthUI();
 
     if (dom.cfgAstrbotImEnabled) dom.cfgAstrbotImEnabled.checked = Boolean(im.enabled);
     if (dom.imConfigDrawer) dom.imConfigDrawer.classList.toggle('is-collapsed', !im.enabled);
@@ -1735,13 +1888,15 @@
     }
     Object.keys(policyMap || {}).forEach((pid) => {
       if (!byId.has(pid)) {
+        const configuredPol = policyMap[pid];
         byId.set(pid, {
           plugin_id: pid,
           display_name: pid,
           matched_rule: null,
+          configured_rule_pending_discover: configuredPol === 'rule',
           data_size_bytes: 0,
-          recommended_policy: 'holdback',
-          effective_policy: policyMap[pid],
+          recommended_policy: configuredPol === 'rule' ? 'rule' : 'holdback',
+          effective_policy: configuredPol,
         });
       }
     });
@@ -1779,15 +1934,22 @@
 
       const tdStatus = document.createElement('td');
       const badge = document.createElement('span');
-      const isUnknown = !p.matched_rule;
-      badge.className = `tag ${isUnknown ? 'tag-warn' : 'tag-ok'} mono`;
-      badge.textContent = isUnknown ? t('rules.plugin_unknown_badge') : `${t('rules.plugin_rule_badge')}: ${p.matched_rule}`;
+      const isConfiguredRule = Boolean(!p.matched_rule && p.configured_rule_pending_discover);
+      const isUnknown = !p.matched_rule && !isConfiguredRule;
+      if (isConfiguredRule) {
+        badge.className = 'tag tag-neutral mono';
+        badge.textContent = t('rules.plugin_rule_configured_badge');
+      } else if (isUnknown) {
+        badge.className = 'tag tag-warn mono';
+        badge.textContent = t('rules.plugin_unknown_badge');
+      } else {
+        badge.className = 'tag tag-ok mono';
+        badge.textContent = `${t('rules.plugin_rule_badge')}: ${p.matched_rule}`;
+      }
       tdStatus.appendChild(badge);
       if (p.data_size_bytes > 0) {
         const sz = document.createElement('span');
-        sz.className = 'mono';
-        sz.style.marginLeft = '8px';
-        sz.style.color = 'var(--text-muted)';
+        sz.className = 'mono plugin-size-meta';
         sz.textContent = formatBytes(p.data_size_bytes);
         tdStatus.appendChild(sz);
       }
@@ -1796,7 +1958,7 @@
       const sel = document.createElement('select');
       sel.className = 'hw-select mono';
       ['rule', 'holdback', 'generic_scrub', 'exclude'].forEach((pol) => {
-        if (pol === 'rule' && isUnknown) return; // 'rule' only valid when a rule matched
+        if (pol === 'rule' && isUnknown) return; // 'rule' only valid when rule matched or configured pre-discover
         const opt = document.createElement('option');
         opt.value = pol;
         opt.textContent = t(`policy.${pol}`);
@@ -2143,8 +2305,8 @@
 
     if (syncMessageIfClean && !state.messageDirty && dom.messageTextarea) {
       dom.messageTextarea.value = msg.text || '';
-      syncMessagePreview();
     }
+    syncMessagePreview();
 
     // PAT Guide Step 2 dynamic repo slug
     if (dom.patGuideStep2) {
@@ -2422,10 +2584,11 @@
     const term = target === 'wizard' ? dom.wizLogOutput : dom.logOutput;
     if (target === 'main') {
       setLogDrawerOpen(true);
-      setTag(dom.logStatusBadge, t('log.running'), 'tag-warn');
+      setLogStatus('running');
       if (dom.logJobId) dom.logJobId.textContent = jobId;
     } else if (dom.wizDryrunBadge) {
-      setTag(dom.wizDryrunBadge, t('log.running'), 'tag-warn');
+      state.wizDryrunStatus = 'running';
+      renderWizDryrunBadge();
     }
 
     const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/stream`);
@@ -2459,9 +2622,10 @@
       appendTerminalLine(term, detail, ok ? 'ok' : 'error');
 
       if (target === 'main') {
-        setTag(dom.logStatusBadge, ok ? t('log.done') : t('log.failed'), ok ? 'tag-ok' : 'tag-danger');
+        setLogStatus(ok ? 'done' : 'failed');
       } else {
-        setTag(dom.wizDryrunBadge, ok ? t('archive.audit_pass') : t('archive.audit_fail'), ok ? 'tag-ok' : 'tag-danger');
+        state.wizDryrunStatus = ok ? 'pass' : 'fail';
+        renderWizDryrunBadge();
       }
       if (dom.btnBackupSync) dom.btnBackupSync.disabled = false;
       if (dom.wizBtnDryrun) dom.wizBtnDryrun.disabled = false;
@@ -2474,7 +2638,7 @@
     es.onerror = () => {
       if (!state.jobRunning) return;
       closeJobStream();
-      setTag(dom.logStatusBadge, t('log.idle'), 'tag-neutral');
+      setLogStatus('idle');
       if (dom.btnBackupSync) dom.btnBackupSync.disabled = false;
       if (dom.wizBtnDryrun) dom.wizBtnDryrun.disabled = false;
       loadBootstrap(true, true);
@@ -2506,6 +2670,66 @@
   /* ==========================================================================
      Discovery (Rules Tab & Wizard Step 1)
      ========================================================================== */
+  function renderRulesDiscoveryInfo() {
+    const disc = state.discoveredData;
+    const candidates = Array.isArray(state.discoveredCandidates) ? state.discoveredCandidates : [];
+    const adapter = state.discoveredAdapter || state.adapterDraft;
+
+    if (candidates.length) {
+      renderCandidateBar(dom.rulesDiscoverCandidates, candidates, (chosen) => {
+        if (dom.cfgAstrbotDataDir) dom.cfgAstrbotDataDir.value = chosen;
+        setConfigDirty(true);
+        runDiscovery('astrbot', chosen, 'rules');
+      });
+    }
+
+    if (!disc) return;
+    if (adapter === 'astrbot' && dom.rulesDiscoverMeta) {
+      dom.rulesDiscoverMeta.classList.remove('is-hidden');
+      const warnTxt = (disc.warnings && disc.warnings.length) ? ` · ${disc.warnings[0]}` : '';
+      dom.rulesDiscoverMeta.textContent = t('rules.detected_ver', {
+        ver: disc.detected_version || 'unknown',
+        groups: (disc.groups || []).length,
+        plugins: (disc.plugins || []).length,
+      }) + warnTxt;
+    } else if (adapter === 'folder' && dom.folderDiscoverMeta) {
+      dom.folderDiscoverMeta.classList.remove('is-hidden');
+      dom.folderDiscoverMeta.textContent = `${disc.source_dir || '--'} · ${formatBytes(disc.estimated_size_bytes)} ${(disc.warnings || []).join(' ')}`;
+    }
+  }
+
+  function renderWizardDiscoveryInfo() {
+    const disc = state.wizDiscovery;
+    const candidates = Array.isArray(state.wizCandidates) ? state.wizCandidates : [];
+    if (candidates.length) {
+      renderCandidateBar(dom.wizCandidates, candidates, (chosen) => {
+        if (dom.wizSourcePath) dom.wizSourcePath.value = chosen;
+        runDiscovery(state.wizAdapter, chosen, 'wizard');
+      });
+    }
+    if (!disc) return;
+    if (dom.wizDiscoverMeta) {
+      dom.wizDiscoverMeta.classList.remove('is-hidden');
+      const warnTxt = (disc.warnings && disc.warnings.length) ? ` · ${disc.warnings[0]}` : '';
+      dom.wizDiscoverMeta.textContent = state.wizAdapter === 'astrbot'
+        ? t('rules.detected_ver', {
+            ver: disc.detected_version || 'unknown',
+            groups: (disc.groups || []).length,
+            plugins: (disc.plugins || []).length,
+          }) + warnTxt
+        : `${disc.source_dir || '--'} · ${formatBytes(disc.estimated_size_bytes)}${warnTxt}`;
+    }
+    if (state.wizAdapter === 'astrbot') {
+      renderDiscoveredGroupsInto(dom.wizGroupsList, disc.groups || [], state.wizWhitelist, (gid, checked) => {
+        if (checked && !state.wizWhitelist.includes(gid)) state.wizWhitelist.push(gid);
+        else if (!checked) state.wizWhitelist = state.wizWhitelist.filter((x) => x !== gid);
+      });
+      renderPluginPolicyTableInto(dom.wizPluginsList, disc.plugins || [], state.wizPluginPolicies, (pid, val) => {
+        state.wizPluginPolicies[pid] = val;
+      });
+    }
+  }
+
   async function runDiscovery(adapter, pathOverride, targetContext) {
     const qs = new URLSearchParams();
     if (adapter) qs.set('adapter', adapter);
@@ -2520,61 +2744,27 @@
 
     if (targetContext === 'rules') {
       state.discoveredData = disc;
+      state.discoveredCandidates = candidates;
+      state.discoveredAdapter = adapter;
       if (adapter === 'astrbot') {
-        renderCandidateBar(dom.rulesDiscoverCandidates, candidates, (chosen) => {
-          if (dom.cfgAstrbotDataDir) dom.cfgAstrbotDataDir.value = chosen;
-          setConfigDirty(true);
-          runDiscovery('astrbot', chosen, 'rules');
-        });
         if (disc && disc.source_dir && dom.cfgAstrbotDataDir && !dom.cfgAstrbotDataDir.value.trim()) {
           dom.cfgAstrbotDataDir.value = disc.source_dir;
           setConfigDirty(true);
         }
-        if (dom.rulesDiscoverMeta && disc) {
-          dom.rulesDiscoverMeta.classList.remove('is-hidden');
-          const warnTxt = (disc.warnings && disc.warnings.length) ? ` · ${disc.warnings[0]}` : '';
-          dom.rulesDiscoverMeta.textContent = t('rules.detected_ver', {
-            ver: disc.detected_version || 'unknown',
-            groups: (disc.groups || []).length,
-            plugins: (disc.plugins || []).length,
-          }) + warnTxt;
-        }
+        renderRulesDiscoveryInfo();
         renderRulesDiscoveredGroups();
         renderRulesPluginTable();
-      } else if (dom.folderDiscoverMeta && disc) {
-        dom.folderDiscoverMeta.classList.remove('is-hidden');
-        dom.folderDiscoverMeta.textContent = `${disc.source_dir || '--'} · ${formatBytes(disc.estimated_size_bytes)} ${(disc.warnings || []).join(' ')}`;
+      } else {
+        renderRulesDiscoveryInfo();
       }
       showToast(t('toast.discover_ok'), 'ok', 2600);
     } else if (targetContext === 'wizard') {
       state.wizDiscovery = disc;
-      renderCandidateBar(dom.wizCandidates, candidates, (chosen) => {
-        if (dom.wizSourcePath) dom.wizSourcePath.value = chosen;
-        runDiscovery(state.wizAdapter, chosen, 'wizard');
-      });
+      state.wizCandidates = candidates;
       if (disc && disc.source_dir && dom.wizSourcePath && !dom.wizSourcePath.value.trim()) {
         dom.wizSourcePath.value = disc.source_dir;
       }
-      if (dom.wizDiscoverMeta && disc) {
-        dom.wizDiscoverMeta.classList.remove('is-hidden');
-        const warnTxt = (disc.warnings && disc.warnings.length) ? ` · ${disc.warnings[0]}` : '';
-        dom.wizDiscoverMeta.textContent = state.wizAdapter === 'astrbot'
-          ? t('rules.detected_ver', {
-              ver: disc.detected_version || 'unknown',
-              groups: (disc.groups || []).length,
-              plugins: (disc.plugins || []).length,
-            }) + warnTxt
-          : `${disc.source_dir || '--'} · ${formatBytes(disc.estimated_size_bytes)}${warnTxt}`;
-      }
-      if (state.wizAdapter === 'astrbot' && disc) {
-        renderDiscoveredGroupsInto(dom.wizGroupsList, disc.groups || [], state.wizWhitelist, (gid, checked) => {
-          if (checked && !state.wizWhitelist.includes(gid)) state.wizWhitelist.push(gid);
-          else if (!checked) state.wizWhitelist = state.wizWhitelist.filter((x) => x !== gid);
-        });
-        renderPluginPolicyTableInto(dom.wizPluginsList, disc.plugins || [], state.wizPluginPolicies, (pid, val) => {
-          state.wizPluginPolicies[pid] = val;
-        });
-      }
+      renderWizardDiscoveryInfo();
     }
     return res.data;
   }
@@ -2872,6 +3062,7 @@
       const res = await apiPost('/api/crypto/passphrase', { clear: true });
       if (res.ok) {
         if (dom.cfgEncryptionEnabled) dom.cfgEncryptionEnabled.checked = false;
+        if (dom.cryptoPassphraseDrawer) dom.cryptoPassphraseDrawer.classList.add('is-collapsed');
         showToast(t('toast.passphrase_cleared'), 'ok');
         await loadBootstrap(false, true);
       } else {
@@ -3238,15 +3429,29 @@
   /* ==========================================================================
      Interactive 4-Scenario Architecture SVG Modal
      ========================================================================== */
+  function setSvgMultilineText(textEl, str) {
+    if (!textEl) return;
+    clearEl(textEl);
+    const x = textEl.getAttribute('x') || '0';
+    const lines = String(str || '').split('\n');
+    lines.forEach((line, idx) => {
+      const tspan = document.createElementNS('http://www.w3.org/2000/svg', 'tspan');
+      tspan.setAttribute('x', x);
+      if (idx > 0) tspan.setAttribute('dy', '15');
+      tspan.textContent = line;
+      textEl.appendChild(tspan);
+    });
+  }
+
   function updateArchModalContent() {
     if (dom.archSvgLocal) dom.archSvgLocal.textContent = t('arch.svg_local');
-    if (dom.archSvgLocalSub) dom.archSvgLocalSub.textContent = t('arch.svg_local_sub');
+    if (dom.archSvgLocalSub) setSvgMultilineText(dom.archSvgLocalSub, t('arch.svg_local_sub'));
     if (dom.archSvgVault) dom.archSvgVault.textContent = t('arch.svg_vault');
-    if (dom.archSvgVaultSub) dom.archSvgVaultSub.textContent = t('arch.svg_vault_sub');
+    if (dom.archSvgVaultSub) setSvgMultilineText(dom.archSvgVaultSub, t('arch.svg_vault_sub'));
     if (dom.archSvgRelease) dom.archSvgRelease.textContent = t('arch.svg_release');
-    if (dom.archSvgReleaseSub) dom.archSvgReleaseSub.textContent = t('arch.svg_release_sub');
+    if (dom.archSvgReleaseSub) setSvgMultilineText(dom.archSvgReleaseSub, t('arch.svg_release_sub'));
     if (dom.archSvgMobile) dom.archSvgMobile.textContent = t('arch.svg_mobile');
-    if (dom.archSvgMobileSub) dom.archSvgMobileSub.textContent = t('arch.svg_mobile_sub');
+    if (dom.archSvgMobileSub) setSvgMultilineText(dom.archSvgMobileSub, t('arch.svg_mobile_sub'));
     selectArchScenario(state.archScenario);
   }
 
@@ -3402,19 +3607,23 @@
         clearEl(dom.logOutput);
         const empty = document.createElement('div');
         empty.className = 'log-empty';
+        empty.setAttribute('data-i18n', 'log.empty');
         empty.textContent = t('log.empty');
         dom.logOutput.appendChild(empty);
       });
     }
 
     // Tab 2 Rules form bindings
+    const helperInputIds = new Set(['input-archive-passphrase', 'input-new-group', 'input-new-denylist']);
     if (dom.configForm) {
       dom.configForm.addEventListener('submit', handleSaveConfig);
-      dom.configForm.addEventListener('input', () => {
+      dom.configForm.addEventListener('input', (e) => {
+        if (e.target && helperInputIds.has(e.target.id)) return;
         setConfigDirty(true);
         validateConfigDraft();
       });
-      dom.configForm.addEventListener('change', () => {
+      dom.configForm.addEventListener('change', (e) => {
+        if (e.target && helperInputIds.has(e.target.id)) return;
         setConfigDirty(true);
         validateConfigDraft();
       });
@@ -3423,6 +3632,13 @@
     if (dom.cfgAstrbotChat) {
       dom.cfgAstrbotChat.addEventListener('change', () => {
         if (dom.astrbotChatDrawer) dom.astrbotChatDrawer.classList.toggle('is-collapsed', !dom.cfgAstrbotChat.checked);
+      });
+    }
+    if (dom.cfgEncryptionEnabled) {
+      dom.cfgEncryptionEnabled.addEventListener('change', () => {
+        if (dom.cryptoPassphraseDrawer) {
+          dom.cryptoPassphraseDrawer.classList.toggle('is-collapsed', !dom.cfgEncryptionEnabled.checked);
+        }
       });
     }
     if (dom.cfgAstrbotImEnabled) {
@@ -3695,6 +3911,13 @@
     // Headless Login
     if (dom.loginForm) dom.loginForm.addEventListener('submit', handleLoginSubmit);
 
+    // Re-layout ruler labels on resize
+    window.addEventListener('resize', () => {
+      if (state.activeView === 'overview' && state.bootstrap) {
+        updateDynamicClockTick();
+      }
+    });
+
     // Escape key closes dismissable modals (never closes headless auth gate)
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
@@ -3723,7 +3946,9 @@
       I18N.setLang(I18N.getLang(), false);
       if (dom.langToggleText) dom.langToggleText.textContent = t('common.lang_toggle');
     }
-    applyTheme(document.documentElement.dataset.theme || 'dark');
+    applyTheme(state.theme, false);
+    renderLogStatusBadge();
+    if (dom.statusLine) dom.statusLine.textContent = t('common.loading');
     populateWebhookProviderSelect();
     updateArchModalContent();
     bindEvents();

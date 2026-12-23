@@ -34,29 +34,46 @@
   "data_rules": {
     "default_action": "deny",
     "include_globs": [
-      "*.db",
-      "*.sqlite",
-      "*.sqlite3",
-      "**/*.db",
-      "**/*.sqlite3",
-      "*.json",
-      "**/*.json"
+      "world.sqlite3",
+      "*.json"
     ],
     "exclude_globs": [
+      "browser_profile/**",
+      "**/browser_profile/**",
+      "extensions/**",
+      "**/extensions/**",
+      "persona_backups/**",
+      "**/persona_backups/**",
+      "huawei_health/**",
+      "**/huawei_health/**",
+      "*health*.db",
+      "*health*.sqlite*",
+      "operations.sqlite3",
+      "cache/**",
       "**/cache/**",
+      "tmp/**",
+      "**/tmp/**",
+      "temp/**",
+      "**/temp/**",
+      "logs/**",
+      "**/logs/**",
+      "tiles/**",
       "**/tiles/**",
-      "**/*.png",
-      "**/*.jpg",
-      "**/*.webp",
-      "**/*.log",
-      "**/*-wal",
-      "**/*-shm",
-      "**/*-journal"
+      "avatars/user_qq_cache*",
+      "avatars/user-cache-*",
+      "*.png",
+      "*.jpg",
+      "*.webp",
+      "*.log",
+      "*.bak*",
+      "*-wal",
+      "*-shm",
+      "*-journal"
     ],
     "reset_json": {},
     "json_transforms": [
       {
-        "path_glob": "**/*.json",
+        "path_glob": "*.json",
         "clear_keys": [
           "lat",
           "lng",
@@ -93,8 +110,18 @@
     ],
     "sqlite": [
       {
-        "path_glob": "**/*.db",
+        "path_glob": "world.sqlite3",
         "truncate_tables": [
+          "runtime_settings",
+          "client_scope_key",
+          "calendar_receipts",
+          "daily_plans",
+          "proactive_candidates",
+          "scene_messages",
+          "quota_ledger",
+          "spatial_sessions",
+          "scene_chat_receipts",
+          "journey_receipts",
           "user_locations",
           "real_locations",
           "gps_history",
@@ -126,35 +153,14 @@
         ],
         "fts_rebuild_tables": [],
         "scrub_text_columns": [
+          { "table": "travel_album", "columns": ["owner_key", "legacy_location_json", "caption", "description", "note"] },
+          { "table": "photo_pins", "columns": ["owner_key", "caption", "description", "note"] },
+          { "table": "place_memories", "columns": ["owner_key", "content", "summary", "note"] },
+          { "table": "itinerary_legs", "columns": ["owner_key", "note", "description"] },
+          { "table": "private_media_files", "columns": ["owner_key", "path", "metadata"] },
+          { "table": "art_jobs", "columns": ["owner_key", "prompt", "metadata"] },
           { "table": "world_events", "columns": ["description", "location", "metadata"] },
           { "table": "checkins", "columns": ["description", "location", "note"] }
-        ]
-      },
-      {
-        "path_glob": "**/*.sqlite*",
-        "truncate_tables": [
-          "user_locations",
-          "real_locations",
-          "gps_history",
-          "private_checkins"
-        ],
-        "delete_where_private": [
-          {
-            "table": "world_events",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
-          }
-        ],
-        "anonymize_group_columns": [
-          { "table": "world_events", "column": "group_id", "is_umo": false },
-          { "table": "world_events", "column": "umo", "is_umo": true }
-        ],
-        "fts_rebuild_tables": [],
-        "scrub_text_columns": [
-          { "table": "world_events", "columns": ["description", "location", "metadata"] }
         ]
       }
     ]

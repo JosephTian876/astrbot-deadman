@@ -62,11 +62,25 @@ def test_heartbeat_v1_backward_compatibility() -> None:
     assert hb.schema_version == 1
     assert hb.armed is True
     assert hb.paused_updated_at_utc is None
+    assert hb.popup_seconds == 300
+    assert hb.cloud_grace_minutes == 15
     assert hb.last_backup_audit_passed is False
     assert hb.trigger_locked is True
 
     roundtrip = HeartbeatState.from_dict(hb.to_dict())
     assert roundtrip == hb
+
+
+def test_heartbeat_defaults_match_timing_config() -> None:
+    from astrbot_deadman.core.config import TimingConfig
+
+    hb = HeartbeatState()
+    timing = TimingConfig()
+    assert hb.warning_hours == timing.warning_hours == 48.0
+    assert hb.trigger_hours == timing.trigger_hours == 72.0
+    assert hb.popup_seconds == timing.popup_seconds == 300
+    assert hb.cloud_grace_minutes == timing.cloud_grace_minutes == 15
+    assert hb.backup_interval_days == timing.backup_interval_days == 7
 
 
 def test_all_models_roundtrip() -> None:

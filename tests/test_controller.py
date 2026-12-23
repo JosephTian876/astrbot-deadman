@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1409,7 +1408,9 @@ def test_control_methods_and_get_status(tmp_path: Path) -> None:
     assert cfg.armed is False
 
 
-def test_run_daemon_executes_and_stops_gracefully(tmp_path: Path) -> None:
+def test_run_daemon_executes_and_stops_gracefully(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Headless run_daemon() executes periodic ticks & backups and exits cleanly on stop_event."""
     t0 = datetime(2026, 5, 1, 10, 0, 0, tzinfo=timezone.utc)
     clock = FakeClock(t0)
@@ -1427,27 +1428,57 @@ def test_run_daemon_executes_and_stops_gracefully(tmp_path: Path) -> None:
     )
 
     stop_event = threading.Event()
+    ready_event = threading.Event()
+    counts_lock = threading.Lock()
+    counts = {"ticks": 0, "backups": 0}
+
+    orig_tick = controller.tick
+    orig_backup = controller.run_backup_sync
+
+    def _tracked_tick(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_tick(*args, **kwargs)
+        finally:
+            with counts_lock:
+                counts["ticks"] += 1
+                if counts["ticks"] >= 2 and counts["backups"] >= 2:
+                    ready_event.set()
+
+    def _tracked_backup(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig_backup(*args, **kwargs)
+        finally:
+            with counts_lock:
+                counts["backups"] += 1
+                if counts["ticks"] >= 2 and counts["backups"] >= 2:
+                    ready_event.set()
+
+    monkeypatch.setattr(controller, "tick", _tracked_tick)
+    monkeypatch.setattr(controller, "run_backup_sync", _tracked_backup)
+
     summary_box: Dict[str, Any] = {}
 
     def _runner() -> None:
         summary_box["summary"] = controller.run_daemon(
             stop_event,
-            tick_interval_seconds=0.02,
-            backup_check_interval_seconds=0.03,
+            tick_interval_seconds=0.01,
+            backup_check_interval_seconds=0.015,
             run_immediately=True,
             check_backup_on_start=True,
         )
 
     thread = threading.Thread(target=_runner, daemon=True)
     thread.start()
-    time.sleep(0.08)
-    stop_event.set()
-    thread.join(timeout=2.0)
+    try:
+        assert ready_event.wait(timeout=2.0), f"Daemon did not complete ticks/backups: {counts}"
+    finally:
+        stop_event.set()
+        thread.join(timeout=2.0)
 
     assert not thread.is_alive()
     summary = summary_box["summary"]
     assert summary.ticks_executed >= 2
-    assert summary.backup_checks_executed >= 1
+    assert summary.backup_checks_executed >= 2
     assert summary.errors == []
     assert summary.started_at_utc is not None
     assert summary.stopped_at_utc is not None

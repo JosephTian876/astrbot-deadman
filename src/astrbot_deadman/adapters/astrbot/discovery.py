@@ -25,6 +25,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 from astrbot_deadman.adapters.astrbot.plugin_rules.loader import (
     PluginRule,
     PluginRuleRegistry,
+    match_rule_glob,
     normalize_plugin_key,
 )
 from astrbot_deadman.adapters.astrbot.umo import (
@@ -32,6 +33,7 @@ from astrbot_deadman.adapters.astrbot.umo import (
     discover_owner_ids,
     extract_group_id,
     extract_platform_types_from_config,
+    extract_sender_id_from_umo,
     extract_webchat_cid,
     is_group_whitelisted,
     is_private_umo,
@@ -92,6 +94,7 @@ def _open_sqlite_readonly(db_path: Path, timeout_seconds: float = 3.0) -> sqlite
     """Open SQLite strictly read-only with busy timeout (WAL-safe, never immutable=1)."""
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=timeout_seconds)
+    conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
     conn.row_factory = sqlite3.Row
     busy_ms = max(100, int(timeout_seconds * 1000))
     conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
@@ -246,13 +249,80 @@ def _compute_dir_size_safe(
     return total
 
 
+def _compute_file_size_safe(target_file: Path, root_dir: Path) -> int:
+    if not target_file.is_file() or not _is_within_root(target_file, root_dir):
+        return 0
+    try:
+        return target_file.stat().st_size
+    except OSError:
+        return 0
+
+
+_RULE_SIZE_SKIP_DIRS = frozenset(
+    {
+        "browser_profile",
+        "extensions",
+        "persona_backups",
+        "huawei_health",
+        "cache",
+        ".cache",
+        "tmp",
+        "temp",
+        "logs",
+    }
+)
+
+
+def _compute_rule_plugin_data_size_safe(
+    target_dir: Path,
+    root_dir: Path,
+    rule: PluginRule,
+) -> int:
+    """Compute byte size of ONLY the files in ``plugin_data/<plugin>/`` selected by ``rule``."""
+    if not target_dir.is_dir() or not _is_within_root(target_dir, root_dir):
+        return 0
+    data_rule = rule.data_rules
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(target_dir, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: List[str] = []
+        for d in dirnames:
+            dl = d.lower()
+            if d in _IGNORED_SCAN_DIRS or dl in _RULE_SIZE_SKIP_DIRS:
+                continue
+            sub = current / d
+            if sub.is_symlink() and not _is_within_root(sub, root_dir):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if fname.lower().endswith(_SQLITE_SIDECAR_SUFFIXES):
+                continue
+            fpath = current / fname
+            if fpath.is_symlink() and not _is_within_root(fpath, root_dir):
+                continue
+            rel_posix = fpath.relative_to(target_dir).as_posix()
+            if match_rule_glob(rel_posix, data_rule.exclude_globs, match_basename=True):
+                continue
+            if data_rule.default_action == "deny" and not match_rule_glob(
+                rel_posix, data_rule.include_globs, match_basename=False
+            ):
+                continue
+            try:
+                total += fpath.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
 @dataclass
 class AstrBotDiscoveryContext:
     """Internal full discovery result pairing public ``DiscoverySummary`` with private sets.
 
     Callers exposing data to Web UI / CLI should return ``ctx.summary`` ONLY.
-    ``owner_ids``, ``private_umos``, ``private_session_ids``, and ``webchat_cids``
-    exist strictly in memory for downstream scrubbers and zero-leak auditors.
+    ``owner_ids``, ``private_umos``, ``private_session_ids``, ``private_only_session_ids``,
+    and ``webchat_cids`` exist strictly in memory for downstream scrubbers and auditors.
     """
 
     summary: DiscoverySummary
@@ -264,8 +334,10 @@ class AstrBotDiscoveryContext:
     platform_types: Dict[str, str] = field(default_factory=dict)
     private_umos: Set[str] = field(default_factory=set)
     private_session_ids: Set[str] = field(default_factory=set)
+    private_only_session_ids: Set[str] = field(default_factory=set)
     webchat_cids: Set[str] = field(default_factory=set)
     whitelisted_group_ids: Set[str] = field(default_factory=set)
+    whitelisted_group_member_ids: Set[str] = field(default_factory=set)
     cmd_config_path: Optional[Path] = None
     abconf_files: List[Path] = field(default_factory=list)
     main_db_path: Optional[Path] = None
@@ -322,8 +394,10 @@ def discover_astrbot_context(
     owner_ids: Set[str] = set()
     platform_types: Dict[str, str] = {}
     private_umos: Set[str] = set()
-    private_session_ids: Set[str] = set()
+    raw_private_dm_session_ids: Set[str] = set()
     webchat_cids: Set[str] = set()
+    group_senders_by_group: Dict[Tuple[str, str], Set[str]] = {}
+    group_pmh_user_ids: Dict[Tuple[str, str], Set[str]] = {}
 
     if not data_dir.is_dir():
         warnings.append(f"AstrBot data_dir does not exist: {data_dir}")
@@ -419,26 +493,32 @@ def discover_astrbot_context(
                 cid = extract_webchat_cid(raw_umo)
                 if cid:
                     webchat_cids.add(cid)
-                    private_session_ids.add(cid)
             return
 
         if is_private_umo(parsed, platform_types=platform_types):
             private_umos.add(parsed.canonical)
-            private_session_ids.add(parsed.session_id)
             if parsed.is_webchat:
                 cid = extract_webchat_cid(parsed)
                 if cid:
                     webchat_cids.add(cid)
-                    private_session_ids.add(cid)
+            else:
+                raw_private_dm_session_ids.add(parsed.session_id)
             return
 
         group_id = extract_group_id(parsed, owner_ids, platform_types=platform_types)
         if group_id is None:
             # DingTalk unique_session owner-only or private fallback.
             private_umos.add(parsed.canonical)
-            private_session_ids.add(parsed.session_id)
+            raw_private_dm_session_ids.add(parsed.session_id)
             return
         _register_group(parsed.platform_id, group_id, display_name=alias_name)
+        emb_sender = extract_sender_id_from_umo(
+            parsed, owner_ids, platform_types=platform_types
+        )
+        if emb_sender and emb_sender not in owner_ids:
+            group_senders_by_group.setdefault((parsed.platform_id, group_id), set()).add(
+                emb_sender
+            )
 
     has_main_db = main_db_path.is_file() and _is_within_root(main_db_path, data_dir)
     if has_main_db:
@@ -465,9 +545,8 @@ def discover_astrbot_context(
                                 continue
                             if pid.lower() == "webchat":
                                 webchat_cids.add(sid)
-                                private_session_ids.add(sid)
                             elif is_grp == 0:
-                                private_session_ids.add(sid)
+                                raw_private_dm_session_ids.add(sid)
 
                 # 3b. webchat_threads
                 if "webchat_threads" in tables:
@@ -480,7 +559,6 @@ def discover_astrbot_context(
                                 val = str(row[0]).strip()
                                 if val:
                                     webchat_cids.add(val)
-                                    private_session_ids.add(val)
 
                 # 3c. umo_aliases (prefer user_alias > auto_name)
                 if "umo_aliases" in tables:
@@ -494,6 +572,33 @@ def discover_astrbot_context(
                         ).fetchall():
                             name = str(row["user_alias"] or row["auto_name"] or "").strip()
                             _record_umo(str(row["umo"]), alias_name=name)
+
+                # 3c-2. umo_senders (discover group members vs private DM users)
+                if "umo_senders" in tables:
+                    us_cols = _table_columns(conn, "umo_senders")
+                    if {"umo", "sender_id"}.issubset(us_cols):
+                        for row in conn.execute(
+                            "SELECT umo, sender_id FROM umo_senders "
+                            "WHERE umo IS NOT NULL AND sender_id IS NOT NULL"
+                        ).fetchall():
+                            raw_u = str(row["umo"]).strip()
+                            sid = str(row["sender_id"]).strip()
+                            if not raw_u or not sid:
+                                continue
+                            parsed_u = parse_umo(raw_u)
+                            if parsed_u is None:
+                                continue
+                            if is_private_umo(parsed_u, platform_types=platform_types):
+                                _record_umo(raw_u)
+                                continue
+                            gid_u = extract_group_id(
+                                parsed_u, owner_ids, platform_types=platform_types
+                            )
+                            if gid_u and sid not in owner_ids:
+                                _register_group(parsed_u.platform_id, gid_u)
+                                group_senders_by_group.setdefault(
+                                    (parsed_u.platform_id, gid_u), set()
+                                ).add(sid)
 
                 # 3d. conversations_v3
                 if "conversations_v3" in tables:
@@ -552,12 +657,12 @@ def discover_astrbot_context(
 
                             ptype = normalize_platform_type(platform_types.get(pid) or pid)
                             if ptype in PRIVATE_ONLY_PLATFORMS or uid.startswith("webchat!"):
-                                private_session_ids.add(uid)
                                 if ptype == "webchat" or uid.startswith("webchat!"):
                                     webchat_cids.add(uid)
+                                else:
+                                    raw_private_dm_session_ids.add(uid)
                                 continue
                             if uid in webchat_cids or uid in owner_ids:
-                                private_session_ids.add(uid)
                                 continue
 
                             # Normalize compound group IDs (Telegram #topic, Misskey room%, etc.)
@@ -566,22 +671,64 @@ def discover_astrbot_context(
                                 synthetic_umo, owner_ids, platform_types=platform_types
                             )
                             if canonical_gid is None:
-                                private_session_ids.add(uid)
+                                raw_private_dm_session_ids.add(uid)
                                 continue
 
                             if (pid, canonical_gid) in group_records:
                                 _register_group(pid, canonical_gid, msg_delta=cnt)
-                            elif uid not in private_session_ids and (
+                                group_pmh_user_ids.setdefault((pid, canonical_gid), set()).add(uid)
+                            elif uid not in raw_private_dm_session_ids and (
                                 non_self > 0 or "#" in uid or uid.startswith("room%")
                             ):
                                 _register_group(pid, canonical_gid, msg_delta=cnt)
+                                group_pmh_user_ids.setdefault((pid, canonical_gid), set()).add(uid)
+
+                        # Collect regular group members for whitelisted groups so they are NOT
+                        # misclassified as private-only session IDs in Gates 3/7.
+                        if has_sender and group_pmh_user_ids:
+                            wl_pmh_uids: Set[str] = set()
+                            uid_to_group_keys: Dict[Tuple[str, str], Tuple[str, str]] = {}
+                            for (g_pid, g_id), raw_uids in group_pmh_user_ids.items():
+                                disp_name = str(
+                                    group_records.get((g_pid, g_id), {}).get("display_name") or ""
+                                )
+                                if is_group_whitelisted(
+                                    g_id,
+                                    ab_cfg.whitelist_groups,
+                                    platform_id=g_pid,
+                                    display_name=disp_name,
+                                ):
+                                    for r_uid in raw_uids:
+                                        wl_pmh_uids.add(r_uid)
+                                        uid_to_group_keys[(g_pid, r_uid)] = (g_pid, g_id)
+                            if wl_pmh_uids:
+                                placeholders = ",".join("?" for _ in wl_pmh_uids)
+                                query = (
+                                    "SELECT DISTINCT platform_id, user_id, sender_id "
+                                    f"FROM platform_message_history "
+                                    f"WHERE user_id IN ({placeholders}) "
+                                    "AND sender_id IS NOT NULL AND sender_id != ''"
+                                )
+                                for srow in conn.execute(
+                                    query,
+                                    tuple(sorted(wl_pmh_uids)),
+                                ).fetchall():
+                                    s_pid = str(srow["platform_id"] or "").strip()
+                                    s_uid = str(srow["user_id"] or "").strip()
+                                    s_sid = str(srow["sender_id"] or "").strip()
+                                    gkey = uid_to_group_keys.get((s_pid, s_uid))
+                                    if gkey and s_sid and s_sid not in owner_ids:
+                                        group_senders_by_group.setdefault(gkey, set()).add(s_sid)
         except sqlite3.Error as exc:
             warnings.append(f"Failed to inspect data_v4.db read-only: {exc}")
 
-    # Build final DiscoveredGroup list with whitelist flags.
+    # Build final DiscoveredGroup list with whitelist flags and clean private-session separation.
     discovered_groups: List[DiscoveredGroup] = []
     whitelisted_group_ids: Set[str] = set()
+    whitelisted_group_member_ids: Set[str] = set()
+    all_group_ids: Set[str] = set()
     for (pid, gid), info in group_records.items():
+        all_group_ids.add(gid)
         disp = info["display_name"]
         wl = is_group_whitelisted(
             gid,
@@ -591,6 +738,7 @@ def discover_astrbot_context(
         )
         if wl:
             whitelisted_group_ids.add(gid)
+            whitelisted_group_member_ids.update(group_senders_by_group.get((pid, gid), ()))
         discovered_groups.append(
             DiscoveredGroup(
                 platform_id=pid,
@@ -601,6 +749,20 @@ def discover_astrbot_context(
             )
         )
     discovered_groups.sort(key=lambda g: (-g.message_count, g.platform_id, g.group_id))
+
+    whitelisted_group_member_ids -= owner_ids
+    whitelisted_group_member_ids -= webchat_cids
+    private_only_session_ids: Set[str] = {
+        sid
+        for sid in raw_private_dm_session_ids
+        if sid
+        and sid.lower() != "astrbot"
+        and sid not in owner_ids
+        and sid not in webchat_cids
+        and sid not in all_group_ids
+        and sid not in whitelisted_group_member_ids
+    }
+    private_session_ids: Set[str] = set(webchat_cids) | private_only_session_ids
 
     # 4. Discover installed plugins/, plugin_data/, and config/*_config.json.
     plugins_dir = data_dir / "plugins"
@@ -733,8 +895,40 @@ def discover_astrbot_context(
             f"{listed}{more}. Review plugin policies before building if you need their data."
         )
 
-    # 5. Estimate total data footprint safely.
-    estimated_size = _compute_dir_size_safe(data_dir, data_dir)
+    # 5. Estimate packed footprint strictly over paths that WILL actually be archived
+    #    (excludes temp/, backups/, logs/, cas/, workspaces/, holdback/exclude plugin_data/).
+    estimated_size = 0
+    estimated_size += _compute_file_size_safe(cmd_config_path, data_dir)
+    estimated_size += _compute_file_size_safe(data_dir / "mcp_server.json", data_dir)
+    estimated_size += _compute_file_size_safe(main_db_path, data_dir)
+    estimated_size += _compute_dir_size_safe(data_dir / "knowledge_base", data_dir)
+    estimated_size += _compute_dir_size_safe(data_dir / "t2i_templates", data_dir)
+    estimated_size += _compute_dir_size_safe(data_dir / "skills", data_dir)
+
+    for ab_file in abconf_files:
+        estimated_size += _compute_file_size_safe(ab_file, data_dir)
+
+    for plugin in discovered_plugins:
+        pid = plugin.plugin_id
+        policy = plugin.effective_policy
+        if policy == "exclude":
+            continue
+        code_dir = plugin_code_dirs.get(pid)
+        if code_dir is not None:
+            estimated_size += _compute_dir_size_safe(code_dir, data_dir)
+        for cfg_file in plugin_config_files.get(pid, []):
+            estimated_size += _compute_file_size_safe(cfg_file, data_dir)
+        if policy in ("rule", "generic_scrub"):
+            pdata_dir = plugin_data_dirs.get(pid)
+            if pdata_dir is not None:
+                matched_r = matched_rules.get(pid)
+                if policy == "rule" and matched_r is not None:
+                    estimated_size += _compute_rule_plugin_data_size_safe(
+                        pdata_dir, data_dir, matched_r
+                    )
+                else:
+                    estimated_size += _compute_dir_size_safe(pdata_dir, data_dir)
+
     max_single_bytes = max_single_mib * 1024 * 1024
     if estimated_size > max_single_bytes:
         warnings.append(
@@ -780,8 +974,10 @@ def discover_astrbot_context(
         platform_types=platform_types,
         private_umos=private_umos,
         private_session_ids=private_session_ids,
+        private_only_session_ids=private_only_session_ids,
         webchat_cids=webchat_cids,
         whitelisted_group_ids=whitelisted_group_ids,
+        whitelisted_group_member_ids=whitelisted_group_member_ids,
         cmd_config_path=cmd_config_path if cmd_config_data is not None else None,
         abconf_files=abconf_files,
         main_db_path=main_db_path if has_main_db else None,

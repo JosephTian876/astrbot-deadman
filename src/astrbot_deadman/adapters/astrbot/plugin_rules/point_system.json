@@ -23,32 +23,50 @@
   "data_rules": {
     "default_action": "deny",
     "include_globs": [
-      "*.db",
-      "*.sqlite",
-      "*.sqlite3",
-      "**/*.db",
-      "**/*.sqlite3",
+      "points_data.json",
       "*.json",
-      "**/*.json"
+      "points.db",
+      "point_system.db"
     ],
     "exclude_globs": [
-      "**/*.log",
+      "browser_profile/**",
+      "**/browser_profile/**",
+      "extensions/**",
+      "**/extensions/**",
+      "persona_backups/**",
+      "**/persona_backups/**",
+      "huawei_health/**",
+      "**/huawei_health/**",
+      "*health*.db",
+      "*health*.sqlite*",
+      "operations.sqlite3",
+      "cache/**",
       "**/cache/**",
-      "**/*-wal",
-      "**/*-shm",
-      "**/*-journal"
+      "tmp/**",
+      "**/tmp/**",
+      "temp/**",
+      "**/temp/**",
+      "logs/**",
+      "**/logs/**",
+      "*.log",
+      "*.bak*",
+      "*-wal",
+      "*-shm",
+      "*-journal"
     ],
     "reset_json": {},
     "json_transforms": [
       {
-        "path_glob": "**/*.json",
+        "path_glob": "*.json",
         "clear_keys": [
           "admin_ids",
-          "owner_ids"
+          "owner_ids",
+          "private_message_targets"
         ],
         "drop_private_keys_in": [
           "sessions",
           "private_points",
+          "private_message_targets",
           "umos"
         ],
         "drop_owner_keys_in": [
@@ -69,7 +87,7 @@
     ],
     "sqlite": [
       {
-        "path_glob": "**/*.db",
+        "path_glob": "points.db",
         "truncate_tables": [
           "admin_logs",
           "private_transactions"
@@ -106,7 +124,7 @@
         ]
       },
       {
-        "path_glob": "**/*.sqlite*",
+        "path_glob": "point_system.db",
         "truncate_tables": [
           "admin_logs",
           "private_transactions"

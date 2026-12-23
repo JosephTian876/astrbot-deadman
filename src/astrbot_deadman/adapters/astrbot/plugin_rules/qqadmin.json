@@ -26,25 +26,41 @@
   "data_rules": {
     "default_action": "deny",
     "include_globs": [
-      "*.db",
-      "*.sqlite",
-      "*.sqlite3",
-      "**/*.db",
-      "**/*.sqlite3",
-      "*.json",
-      "**/*.json"
+      "qqadmin_data_v3.db",
+      "qqadmin_data.db",
+      "curfew_data.json",
+      "*.json"
     ],
     "exclude_globs": [
+      "browser_profile/**",
+      "**/browser_profile/**",
+      "extensions/**",
+      "**/extensions/**",
+      "persona_backups/**",
+      "**/persona_backups/**",
+      "huawei_health/**",
+      "**/huawei_health/**",
+      "*health*.db",
+      "*health*.sqlite*",
+      "operations.sqlite3",
+      "cache/**",
       "**/cache/**",
-      "**/*.log",
-      "**/*-wal",
-      "**/*-shm",
-      "**/*-journal"
+      "tmp/**",
+      "**/tmp/**",
+      "temp/**",
+      "**/temp/**",
+      "logs/**",
+      "**/logs/**",
+      "*.log",
+      "*.bak*",
+      "*-wal",
+      "*-shm",
+      "*-journal"
     ],
     "reset_json": {},
     "json_transforms": [
       {
-        "path_glob": "**/*.json",
+        "path_glob": "*.json",
         "clear_keys": [
           "superusers",
           "admins",
@@ -77,7 +93,7 @@
     ],
     "sqlite": [
       {
-        "path_glob": "**/*.db",
+        "path_glob": "qqadmin_data_v3.db",
         "truncate_tables": [
           "audit_logs",
           "ban_logs",
@@ -104,18 +120,20 @@
           }
         ],
         "anonymize_group_columns": [
+          { "table": "groups", "column": "group_id", "is_umo": false },
           { "table": "group_rules", "column": "group_id", "is_umo": false },
           { "table": "warnings", "column": "group_id", "is_umo": false },
           { "table": "mutes", "column": "group_id", "is_umo": false }
         ],
         "fts_rebuild_tables": [],
         "scrub_text_columns": [
+          { "table": "groups", "columns": ["config", "settings", "data", "welcome_message", "note"] },
           { "table": "warnings", "columns": ["reason", "note"] },
           { "table": "mutes", "columns": ["reason", "note"] }
         ]
       },
       {
-        "path_glob": "**/*.sqlite*",
+        "path_glob": "qqadmin_data.db",
         "truncate_tables": [
           "audit_logs",
           "ban_logs",
@@ -130,6 +148,7 @@
           }
         ],
         "anonymize_group_columns": [
+          { "table": "groups", "column": "group_id", "is_umo": false },
           { "table": "group_rules", "column": "group_id", "is_umo": false }
         ],
         "fts_rebuild_tables": [],

@@ -12,6 +12,7 @@ Implements SchedulerProvider across:
 from __future__ import annotations
 
 import getpass
+import locale
 import os
 import plistlib
 import re
@@ -112,9 +113,16 @@ class WindowsTaskSchedulerProvider(SchedulerProvider):
         return f"{self.task_prefix}BackupSync"
 
     def _subprocess_kwargs(self) -> Dict[str, Any]:
+        encoding = (
+            (locale.getpreferredencoding(False) or "utf-8")
+            if sys.platform.startswith("win")
+            else "utf-8"
+        )
         kwargs: Dict[str, Any] = {
             "capture_output": True,
             "text": True,
+            "encoding": encoding,
+            "errors": "replace",
             "timeout": 30,
         }
         create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)

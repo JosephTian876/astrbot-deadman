@@ -28,32 +28,63 @@
   "data_rules": {
     "default_action": "deny",
     "include_globs": [
-      "*.db",
-      "*.sqlite",
-      "*.sqlite3",
-      "**/*.db",
-      "**/*.sqlite",
-      "**/*.sqlite3",
-      "*.json",
-      "**/*.json"
+      "companion-7/installations/*/runtime/companion-v2.sqlite3",
+      "companion-7/installations/*/runtime/history-archive.sqlite3",
+      "companion-7/installations/*/runtime/semantic-catalog.sqlite3",
+      "companion-7/installations/*/runtime/configuration/companion-v2.sqlite3",
+      ".storage-backend-state.json",
+      "companion-7/dashboard_display_preferences.json",
+      "companion-7/dashboard_room_layouts/*.json",
+      "companion-7/setup/binding.json",
+      "companion-7/setup/session_directory.json",
+      "companion-7/decision/settings.json",
+      "reaction_expression_library/*.json"
     ],
     "exclude_globs": [
+      "browser_profile/**",
+      "**/browser_profile/**",
+      "extensions/**",
+      "**/extensions/**",
+      "persona_backups/**",
+      "**/persona_backups/**",
+      "huawei_health/**",
+      "**/huawei_health/**",
+      "*health*.db",
+      "*health*.sqlite*",
+      "unified_health.db",
+      "operations.sqlite3",
+      "screen_captures/**",
+      "**/screen_captures/**",
+      "progress.json",
+      "private/**",
       "**/private/**",
+      "dm/**",
       "**/dm/**",
+      "media/**",
       "**/media/**",
+      "images/**",
       "**/images/**",
+      "voice/**",
       "**/voice/**",
+      "cache/**",
       "**/cache/**",
-      "**/*.wav",
-      "**/*.mp3",
-      "**/*.png",
-      "**/*.jpg",
-      "**/*.jpeg",
-      "**/*.webp",
-      "**/*.log",
-      "**/*-wal",
-      "**/*-shm",
-      "**/*-journal"
+      "tmp/**",
+      "**/tmp/**",
+      "temp/**",
+      "**/temp/**",
+      "logs/**",
+      "**/logs/**",
+      "*.wav",
+      "*.mp3",
+      "*.png",
+      "*.jpg",
+      "*.jpeg",
+      "*.webp",
+      "*.log",
+      "*.bak*",
+      "*-wal",
+      "*-shm",
+      "*-journal"
     ],
     "reset_json": {},
     "json_transforms": [
@@ -64,8 +95,18 @@
           "owner_ids",
           "owner_umo",
           "target_umo",
-          "private_session_id"
+          "private_session_id",
+          "participant_id",
+          "account_id",
+          "api_key",
+          "endpoint",
+          "proxy",
+          "api_base",
+          "token"
         ],
+        "reset_values": {
+          "confirmed": false
+        },
         "drop_private_keys_in": [
           "sessions",
           "private_sessions",
@@ -92,113 +133,221 @@
     ],
     "sqlite": [
       {
-        "path_glob": "**/*.sqlite*",
+        "path_glob": "companion-7/installations/*/runtime/companion-v2.sqlite3",
         "truncate_tables": [
-          "private_messages",
-          "dm_history",
-          "private_state",
-          "owner_state",
-          "intimacy_logs",
-          "proactive_private_jobs",
-          "session_tokens"
+          "memory_handles",
+          "memory_sessions",
+          "memory_reflection_inputs",
+          "memory_reflection_jobs",
+          "memory_reflections",
+          "memory_revisions",
+          "memory_changes",
+          "memory_guards",
+          "memory_operations",
+          "memory_atoms",
+          "role_journal_derivatives",
+          "role_journal_operations",
+          "role_journals",
+          "agenda_dispatches",
+          "agenda_occurrences",
+          "agenda_open_loop_activity",
+          "agenda_reminders",
+          "agenda_memos",
+          "agenda_results",
+          "background_delivery_receipts",
+          "background_deliveries",
+          "proactive_prompt_snapshots",
+          "proactive_contacts",
+          "proactive_schedule_diagnostics",
+          "proactive_balance_polls",
+          "proactive_news_polls",
+          "proactive_weather_samples",
+          "memory_schedules",
+          "role_state_schedules",
+          "calendar_history",
+          "calendar_receipts",
+          "calendar_records",
+          "model_call_accounts",
+          "model_call_cache_signatures",
+          "model_call_diagnostics",
+          "model_call_failures",
+          "model_rounds",
+          "conversation_reply_streams",
+          "conversation_tool_calls",
+          "extension_tool_invocations",
+          "model_calls",
+          "model_requests",
+          "model_budget_accounts",
+          "execution_events",
+          "execution_attempts",
+          "execution_tasks",
+          "inbox",
+          "outbox",
+          "platform_presence_operations",
+          "role_state_history",
+          "role_state_receipts",
+          "role_life_operations",
+          "diagnostic_repair_proposals",
+          "core_reply_daily_rollups",
+          "observed_core_reply_turn_usage",
+          "role_self_review_items",
+          "role_self_review_runs",
+          "screen_feedback_anchors",
+          "screen_analyses",
+          "screen_captures",
+          "inbound_no_replies",
+          "subject_access_tiers",
+          "object_access_shares",
+          "memory_recall_changes"
         ],
         "delete_where_private": [
           {
-            "table": "messages",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
+            "table": "sources",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
           },
           {
-            "table": "events",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
+            "table": "assets",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
           },
           {
-            "table": "memories",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
+            "table": "conversation_contexts",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
           },
           {
-            "table": "history",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
+            "table": "conversation_native_observations",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
           },
           {
-            "table": "semantic_items",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
+            "table": "conversation_native_turns",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "astrbot_core_reply_observations",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "namespaces",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "capability_authorizations",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "access_objects",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "identity_bindings",
+            "scope_column": "platform",
+            "private_scope_values": ["dashboard", "webchat"],
+            "user_column": "native_account_id"
+          },
+          {
+            "table": "operations",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
           }
         ],
-        "anonymize_group_columns": [
-          { "table": "messages", "column": "group_id", "is_umo": false },
-          { "table": "messages", "column": "umo", "is_umo": true },
-          { "table": "events", "column": "group_id", "is_umo": false },
-          { "table": "events", "column": "umo", "is_umo": true },
-          { "table": "memories", "column": "group_id", "is_umo": false },
-          { "table": "memories", "column": "umo", "is_umo": true },
-          { "table": "history", "column": "group_id", "is_umo": false },
-          { "table": "history", "column": "umo", "is_umo": true },
-          { "table": "semantic_items", "column": "group_id", "is_umo": false },
-          { "table": "semantic_items", "column": "umo", "is_umo": true }
-        ],
-        "fts_rebuild_tables": [
-          "messages_fts",
-          "memories_fts",
-          "history_fts",
-          "semantic_fts"
-        ],
+        "anonymize_group_columns": [],
+        "fts_rebuild_tables": [],
         "scrub_text_columns": [
-          { "table": "messages", "columns": ["content", "text", "metadata"] },
-          { "table": "events", "columns": ["content", "payload", "summary"] },
-          { "table": "memories", "columns": ["content", "summary", "metadata"] },
-          { "table": "history", "columns": ["content", "summary"] },
-          { "table": "semantic_items", "columns": ["content", "summary", "metadata"] }
+          { "table": "persona_draft_versions", "columns": ["draft_text", "original_text"] }
         ]
       },
       {
-        "path_glob": "**/*.db",
+        "path_glob": "companion-7/installations/*/runtime/history-archive.sqlite3",
         "truncate_tables": [
-          "private_messages",
-          "dm_history",
-          "private_state",
-          "owner_state"
+          "archived_background_delivery_receipts",
+          "archived_background_deliveries",
+          "archived_proactive_contacts"
         ],
         "delete_where_private": [
           {
-            "table": "messages",
-            "umo_column": "umo",
-            "scope_column": "scope_type",
-            "private_scope_values": ["private", "dm", "friend", "user", "owner"],
-            "user_column": "user_id",
-            "group_column": "group_id"
+            "table": "archived_sources",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "archived_conversation_native_observations",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          },
+          {
+            "table": "archived_conversation_native_turns",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
           }
         ],
-        "anonymize_group_columns": [
-          { "table": "messages", "column": "group_id", "is_umo": false },
-          { "table": "messages", "column": "umo", "is_umo": true }
+        "anonymize_group_columns": [],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
+      },
+      {
+        "path_glob": "companion-7/installations/*/runtime/semantic-catalog.sqlite3",
+        "truncate_tables": [
+          "reaction_owner_migrations",
+          "offers",
+          "uses"
         ],
-        "fts_rebuild_tables": [
-          "messages_fts",
-          "memories_fts"
+        "delete_where_private": [
+          {
+            "table": "reaction_collection_runs",
+            "scope_column": "scope",
+            "private_scope_values": ["private_capture", "private"]
+          },
+          {
+            "table": "reaction_collection_totals",
+            "scope_column": "scope",
+            "private_scope_values": ["private_capture", "private"]
+          },
+          {
+            "table": "reaction_deliveries",
+            "user_column": "actor"
+          },
+          {
+            "table": "reaction_inputs",
+            "user_column": "actor"
+          },
+          {
+            "table": "reaction_turns",
+            "user_column": "actor"
+          },
+          {
+            "table": "reaction_preferences",
+            "user_column": "actor"
+          },
+          {
+            "table": "reaction_affinity",
+            "user_column": "actor"
+          }
         ],
-        "scrub_text_columns": [
-          { "table": "messages", "columns": ["content", "text", "metadata"] }
-        ]
+        "anonymize_group_columns": [],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
+      },
+      {
+        "path_glob": "companion-7/installations/*/runtime/configuration/companion-v2.sqlite3",
+        "truncate_tables": [],
+        "delete_where_private": [
+          {
+            "table": "operations",
+            "scope_column": "scope_kind",
+            "private_scope_values": ["private", "dm", "friend", "user", "owner", "direct"]
+          }
+        ],
+        "anonymize_group_columns": [],
+        "fts_rebuild_tables": [],
+        "scrub_text_columns": []
       }
     ]
   },

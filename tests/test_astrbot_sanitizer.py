@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict
@@ -13,11 +14,14 @@ from typing import Any, Dict
 import pytest
 
 from astrbot_deadman.adapters.astrbot.config_scrubber import (
+    _PRIVATE_UMO_INLINE_RE,
     extract_astrbot_schema_secret_keys,
     extract_plugin_schema_secret_keys,
+    is_harvestable_secret,
     scrub_astrbot_main_config,
     scrub_config_file,
     scrub_plugin_config,
+    scrub_text_value,
 )
 from astrbot_deadman.adapters.astrbot.db_scrubber import (
     ScrubContext,
@@ -1366,3 +1370,730 @@ def test_four_tier_plugin_engine_and_sqlite_forensic_vacuum(tmp_path: Path) -> N
     kb_tables = scrub_kb_databases(env["kb_root"], ctx=ctx, workdir=tmp_path)
     assert len(kb_tables["knowledge_bases"]) == 1
     assert "real_dev_person" not in json.dumps(kb_tables)
+
+
+# ---------------------------------------------------------------------------
+# 6. Red-Team #536 Regression Tests (P0-1, P0-4, P0-5, P0-6, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_private_umo_redos_200kb_under_50ms() -> None:
+    """[P0-1] 200 KB pathological strings must execute in linear time (< 50 ms)."""
+    payloads = [
+        "a" * 200_000,
+        ":" * 200_000,
+        ("a" * 40 + ":") * 4_878,
+        "AbCdEf0123456789+/" * 11_112,
+    ]
+    for sample in payloads:
+        t0 = time.perf_counter()
+        assert _PRIVATE_UMO_INLINE_RE.search(sample) is None
+        re_ms = (time.perf_counter() - t0) * 1000.0
+        assert re_ms < 50.0, f"_PRIVATE_UMO_INLINE_RE took {re_ms:.2f}ms on 200 KB input"
+
+        t1 = time.perf_counter()
+        cleaned, reasons = scrub_text_value(sample)
+        scrub_ms = (time.perf_counter() - t1) * 1000.0
+        assert cleaned == sample
+        assert reasons == []
+        assert scrub_ms < 50.0, f"scrub_text_value took {scrub_ms:.2f}ms on 200 KB input"
+
+    # Positive verification: valid inline private UMOs are still scrubbed accurately.
+    dirty = (
+        'Log: "qq_main:FriendMessage:10001", '
+        "misskey:OtherMessage:note%owner1, "
+        "and webchat!alice!550e8400-e29b-41d4-a716-446655440000"
+    )
+    cleaned, reasons = scrub_text_value(dirty)
+    assert "FriendMessage" not in cleaned
+    assert "OtherMessage" not in cleaned
+    assert "webchat!" not in cleaned
+    assert cleaned.count("<REDACTED_PRIVATE_UMO>") == 3
+    assert "private_umo" in reasons
+
+
+def test_p0_5_harvested_secrets_relay_hosts_and_no_pure_digit_self_collision(
+    tmp_path: Path,
+) -> None:
+    """[P0-5] Non-sk harvested secrets & relays are scrubbed; pure-digit IDs never self-collide."""
+    assert is_harvestable_secret("1234567890") is False
+    assert is_harvestable_secret("short77") is False
+    assert is_harvestable_secret("NonSkVendorKey_998877") is True
+
+    # 1. scrub_text_value scrubs harvested non-sk secret & custom relay host while keeping official.
+    text = (
+        "Using key NonSkVendorKey_998877 at https://private-relay.internal.example/v1 "
+        "and fallback https://api.openai.com/v1"
+    )
+    scrubbed, reasons = scrub_text_value(
+        text,
+        harvested_secrets=("NonSkVendorKey_998877", "1234567890"),
+        relay_hosts=("https://private-relay.internal.example/v1", "api.openai.com"),
+    )
+    assert "NonSkVendorKey_998877" not in scrubbed
+    assert "private-relay.internal.example" not in scrubbed
+    assert "https://api.openai.com/v1" in scrubbed
+    assert "harvested_secret" in reasons
+    assert "relay_host" in reasons
+
+    # 2. cmd_config.json with pure-digit app_id + non-sk secret referenced in another field.
+    raw_cmd = {
+        "admins_id": ["astrbot", "10001"],
+        "platform": [
+            {
+                "id": "bot_a",
+                "type": "qqofficial",
+                "enable": True,
+                "appid": "1020304050",
+                "secret": "VendorNonSkSecret_XY9988",
+            }
+        ],
+        "provider_sources": [
+            {
+                "id": "custom_r",
+                "api_base": "https://relay-custom.internal.test/v1",
+                "key": ["NonSkProviderToken_ZZ1122"],
+            }
+        ],
+        "other_numeric_setting": "1020304050",
+        "cross_ref_note": (
+            "Leaks VendorNonSkSecret_XY9988 and relay-custom.internal.test "
+            "and NonSkProviderToken_ZZ1122"
+        ),
+    }
+    res = scrub_astrbot_main_config(raw_cmd, owner_ids={"10001"})
+    # Pure-digit appid field IS cleared, but NOT added to harvested_secrets (no CMD_SELF_COLLISION)
+    assert res.data["platform"][0]["appid"] == ""
+    assert "1020304050" not in res.harvested_secrets
+    assert res.data["other_numeric_setting"] == "1020304050"
+    # Non-sk secrets and custom relay host ARE harvested AND scrubbed from cross_ref_note!
+    assert "VendorNonSkSecret_XY9988" in res.harvested_secrets
+    assert "NonSkProviderToken_ZZ1122" in res.harvested_secrets
+    assert "relay-custom.internal.test" in res.harvested_relay_hosts
+    assert "VendorNonSkSecret_XY9988" not in res.data["cross_ref_note"]
+    assert "NonSkProviderToken_ZZ1122" not in res.data["cross_ref_note"]
+    assert "relay-custom.internal.test" not in res.data["cross_ref_note"]
+
+    # 3. ScrubContext propagates harvested secrets & relay hosts into main_db.json & KB text!
+    env = _build_synthetic_astrbot_env(tmp_path)
+    with closing(sqlite3.connect(str(env["main_db"]))) as conn:
+        conn.execute(
+            "INSERT INTO conversation_events VALUES "
+            "(1, 9, 'ev-leak', 'message.appended', 1, ?, NULL)",
+            (
+                json.dumps(
+                    {
+                        "role": "assistant",
+                        "content": (
+                            "Config had VendorNonSkSecret_XY9988 and "
+                            "https://relay-custom.internal.test/v1"
+                        ),
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+    with closing(sqlite3.connect(str(env["kb_root"] / "kb.db"))) as conn:
+        conn.execute(
+            "INSERT INTO knowledge_bases VALUES "
+            "('kb_leak', 'Relay Doc', 'Key VendorNonSkSecret_XY9988 @ relay-custom.internal.test')"
+        )
+        conn.commit()
+
+    ctx = ScrubContext(
+        owner_ids={"10001", "ou_lark_owner", "dt_owner_01"},
+        whitelist_groups={"888000111"},
+        platform_types={"qq_main": "aiocqhttp", "tg_main": "telegram", "ding_work": "dingtalk"},
+        harvested_secrets=set(res.harvested_secrets),
+        relay_hosts=set(res.harvested_relay_hosts),
+        salt="p0-5-salt",
+    )
+    main_res = scrub_main_db(env["main_db"], ctx=ctx, workdir=tmp_path)
+    main_blob = json.dumps(main_res.tables, ensure_ascii=False)
+    assert "VendorNonSkSecret_XY9988" not in main_blob
+    assert "relay-custom.internal.test" not in main_blob
+
+    kb_res = scrub_kb_databases(env["kb_root"], ctx=ctx, workdir=tmp_path)
+    kb_blob = json.dumps(kb_res, ensure_ascii=False)
+    assert "VendorNonSkSecret_XY9988" not in kb_blob
+    assert "relay-custom.internal.test" not in kb_blob
+
+
+def test_p0_4_rule_sqlite_defense_in_depth_unmatched_tables_and_binary_text(
+    tmp_path: Path,
+) -> None:
+    """[P0-4] Unmatched tables inside rule-matched SQLite DBs are scrubbed + freelist wiped."""
+    registry = PluginRuleRegistry.load_default()
+    map_rule = registry.match("astrbot_plugin_map_companion")
+    assert map_rule is not None
+
+    src_dir = tmp_path / "src_map"
+    src_dir.mkdir()
+    world_db = src_dir / "world.sqlite3"
+    with closing(sqlite3.connect(str(world_db))) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE runtime_settings (key TEXT PRIMARY KEY, value_json TEXT);
+            INSERT INTO runtime_settings VALUES ('user_home_city', '"SecretHomeCity"');
+
+            CREATE TABLE unlisted_world_state (
+                id INTEGER PRIMARY KEY,
+                owner_key TEXT,
+                group_id TEXT,
+                memo TEXT
+            );
+            INSERT INTO unlisted_world_state VALUES (
+                1, '10001', '777000222',
+                'Owner 10001 secret NonSkWorldKey_9988 at relay.world.invalid'
+            );
+            INSERT INTO unlisted_world_state VALUES (
+                2, 'standalone', '888000111',
+                'Whitelisted group note'
+            );
+
+            CREATE TABLE unlisted_private_table (
+                id INTEGER PRIMARY KEY,
+                scope_kind TEXT,
+                content TEXT
+            );
+            INSERT INTO unlisted_private_table VALUES (
+                1, 'private', 'UNLISTED_PRIVATE_ROW_SENTINEL_555'
+            );
+
+            CREATE TABLE unlisted_kv_no_rowid (
+                k TEXT PRIMARY KEY,
+                v TEXT
+            ) WITHOUT ROWID;
+            INSERT INTO unlisted_kv_no_rowid VALUES ('owner_ref', 'User 10001 note');
+
+            CREATE TABLE binary_text_col (
+                id INTEGER PRIMARY KEY,
+                raw_hash TEXT
+            );
+
+            CREATE VIRTUAL TABLE contentless_fts
+            USING fts5(search_text, content='', contentless_delete=1);
+            INSERT INTO contentless_fts(rowid, search_text) VALUES (1, '10001 secret_fts_token');
+            """
+        )
+        # Insert invalid UTF-8 bytes directly into a TEXT column (reproduces load_statistics.db!).
+        conn.execute("INSERT INTO binary_text_col VALUES (1, ?)", (b"\xff\xfe\xfd_raw",))
+        conn.commit()
+
+    ctx = ScrubContext(
+        owner_ids={"10001"},
+        whitelist_groups={"888000111"},
+        harvested_secrets={"NonSkWorldKey_9988"},
+        relay_hosts={"relay.world.invalid"},
+        salt="p0-4-salt",
+    )
+    dst_dir = tmp_path / "dst_map"
+    rep = scrub_plugin_data(
+        "astrbot_plugin_map_companion",
+        "rule",
+        src_dir,
+        dst_dir,
+        ctx=ctx,
+        rule=map_rule,
+    )
+    assert rep.sqlite_scrubbed == 1
+    out_db = dst_dir / "world.sqlite3"
+    assert out_db.is_file()
+
+    with closing(sqlite3.connect(str(out_db))) as conn:
+        conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("SELECT COUNT(*) FROM runtime_settings").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM unlisted_private_table").fetchone()[0] == 0
+
+        rows = conn.execute(
+            "SELECT id, owner_key, group_id, memo FROM unlisted_world_state ORDER BY id"
+        ).fetchall()
+        assert len(rows) == 2
+        assert "10001" not in rows[0][1]
+        assert rows[0][2].startswith("99") and rows[0][2] != "777000222"
+        assert "10001" not in rows[0][3]
+        assert "NonSkWorldKey_9988" not in rows[0][3]
+        assert "relay.world.invalid" not in rows[0][3]
+        assert rows[1][2] == "888000111"
+
+        kv_val = conn.execute(
+            "SELECT v FROM unlisted_kv_no_rowid WHERE k = 'owner_ref'"
+        ).fetchone()[0]
+        assert "10001" not in kv_val
+
+    # Forensic raw-byte check: owner ID, private sentinel, secret, relay & contentless FTS wiped!
+    raw_bytes = out_db.read_bytes()
+    for forbidden in (
+        b"10001",
+        b"SecretHomeCity",
+        b"UNLISTED_PRIVATE_ROW_SENTINEL_555",
+        b"NonSkWorldKey_9988",
+        b"relay.world.invalid",
+        b"secret_fts_token",
+    ):
+        assert forbidden not in raw_bytes, f"Residual byte leak in world.sqlite3: {forbidden!r}"
+
+
+def test_p0_4_builtin_rules_have_no_dangerous_wildcards_and_exclude_sensitive_subtrees(
+    tmp_path: Path,
+) -> None:
+    """[P0-4] Built-in rules forbid broad **/*.db wildcards & exclude health/browser/ops DBs."""
+    registry = PluginRuleRegistry.load_default()
+    for rule in registry.list_rules():
+        assert rule.data_rules.default_action == "deny"
+        for glob in rule.data_rules.include_globs:
+            assert glob not in ("**/*.db", "**/*.sqlite", "**/*.sqlite3", "**/*.sqlite*"), (
+                f"Dangerous wildcard {glob!r} in {rule.plugin_id}"
+            )
+        for sq in rule.data_rules.sqlite:
+            assert sq.path_glob not in ("**/*.db", "**/*.sqlite", "**/*.sqlite3", "**/*.sqlite*"), (
+                f"Dangerous sqlite wildcard {sq.path_glob!r} in {rule.plugin_id}"
+            )
+
+    def _mk_db(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(str(path))) as conn:
+            conn.execute("CREATE TABLE t (x TEXT)")
+            conn.execute("INSERT INTO t VALUES ('safe_row')")
+            conn.commit()
+
+    ctx = ScrubContext(owner_ids={"10001"}, whitelist_groups={"888000111"}, salt="rule-test")
+
+    # Test private_companion, map_companion, and memory_companion exclusion barriers!
+    for plugin_id, vetted_rel in (
+        (
+            "astrbot_plugin_private_companion",
+            "companion-7/installations/main/runtime/companion-v2.sqlite3",
+        ),
+        ("astrbot_plugin_map_companion", "world.sqlite3"),
+        ("astrbot_plugin_memory_companion", "memory_companion.db"),
+    ):
+        rule = registry.match(plugin_id)
+        assert rule is not None
+        src_p = tmp_path / f"src_{plugin_id}"
+        dst_p = tmp_path / f"dst_{plugin_id}"
+
+        _mk_db(src_p / vetted_rel)
+        # Sensitive DBs / subtrees that MUST NEVER be packed!
+        _mk_db(src_p / "browser_profile" / "Default" / "History.db")
+        _mk_db(src_p / "huawei_health" / "health.db")
+        _mk_db(src_p / "unified_health.db")
+        _mk_db(src_p / "companion-7" / "installations" / "main" / "runtime" / "operations.sqlite3")
+        _mk_db(src_p / "extensions" / "ext1" / "ext.db")
+        (src_p / "persona_backups").mkdir(parents=True, exist_ok=True)
+        (src_p / "persona_backups" / "backup.json").write_text('{"priv": 1}', encoding="utf-8")
+        _mk_db(src_p / "cache" / "c.db")
+        _mk_db(src_p / "tmp" / "t.db")
+        _mk_db(src_p / "temp" / "t.db")
+
+        scrub_plugin_data(plugin_id, "rule", src_p, dst_p, ctx=ctx, rule=rule)
+        staged_files = {
+            p.relative_to(dst_p).as_posix() for p in dst_p.rglob("*") if p.is_file()
+        }
+        assert staged_files == {vetted_rel}, (
+            f"Unexpected staged files for {plugin_id}: {staged_files}"
+        )
+
+
+def test_p0_4_plugin_code_scrubs_real_os_username_while_preserving_doc_placeholders(
+    tmp_path: Path,
+) -> None:
+    """[P0-4/P0-6] Staged plugin code/docs scrub real OS user paths but keep benign examples."""
+    src_code = tmp_path / "plugin_src"
+    src_code.mkdir()
+    real_win = "C:\\" + "Users\\" + "real_operator_99\\AppData\\plugin.cfg"
+    real_linux = "/home/" + "real_operator_99/.config/astrbot"
+    placeholder_win = "C:\\" + "Users\\" + "alice\\Documents\\example.txt"
+    placeholder_linux = "/home/" + "user/astrbot/data"
+    placeholder_mac = "/Users/" + "yourname/Downloads/file.zip"
+
+    (src_code / "README.md").write_text(
+        f"Real: {real_win}\n"
+        f"Linux: {real_linux}\n"
+        f"Example1: {placeholder_win}\n"
+        f"Example2: {placeholder_linux}\n"
+        f"Example3: {placeholder_mac}\n",
+        encoding="utf-8",
+    )
+
+    dst_code = tmp_path / "plugin_dst"
+    sanitize_plugin_code_dir(
+        "astrbot_plugin_demo",
+        src_code,
+        dst_code,
+        os_usernames={"real_operator_99"},
+    )
+    out_readme = (dst_code / "README.md").read_text(encoding="utf-8")
+    assert "real_operator_99" not in out_readme
+    assert "<REDACTED_PATH>" in out_readme
+    assert placeholder_win in out_readme
+    assert placeholder_linux in out_readme
+    assert placeholder_mac in out_readme
+
+
+def test_p0_6_private_only_session_ids_separated_from_whitelisted_group_members(
+    tmp_path: Path,
+) -> None:
+    """[P0-6] Whitelisted group members who also sent DMs stay out of private_session_ids."""
+    env = _build_synthetic_astrbot_env(tmp_path)
+    wl_member = "member_both_5566"
+    priv_only = "private_only_7788"
+
+    with closing(sqlite3.connect(str(env["main_db"]))) as conn:
+        conn.executescript(
+            f"""
+            INSERT INTO conversations_v3 VALUES
+                (10, 'c-dm-both', 'qq_main', 'qq_main:FriendMessage:{wl_member}',
+                 'DM With Group Member', 'p1', 'ev-b', 1, NULL),
+                (11, 'c-dm-only', 'qq_main', 'qq_main:FriendMessage:{priv_only}',
+                 'DM Private Only', 'p1', 'ev-o', 1, NULL);
+            INSERT INTO conversation_events VALUES
+                (10, 1, 'ev-b', 'message.appended', 1,
+                 '{{"role":"user","content":"PRIVATE_DM_FROM_BOTH"}}', NULL),
+                (11, 1, 'ev-o', 'message.appended', 1,
+                 '{{"role":"user","content":"PRIVATE_DM_FROM_ONLY"}}', NULL);
+            INSERT INTO platform_message_history VALUES
+                (10, 'qq_main', '{wl_member}', '{wl_member}', 'MemberBoth',
+                 '[{{"type":"plain","text":"DM_HIST_BOTH"}}]', 1),
+                (11, 'qq_main', '888000111', '{wl_member}', 'MemberBoth',
+                 '[{{"type":"plain","text":"Whitelisted group hi"}}]', 1),
+                (12, 'qq_main', '{priv_only}', '{priv_only}', 'PrivOnly',
+                 '[{{"type":"plain","text":"DM_HIST_ONLY"}}]', 1),
+                (13, 'tg_main', '-100555666#7', '{priv_only}', 'PrivOnly',
+                 '[{{"type":"plain","text":"Non-wl group msg"}}]', 1);
+            INSERT INTO umo_senders VALUES
+                (10, 'qq_main:GroupMessage:888000111', '{wl_member}', 'MemberBoth'),
+                (11, 'tg_main:GroupMessage:-100555666#7', '{priv_only}', 'PrivOnly');
+            """
+        )
+        conn.commit()
+
+    cfg = DeadmanConfig(
+        archive=DeadmanConfig().archive.__class__(
+            astrbot=AstrBotAdapterConfig(
+                data_dir=str(env["data_dir"]),
+                app_dir=str(env["app_dir"]),
+                whitelist_groups=["888000111"],
+            )
+        )
+    )
+    disc = discover_astrbot_context(cfg)
+
+    # Exact private UMOs are strictly tracked for BOTH users.
+    assert f"qq_main:FriendMessage:{wl_member}" in disc.private_umos
+    assert f"qq_main:FriendMessage:{priv_only}" in disc.private_umos
+    # WebChat CID & private-only user ARE in private_session_ids; whitelisted group member is NOT!
+    assert env["webchat_cid"] in disc.webchat_cids
+    assert priv_only in disc.private_only_session_ids
+    assert wl_member not in disc.private_only_session_ids
+    assert disc.private_session_ids == (disc.webchat_cids | disc.private_only_session_ids)
+    assert wl_member not in disc.private_session_ids
+
+    # Main DB scrub deletes BOTH users' DMs, keeps wl_member's whitelisted group sender_id,
+    # and scrubs priv_only from non-whitelisted group rows!
+    scrub_ctx = ScrubContext(
+        owner_ids=set(disc.owner_ids),
+        whitelist_groups={"888000111"},
+        platform_types=dict(disc.platform_types),
+        private_only_session_ids=set(disc.private_only_session_ids),
+        salt="p0-6-salt",
+    )
+    main_res = scrub_main_db(env["main_db"], ctx=scrub_ctx, workdir=tmp_path)
+    pmh = main_res.tables["platform_message_history"]
+    blob = json.dumps(main_res.tables, ensure_ascii=False)
+
+    assert "PRIVATE_DM_FROM_BOTH" not in blob
+    assert "DM_HIST_BOTH" not in blob
+    assert "PRIVATE_DM_FROM_ONLY" not in blob
+    assert "DM_HIST_ONLY" not in blob
+    assert priv_only not in blob
+    assert any(r["user_id"] == "888000111" and r["sender_id"] == wl_member for r in pmh)
+
+
+def test_p2_1_estimated_size_bytes_excludes_temp_backups_and_holdback_plugin_data(
+    tmp_path: Path,
+) -> None:
+    """[P2-1] estimated_size_bytes counts only packed paths, not temp/backups/holdback data."""
+    env = _build_synthetic_astrbot_env(tmp_path)
+    data_dir: Path = env["data_dir"]
+
+    # Create large junk files in directories that are NEVER packed!
+    junk_1mb = b"X" * (1024 * 1024)
+    for rel_junk in (
+        "temp/big_temp.bin",
+        "backups/old_backup.zip",
+        "logs/giant.log",
+        "cas/blob_01.bin",
+        "workspaces/ws_file.bin",
+        "plugin_data/astrbot_plugin_mystery_tool/huge_holdback.bin",
+        "plugin_data/memory_companion/browser_profile/Default/huge_chrome.db",
+    ):
+        p = data_dir / rel_junk
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(junk_1mb)
+
+    cfg = DeadmanConfig(
+        archive=DeadmanConfig().archive.__class__(
+            astrbot=AstrBotAdapterConfig(
+                data_dir=str(data_dir),
+                app_dir=str(env["app_dir"]),
+                whitelist_groups=["888000111"],
+            )
+        )
+    )
+    summary = discover_astrbot(cfg)
+
+    # Total junk added is 7 MiB; packed footprint of synthetic env is well under 512 KiB!
+    assert summary.estimated_size_bytes > 0
+    assert summary.estimated_size_bytes < 512 * 1024, (
+        f"estimated_size_bytes={summary.estimated_size_bytes} erroneously included excluded dirs!"
+    )
+
+
+def test_p0_r2_1_scrub_context_scrubs_private_only_ids_and_webchat_cids_everywhere(
+    tmp_path: Path,
+) -> None:
+    """[P0-R2-1] ScrubContext scrubs private_only_session_ids & webchat_cids in JSON/SQLite/FTS."""
+    priv_user = "dm_only_user_998877"
+    wc_cid = "550e8400-e29b-41d4-a716-446655449999"
+    ctx = ScrubContext(
+        owner_ids={"10001"},
+        whitelist_groups={"888000111"},
+        private_only_session_ids={priv_user},
+        webchat_cids={wc_cid},
+        salt="r2-1-salt",
+    )
+
+    # 1. scrub_str and scrub_json_value (both values and dict keys!)
+    payload = {
+        priv_user: {"note": "drop this private-only keyed entry"},
+        wc_cid: {"note": "drop this webchat keyed entry"},
+        "public_note": f"Mentioned {priv_user} and session {wc_cid}",
+    }
+    cleaned = ctx.scrub_json_value(payload)
+    assert priv_user not in cleaned
+    assert wc_cid not in cleaned
+    assert priv_user not in cleaned["public_note"]
+    assert wc_cid not in cleaned["public_note"]
+
+    # 2. Standalone FTS5 table (like knowledge_label_cjk_fts) & regular SQLite table
+    db_path = tmp_path / "memory_companion.db"
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.executescript(
+            f"""
+            CREATE TABLE knowledge_nodes (id TEXT PRIMARY KEY, label TEXT);
+            INSERT INTO knowledge_nodes VALUES ('n1', 'Node referencing {priv_user} & {wc_cid}');
+            CREATE VIRTUAL TABLE knowledge_label_cjk_fts
+            USING fts5(node_id UNINDEXED, search_text);
+            INSERT INTO knowledge_label_cjk_fts(node_id, search_text)
+            VALUES ('n1', 'label {priv_user} {wc_cid}');
+            """
+        )
+        conn.commit()
+
+    registry = PluginRuleRegistry.load_default()
+    mem_rule = registry.match("astrbot_plugin_memory_companion")
+    assert mem_rule is not None
+
+    src_dir = tmp_path / "src_mc"
+    src_dir.mkdir()
+    (src_dir / "memory_companion.db").write_bytes(db_path.read_bytes())
+    dst_dir = tmp_path / "dst_mc"
+    scrub_plugin_data(
+        "astrbot_plugin_memory_companion",
+        "rule",
+        src_dir,
+        dst_dir,
+        ctx=ctx,
+        rule=mem_rule,
+    )
+
+    out_db = dst_dir / "memory_companion.db"
+    raw = out_db.read_bytes()
+    assert priv_user.encode("utf-8") not in raw
+    assert wc_cid.encode("utf-8") not in raw
+
+
+def test_p0_r2_2_plugin_code_skips_tests_fixtures_scrubs_indicators_and_preserves_official_hosts(
+    tmp_path: Path,
+) -> None:
+    """[P0-R2-2] Plugin code skips tests/fixtures, scrubs indicators, keeps vendor hosts."""
+    src = tmp_path / "plugin_src"
+    src.mkdir()
+    (src / "main.py").write_text(
+        'RELAY = "https://private-relay.secret.invalid/v1"\n'
+        'SECRET = "VendorNonSkSecret_889900"\n'
+        'OWNER = "10001999"\n'
+        'PUBLIC_A = "https://aistudio.google.com/app"\n'
+        'PUBLIC_B = "https://api.fish.audio/v1/tts"\n'
+        'EXAMPLE = "https://sub.example.com/api"\n',
+        encoding="utf-8",
+    )
+    (src / "_conf_schema.json").write_text(
+        json.dumps(
+            {
+                "endpoint": {
+                    "default": "https://private-relay.secret.invalid/v1",
+                    "hint": "Use https://api.fish.audio or https://docs.example.org",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    for skip_sub in ("tests", "test", "__tests__", "fixtures"):
+        sub_dir = src / skip_sub
+        sub_dir.mkdir(parents=True)
+        (sub_dir / "test_leak.py").write_text(
+            f'FAKE = "{FAKE_OPENAI_KEY}"\n',
+            encoding="utf-8",
+        )
+
+    dst = tmp_path / "plugin_dst"
+    sanitize_plugin_code_dir(
+        "astrbot_plugin_demo",
+        src,
+        dst,
+        harvested_secrets={"VendorNonSkSecret_889900"},
+        relay_hosts={
+            "private-relay.secret.invalid",
+            "aistudio.google.com",
+            "api.fish.audio",
+            "sub.example.com",
+            "docs.example.org",
+        },
+        owner_ids={"10001999"},
+    )
+
+    # tests/, test/, __tests__/, fixtures/ are completely omitted!
+    for skip_sub in ("tests", "test", "__tests__", "fixtures"):
+        assert not (dst / skip_sub).exists(), f"Expected {skip_sub}/ to be skipped"
+
+    out_main = (dst / "main.py").read_text(encoding="utf-8")
+    assert "private-relay.secret.invalid" not in out_main
+    assert "VendorNonSkSecret_889900" not in out_main
+    assert "10001999" not in out_main
+    # Public vendor & RFC example domains are preserved untouched!
+    assert "https://aistudio.google.com/app" in out_main
+    assert "https://api.fish.audio/v1/tts" in out_main
+    assert "https://sub.example.com/api" in out_main
+
+    out_schema = (dst / "_conf_schema.json").read_text(encoding="utf-8")
+    assert "private-relay.secret.invalid" not in out_schema
+    assert "https://api.fish.audio" in out_schema
+    assert "https://docs.example.org" in out_schema
+
+    # Config scrubber also never harvests public vendor or RFC *.example.* domains as relay hosts!
+    cfg_res = scrub_astrbot_main_config(
+        {
+            "provider_sources": [
+                {"id": "g", "api_base": "https://aistudio.google.com/v1", "key": []},
+                {"id": "f", "api_base": "https://api.fish.audio/v1", "key": []},
+                {"id": "e1", "api_base": "https://demo.example.com/v1", "key": []},
+                {"id": "e2", "api_base": "https://example.net/v1", "key": []},
+            ]
+        }
+    )
+    assert cfg_res.harvested_relay_hosts == set()
+    assert cfg_res.data["provider_sources"][0]["api_base"] == "https://aistudio.google.com/v1"
+    assert cfg_res.data["provider_sources"][1]["api_base"] == "https://api.fish.audio/v1"
+    assert cfg_res.data["provider_sources"][2]["api_base"] == "https://demo.example.com/v1"
+    assert cfg_res.data["provider_sources"][3]["api_base"] == "https://example.net/v1"
+
+
+def test_p0_r3_long_owner_id_alnum_prefix_scrub_and_skip_benchmarks(tmp_path: Path) -> None:
+    """[P0-R3] Long IDs scrub with alnum prefixes; short IDs stay guarded; skip benchmarks."""
+    long_num_oid = "1987654321"
+    long_str_oid = "ou_owner99"
+    short_num_oid = "10001"
+
+    sample = (
+        f'composite_a="a{long_num_oid}\\x", '
+        f'composite_8="8{long_num_oid}\\y", '
+        f'composite_str="pfx{long_str_oid}sfx", '
+        f'short_embedded="9{short_num_oid}9", '
+        f'short_exact="{short_num_oid}"'
+    )
+    cleaned, reasons = scrub_text_value(
+        sample,
+        owner_ids={long_num_oid, long_str_oid, short_num_oid},
+    )
+    assert long_num_oid not in cleaned
+    assert long_str_oid not in cleaned
+    assert f"9{short_num_oid}9" in cleaned
+    assert 'short_exact="<REDACTED_OWNER>"' in cleaned
+    assert "owner_id" in reasons
+
+    # Verify benchmarks/ dir is skipped in sanitize_plugin_code_dir()
+    src = tmp_path / "plugin_bench"
+    (src / "benchmarks").mkdir(parents=True)
+    (src / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (src / "benchmarks" / "bench_umo.py").write_text(
+        'DEMO = "qq:FriendMessage:u1"\n', encoding="utf-8"
+    )
+    dst = tmp_path / "plugin_bench_dst"
+    sanitize_plugin_code_dir("astrbot_plugin_bench", src, dst)
+    assert (dst / "main.py").is_file()
+    assert not (dst / "benchmarks").exists()
+
+
+def test_p0_r4_sqlite_drops_private_only_platform_rows_in_rule_and_unmatched_tables(
+    tmp_path: Path,
+) -> None:
+    """[P0-R4] SQLite scrubber drops platform/platform_id='webchat' rows even in rule tables."""
+    registry = PluginRuleRegistry.load_default()
+    mem_rule = registry.match("astrbot_plugin_memory_companion")
+    assert mem_rule is not None
+
+    src_dir = tmp_path / "src_r4"
+    src_dir.mkdir()
+    db_path = src_dir / "memory_companion.db"
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE identities (
+                id INTEGER PRIMARY KEY,
+                platform TEXT,
+                entity_kind TEXT,
+                entity_id TEXT,
+                display_name TEXT,
+                aliases TEXT
+            );
+            INSERT INTO identities VALUES
+                (1, 'webchat', 'user', 'wc_u1', 'WebChat Private User', '[]'),
+                (2, 'aiocqhttp', 'group', '888000111', 'Community Group', '[]');
+
+            CREATE TABLE unlisted_platform_log (
+                id INTEGER PRIMARY KEY,
+                platform_id TEXT,
+                note TEXT
+            );
+            INSERT INTO unlisted_platform_log VALUES
+                (1, 'webchat', 'WEBCHAT_UNLISTED_SENTINEL'),
+                (2, 'telegram', 'Public TG note');
+            """
+        )
+        conn.commit()
+
+    ctx = ScrubContext(owner_ids={"10001"}, whitelist_groups={"888000111"}, salt="r4-salt")
+    dst_dir = tmp_path / "dst_r4"
+    scrub_plugin_data(
+        "astrbot_plugin_memory_companion",
+        "rule",
+        src_dir,
+        dst_dir,
+        ctx=ctx,
+        rule=mem_rule,
+    )
+
+    out_db = dst_dir / "memory_companion.db"
+    with closing(sqlite3.connect(str(out_db))) as conn:
+        id_rows = conn.execute("SELECT platform, entity_id FROM identities").fetchall()
+        assert id_rows == [("aiocqhttp", "888000111")]
+        log_rows = conn.execute("SELECT platform_id, note FROM unlisted_platform_log").fetchall()
+        assert log_rows == [("telegram", "Public TG note")]
+
+    raw_bytes = out_db.read_bytes()
+    assert b"WebChat Private User" not in raw_bytes
+    assert b"WEBCHAT_UNLISTED_SENTINEL" not in raw_bytes

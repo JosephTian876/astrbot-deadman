@@ -587,6 +587,186 @@ def test_demo_mode_full_smoke_and_sse_stream(tmp_path: Path) -> None:
     assert cfg_path.read_text(encoding="utf-8") == before_cfg_text
 
 
+def test_demo_mode_bilingual_zh_and_en(tmp_path: Path) -> None:
+    """DemoBackend respects profile.language for default MESSAGE.md, warnings, status, and SSE."""
+    import re
+
+    from astrbot_deadman.web.server import DEFAULT_MESSAGE_EN, DEFAULT_MESSAGE_ZH
+
+    cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+    # 1. Start in default "zh" mode -> Chinese default message, status, warnings, SSE logs
+    cfg_zh, cfg_zh_path = _make_cfg(tmp_path / "zh_case")
+    with DeadmanWebServer(
+        cfg_zh,
+        config_path=cfg_zh_path,
+        port=0,
+        demo_mode=True,
+        write_meta_file=False,
+    ) as srv:
+        st_b, hdrs_b, raw_b = _raw_http(srv.port, "GET", "/api/bootstrap")
+        assert st_b == 200
+        cookie = _extract_cookie_pair(hdrs_b)
+        assert cookie is not None
+        boot_zh = json.loads(raw_b)
+        csrf = boot_zh["csrf_token"]
+        hdrs = {"X-CSRF-Token": csrf}
+
+        assert boot_zh["message"]["text"] == DEFAULT_MESSAGE_ZH
+        assert cjk_re.search(boot_zh["repo"]["detail"])
+        assert cjk_re.search(boot_zh["status"]["activity_signals"][0]["detail"])
+        assert cjk_re.search(boot_zh["audit"]["gates"][0]["detail"])
+
+        st_d_zh, _, raw_d_zh = _raw_http(
+            srv.port, "GET", "/api/discover?adapter=astrbot", cookie=cookie
+        )
+        assert st_d_zh == 200
+        disc_zh = json.loads(raw_d_zh)["discovery"]
+        assert cjk_re.search(disc_zh["warnings"][0])
+
+        st_ka_zh, _, raw_ka_zh = _raw_http(
+            srv.port, "POST", "/api/action/keepalive", cookie=cookie, headers=hdrs
+        )
+        assert st_ka_zh == 200
+        assert cjk_re.search(json.loads(raw_ka_zh)["detail"])
+
+        st_job_zh, _, raw_job_zh = _raw_http(
+            srv.port,
+            "POST",
+            "/api/action/backup-sync",
+            cookie=cookie,
+            headers=hdrs,
+            json_body={"force": True},
+        )
+        assert st_job_zh == 202
+        job_zh_id = json.loads(raw_job_zh)["job_id"]
+        st_sse_zh, _, raw_sse_zh = _raw_http(
+            srv.port, "GET", f"/api/jobs/{job_zh_id}/stream", cookie=cookie
+        )
+        assert st_sse_zh == 200
+        sse_zh_text = raw_sse_zh.decode("utf-8")
+        assert cjk_re.search(sse_zh_text)
+        assert "演示模式" in sse_zh_text
+
+        # 2. Switch profile.language -> "en" via POST /api/config (un-edited message switches too)
+        st_cfg_en, _, raw_cfg_en = _raw_http(
+            srv.port,
+            "POST",
+            "/api/config",
+            cookie=cookie,
+            headers=hdrs,
+            json_body={"profile": {"language": "en"}},
+        )
+        assert st_cfg_en == 200
+        assert not cjk_re.search(json.loads(raw_cfg_en)["cloud_detail"])
+
+        st_b_en, _, raw_b_en = _raw_http(srv.port, "GET", "/api/bootstrap", cookie=cookie)
+        assert st_b_en == 200
+        boot_en = json.loads(raw_b_en)
+        assert boot_en["message"]["text"] == DEFAULT_MESSAGE_EN
+        assert not cjk_re.search(boot_en["message"]["text"])
+        assert not cjk_re.search(boot_en["repo"]["detail"])
+        assert all(
+            not cjk_re.search(sig["detail"]) for sig in boot_en["status"]["activity_signals"]
+        )
+        assert all(not cjk_re.search(gate["detail"]) for gate in boot_en["audit"]["gates"])
+
+        for adapter_name in ("astrbot", "folder"):
+            st_d_en, _, raw_d_en = _raw_http(
+                srv.port, "GET", f"/api/discover?adapter={adapter_name}", cookie=cookie
+            )
+            assert st_d_en == 200
+            disc_en = json.loads(raw_d_en)["discovery"]
+            assert all(not cjk_re.search(w) for w in disc_en["warnings"])
+            assert all(not cjk_re.search(p["display_name"]) for p in disc_en["plugins"])
+            assert all(not cjk_re.search(g["display_name"]) for g in disc_en["groups"])
+
+        for action_path, body in (
+            ("/api/action/keepalive", {}),
+            ("/api/action/pause", {}),
+            ("/api/action/resume", {}),
+            ("/api/action/preview-popup", {"seconds": 10}),
+            ("/api/action/test-notify", {}),
+            ("/api/action/test-github", {}),
+            ("/api/webhook/test", {"webhook": {"provider": "telegram", "name": "tg"}}),
+        ):
+            st_act, _, raw_act = _raw_http(
+                srv.port,
+                "POST",
+                action_path,
+                cookie=cookie,
+                headers=hdrs,
+                json_body=body,
+            )
+            assert st_act == 200
+            assert not cjk_re.search(raw_act.decode("utf-8"))
+
+        st_job_en, _, raw_job_en = _raw_http(
+            srv.port,
+            "POST",
+            "/api/action/backup-sync",
+            cookie=cookie,
+            headers=hdrs,
+            json_body={"force": True},
+        )
+        assert st_job_en == 202
+        job_en_id = json.loads(raw_job_en)["job_id"]
+        st_sse_en, _, raw_sse_en = _raw_http(
+            srv.port, "GET", f"/api/jobs/{job_en_id}/stream", cookie=cookie
+        )
+        assert st_sse_en == 200
+        sse_en_text = raw_sse_en.decode("utf-8")
+        assert not cjk_re.search(sse_en_text)
+        assert "7/7 audit PASS" in sse_en_text
+
+        # 3. User-edited message is preserved when toggling language back to "zh"
+        custom_note = "Custom owner continuity message kept across language toggle."
+        st_msg, _, raw_msg = _raw_http(
+            srv.port,
+            "POST",
+            "/api/message",
+            cookie=cookie,
+            headers=hdrs,
+            json_body={"text": custom_note, "push_to_repo": False},
+        )
+        assert st_msg == 200
+        assert not cjk_re.search(json.loads(raw_msg)["detail"])
+
+        st_cfg_back, _, raw_cfg_back = _raw_http(
+            srv.port,
+            "POST",
+            "/api/config",
+            cookie=cookie,
+            headers=hdrs,
+            json_body={"profile": {"language": "zh"}},
+        )
+        assert st_cfg_back == 200
+        assert cjk_re.search(json.loads(raw_cfg_back)["cloud_detail"])
+
+        st_b_back, _, raw_b_back = _raw_http(srv.port, "GET", "/api/bootstrap", cookie=cookie)
+        assert st_b_back == 200
+        boot_back = json.loads(raw_b_back)
+        assert boot_back["message"]["text"] == custom_note + "\n"
+        assert cjk_re.search(boot_back["repo"]["detail"])
+
+    # 4. Initial startup with profile.language == "en" immediately serves DEFAULT_MESSAGE_EN
+    cfg_en, cfg_en_path = _make_cfg(tmp_path / "en_case")
+    cfg_en.profile.language = "en"
+    save_config(cfg_en, cfg_en_path)
+    with DeadmanWebServer(
+        cfg_en,
+        config_path=cfg_en_path,
+        port=0,
+        demo_mode=True,
+        write_meta_file=False,
+    ) as srv_en:
+        st_init, _, raw_init = _raw_http(srv_en.port, "GET", "/api/bootstrap")
+        assert st_init == 200
+        boot_init = json.loads(raw_init)
+        assert boot_init["message"]["text"] == DEFAULT_MESSAGE_EN
+        assert not cjk_re.search(boot_init["repo"]["detail"])
+
+
 # ---------------------------------------------------------------------------
 # 3. Bootstrap, Webhook Test, Passphrase, Workflow Enable, Unlock, Honest 502
 # ---------------------------------------------------------------------------
