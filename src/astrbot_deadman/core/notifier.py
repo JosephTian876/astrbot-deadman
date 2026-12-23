@@ -621,6 +621,22 @@ def _check_provider_api_error(provider: str, resp_body: bytes) -> Optional[str]:
     return None
 
 
+def _check_astrbot_api_error(resp_body: bytes) -> Optional[str]:
+    """Inspect AstrBot OpenAPI JSON error envelopes returned on HTTP 2xx responses."""
+    if not resp_body:
+        return None
+    try:
+        parsed = json.loads(resp_body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if str(parsed.get("status", "")).strip().lower() == "error":
+        msg = str(parsed.get("message") or parsed.get("detail") or "unknown").strip()
+        return f"astrbot_api_error: {msg[:240]}"
+    return None
+
+
 class AstrBotOpenApiChannel(NotifyChannel):
     """Send IM notifications through AstrBot OpenAPI /api/v1/im/messages to any platform UMO."""
 
@@ -693,6 +709,7 @@ class AstrBotOpenApiChannel(NotifyChannel):
             return ChannelResult(channel=self.name, ok=False, detail="missing_api_key")
 
         payload = {
+            "umo": self.target_umo,
             "unified_msg_origin": self.target_umo,
             "message": [{"type": "plain", "text": _format_event_plain_text(event)}],
         }
@@ -721,6 +738,14 @@ class AstrBotOpenApiChannel(NotifyChannel):
                 )
                 last_status = status
                 if 200 <= status < 300:
+                    api_err = _check_astrbot_api_error(resp_body)
+                    if api_err is not None:
+                        return ChannelResult(
+                            channel=self.name,
+                            ok=False,
+                            detail=scrub_secrets(api_err, [api_key]),
+                            http_status=status,
+                        )
                     return ChannelResult(
                         channel=self.name,
                         ok=True,
@@ -1452,7 +1477,7 @@ class NotificationHub:
                     key_path = str(resolver(_key_file)) if callable(resolver) else _key_file
                     if os.path.isfile(key_path):
                         try:
-                            with open(key_path, "r", encoding="utf-8") as fh:
+                            with open(key_path, "r", encoding="utf-8-sig") as fh:
                                 return fh.read().strip()
                         except OSError:
                             return None

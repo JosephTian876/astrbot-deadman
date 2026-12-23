@@ -532,8 +532,28 @@ def test_astrbot_openapi_channel_retry_timeout_and_platform_agnostic_umo() -> No
         assert call["bypass_proxy"] is True
         assert call["headers"]["X-API-Key"] == "test-openapi-key"
     body = json.loads(transport.calls[0]["body"].decode("utf-8"))
+    assert body["umo"] == "telegram:FriendMessage:owner_handle"
     assert body["unified_msg_origin"] == "telegram:FriendMessage:owner_handle"
     assert body["message"][0]["type"] == "plain"
+
+    # AstrBot OpenAPI HTTP 200 error envelope must report failure and scrub api_key
+    transport_api_err = RecordingTransport(
+        responses=[(200, b'{"status": "error", "message": "Missing key: umo test-openapi-key"}')]
+    )
+    ch_api_err = AstrBotOpenApiChannel(
+        api_url="http://127.0.0.1:6185/api/v1/im/messages",
+        api_key="test-openapi-key",
+        target_umo="discord:FriendMessage:user_99",
+        max_retries=2,
+        transport=transport_api_err,
+        sleep_fn=sleeps.append,
+    )
+    res_api_err = ch_api_err.send(_sample_event())
+    assert res_api_err.ok is False
+    assert res_api_err.http_status == 200
+    assert "astrbot_api_error" in res_api_err.detail
+    assert "test-openapi-key" not in res_api_err.detail
+    assert len(transport_api_err.calls) == 1
 
     # 401/403 must NOT retry and must scrub api_key from error body
     transport_401 = RecordingTransport(responses=[(401, b"invalid key test-openapi-key")])
