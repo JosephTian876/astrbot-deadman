@@ -209,6 +209,9 @@ def _run_embedded_watchdog(
         summary_file.unlink()
 
     env = dict(os.environ)
+    # Strip inherited runner env; ::add-mask:: under GITHUB_ACTIONS=true is explicitly
+    # covered in tests/test_v12_cloud_dedup.py.
+    env.pop("GITHUB_ACTIONS", None)
     env.update(
         {
             "EVENT_NAME": "schedule",
