@@ -245,6 +245,16 @@ const ICON_DEFS = {
     ['rect', { width: 18, height: 18, x: 3, y: 4, rx: 2 }],
     ['path', { d: 'M3 10h18' }],
   ],
+  'at-sign': [
+    ['circle', { cx: 12, cy: 12, r: 4 }],
+    ['path', { d: 'M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8' }],
+  ],
+  laptop: [
+    ['path', { d: 'M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16' }],
+  ],
+  cloud: [
+    ['path', { d: 'M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z' }],
+  ],
 };
 
 export const ICON_NAMES = Object.freeze(Object.keys(ICON_DEFS));

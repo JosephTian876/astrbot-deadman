@@ -62,6 +62,8 @@ jobs:
           import base64
           import hashlib
           import hmac
+          import html
+          import ipaddress
           import json
           import math
           import os
@@ -118,6 +120,7 @@ jobs:
               "pat_alert_stage": "ok",
               "pat_expires_at_utc": None,
               "post_release_sent_utc": None,
+              "post_release_sent_for_trigger_utc": None,
               "watchdog_keepalive_utc": None,
               "last_check_utc": None,
           }
@@ -131,6 +134,39 @@ jobs:
               "warning": "4",
               "critical": "5",
           }
+          NTFY_TAGS: Dict[str, str] = {
+              "info": "information_source",
+              "warning": "warning",
+              "critical": "rotating_light",
+          }
+          TEMPLATE_ALLOWLIST = frozenset(
+              {
+                  "repo_url",
+                  "release_url",
+                  "restore_guide_url",
+                  "sealed_note",
+                  "bot_name",
+                  "released_at",
+              }
+          )
+          _TEMPLATE_VAR_RE = re.compile(r"\{([a-z_]+)\}")
+          _LOCAL_ONLY_SUFFIXES = (
+              ".localhost",
+              ".local",
+              ".lan",
+              ".internal",
+              ".home.arpa",
+              ".localdomain",
+          )
+          _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+          _ULA_NET = ipaddress.ip_network("fc00::/7")
+          _HOST_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+          _NUMERIC_IP_LABEL_RE = re.compile(r"^(?:[0-9]+|0[xX][0-9a-fA-F]+)$")
+          _CANONICAL_IPV4_LABEL_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$")
+          _DIGITS_RE = re.compile(r"^[0-9]+$")
+          _PHONE_RE = re.compile(r"^\+?\d{11,15}$")
+          _TG_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{5,32}$")
+          _SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "x-api-key"})
 
 
           def format_utc(dt: datetime) -> str:
@@ -242,12 +278,54 @@ jobs:
               return cleaned.replace("`", "'").replace("|", "/")[:120]
 
 
+          def _url_origin(url: str) -> Tuple[str, str, int]:
+              parts = urllib.parse.urlsplit(url)
+              scheme = parts.scheme.lower()
+              host = (parts.hostname or "").lower().rstrip(".")
+              try:
+                  port = parts.port
+              except ValueError:
+                  port = None
+              if port is None:
+                  port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+              return scheme, host, port
+
+
+          class _AuthStrippingRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(  # type: ignore[override]
+                  self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+              ) -> Any:
+                  if urllib.parse.urlsplit(newurl).scheme.lower() not in ("http", "https"):
+                      raise urllib.error.HTTPError(
+                          newurl, code, f"{msg} - Unsupported redirect scheme", headers, fp
+                      )
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is None:
+                      return None
+                  if _url_origin(req.full_url) != _url_origin(new_req.full_url):
+                      for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                          for k in [
+                              key
+                              for key in hdr_dict
+                              if key.lower() in _SENSITIVE_REDIRECT_HEADERS
+                          ]:
+                              del hdr_dict[k]
+                  return new_req
+
+
           def _urlopen_safe(req: urllib.request.Request, timeout: int) -> Any:
-              host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+              parsed = urllib.parse.urlsplit(req.full_url)
+              if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                  raise urllib.error.URLError(f"Unsupported URL scheme: {parsed.scheme!r}")
+              redirect_handler = _AuthStrippingRedirectHandler()
+              host = (parsed.hostname or "").lower()
               if host in ("127.0.0.1", "localhost", "::1"):
-                  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                  opener = urllib.request.build_opener(
+                      urllib.request.ProxyHandler({}), redirect_handler
+                  )
                   return opener.open(req, timeout=timeout)
-              return urllib.request.urlopen(req, timeout=timeout)
+              opener = urllib.request.build_opener(redirect_handler)
+              return opener.open(req, timeout=timeout)
 
 
           def parse_pat_expiry_header(
@@ -320,17 +398,213 @@ jobs:
               return status, parsed, resp_headers
 
 
-          def parse_notify_bundle(raw_json: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+          def _emit_github_mask(value: str) -> None:
+              if os.environ.get("GITHUB_ACTIONS", "").strip().lower() != "true":
+                  return
+              cleaned = str(value or "").replace("\r", "").replace("\n", "").strip()
+              if len(cleaned) < 3:
+                  return
+              print(f"::add-mask::{cleaned}")
+              encoded = urllib.parse.quote(cleaned, safe="")
+              if encoded != cleaned:
+                  print(f"::add-mask::{encoded}")
+
+
+          def _scrub_secrets(text: str, secrets: List[str]) -> str:
+              result = str(text or "")
+              candidates: List[str] = []
+              for item in secrets:
+                  raw = str(item or "").strip()
+                  if len(raw) >= 3:
+                      candidates.append(raw)
+                      enc = urllib.parse.quote(raw, safe="")
+                      if enc != raw:
+                          candidates.append(enc)
+                      enc_plus = urllib.parse.quote_plus(raw)
+                      if enc_plus not in (raw, enc):
+                          candidates.append(enc_plus)
+              for secret in sorted(set(candidates), key=len, reverse=True):
+                  result = result.replace(secret, "***")
+              return result
+
+
+          def _strip_access_token_query(url: str) -> Tuple[str, str]:
+              text = str(url or "").strip()
+              if not text:
+                  return "", ""
+              try:
+                  parts = urllib.parse.urlsplit(text)
+              except ValueError:
+                  return text, ""
+              if not parts.query:
+                  return text, ""
+              pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+              kept: List[Tuple[str, str]] = []
+              extracted = ""
+              for k, v in pairs:
+                  if k.lower() in ("access_token", "token"):
+                      if v and not extracted:
+                          extracted = v
+                  else:
+                      kept.append((k, v))
+              if len(kept) == len(pairs):
+                  return text, ""
+              new_query = urllib.parse.urlencode(kept)
+              cleaned = urllib.parse.urlunsplit(
+                  (parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)
+              )
+              return cleaned, extracted
+
+
+          def _encode_http_header_value(value: str) -> str:
+              cleaned = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+              try:
+                  cleaned.encode("ascii")
+                  return cleaned
+              except UnicodeEncodeError:
+                  return Header(cleaned, "utf-8").encode()
+
+
+          def _truncate_utf8_bytes(text: str, max_bytes: int = 2048) -> str:
+              raw = text.encode("utf-8")
+              if len(raw) <= max_bytes:
+                  return text
+              suffix = "..."
+              suffix_bytes = suffix.encode("utf-8")
+              limit = max(0, max_bytes - len(suffix_bytes))
+              clipped = raw[:limit].decode("utf-8", errors="ignore").rstrip()
+              return clipped + suffix if max_bytes >= len(suffix_bytes) else clipped
+
+
+          def render_post_release_template(
+              template: str,
+              variables: Dict[str, str],
+              max_sealed_note_chars: int = 800,
+          ) -> str:
+              safe_vars: Dict[str, str] = {}
+              for key in TEMPLATE_ALLOWLIST:
+                  val = str(variables.get(key) or "")
+                  if (
+                      key == "sealed_note"
+                      and max_sealed_note_chars > 0
+                      and len(val) > max_sealed_note_chars
+                  ):
+                      val = val[:max_sealed_note_chars].rstrip() + "..."
+                  safe_vars[key] = val
+
+              def _replace(match: re.Match[str]) -> str:
+                  name = match.group(1)
+                  if name in safe_vars:
+                      return safe_vars[name]
+                  return match.group(0)
+
+              return _TEMPLATE_VAR_RE.sub(_replace, template)
+
+
+          def _extract_template_vars(event: Dict[str, Any], now_iso: str) -> Dict[str, str]:
+              extra = event.get("extra") if isinstance(event.get("extra"), dict) else {}
+              return {
+                  "repo_url": str(extra.get("repo_url") or event.get("repo_url") or ""),
+                  "release_url": str(extra.get("release_url") or ""),
+                  "restore_guide_url": str(extra.get("restore_guide_url") or ""),
+                  "sealed_note": str(
+                      extra.get("sealed_note") or extra.get("message_excerpt") or ""
+                  ),
+                  "bot_name": str(extra.get("bot_name") or ""),
+                  "released_at": str(
+                      extra.get("released_at") or extra.get("triggered_public_utc") or now_iso
+                  ),
+              }
+
+
+          def is_cloud_syncable_url(url: str, require_https: bool = True) -> bool:
+              if not isinstance(url, str):
+                  return False
+              text = url.strip()
+              if not text or any(ch.isspace() for ch in text):
+                  return False
+              try:
+                  parsed = urllib.parse.urlsplit(text)
+                  port = parsed.port
+                  if port is not None and not (1 <= port <= 65535):
+                      return False
+                  raw_host = parsed.hostname
+              except ValueError:
+                  return False
+              scheme = (parsed.scheme or "").lower()
+              if require_https:
+                  if scheme != "https":
+                      return False
+              elif scheme not in ("http", "https"):
+                  return False
+              if not raw_host:
+                  return False
+              host = raw_host.strip().lower().rstrip(".")
+              if not host or len(host) > 253:
+                  return False
+
+              ip_candidate = host.split("%", 1)[0]
+              try:
+                  ip = ipaddress.ip_address(ip_candidate)
+              except ValueError:
+                  ip = None
+
+              if ip is not None:
+                  if isinstance(ip, ipaddress.IPv4Address):
+                      v4_parts = ip_candidate.split(".")
+                      if len(v4_parts) != 4 or any(
+                          not _CANONICAL_IPV4_LABEL_RE.match(part) for part in v4_parts
+                      ):
+                          return False
+                  if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                      ip = ip.ipv4_mapped
+                  if (
+                      not ip.is_global
+                      or ip.is_loopback
+                      or ip.is_private
+                      or ip.is_link_local
+                      or ip.is_unspecified
+                      or ip.is_multicast
+                      or ip.is_reserved
+                      or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
+                      or (isinstance(ip, ipaddress.IPv6Address) and ip in _ULA_NET)
+                  ):
+                      return False
+                  return True
+
+              if ".." in host or host.startswith(".") or "%" in host:
+                  return False
+              try:
+                  ascii_host = host.encode("idna").decode("ascii").lower()
+              except UnicodeError:
+                  return False
+              labels = ascii_host.split(".")
+              if not labels or any(not _HOST_LABEL_RE.match(lbl) for lbl in labels):
+                  return False
+              if all(_NUMERIC_IP_LABEL_RE.match(lbl) for lbl in labels):
+                  return False
+              if ascii_host in ("localhost", "ip6-localhost", "ip6-loopback"):
+                  return False
+              if any(ascii_host.endswith(sfx) for sfx in _LOCAL_ONLY_SUFFIXES):
+                  return False
+              return "." in ascii_host
+
+
+          def parse_notify_bundle_full(
+              raw_json: str,
+          ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
               text = (raw_json or "").strip()
               if not text:
-                  return [], []
+                  return [], [], [], {}
               try:
                   parsed = json.loads(text)
               except json.JSONDecodeError:
                   print("Warning: notify JSON secret could not be parsed.")
-                  return [], []
+                  return [], [], [], {}
               webhooks: List[Dict[str, Any]] = []
               emails: List[Dict[str, Any]] = []
+              im_targets: List[Dict[str, Any]] = []
+              meta: Dict[str, Any] = {}
               if isinstance(parsed, list):
                   webhooks = [item for item in parsed if isinstance(item, dict)]
               elif isinstance(parsed, dict):
@@ -346,8 +620,25 @@ jobs:
                       emails.append(parsed["email"])
                   if isinstance(parsed.get("emails"), list):
                       emails.extend(item for item in parsed["emails"] if isinstance(item, dict))
-                  if not webhooks and not emails and ("url" in parsed or "provider" in parsed):
+                  if isinstance(parsed.get("im_targets"), list):
+                      im_targets.extend(
+                          item for item in parsed["im_targets"] if isinstance(item, dict)
+                      )
+                  for meta_key in ("bot_name", "release_tag", "restore_guide_name"):
+                      if parsed.get(meta_key):
+                          meta[meta_key] = str(parsed[meta_key]).strip()
+                  if (
+                      not webhooks
+                      and not emails
+                      and not im_targets
+                      and ("url" in parsed or "provider" in parsed)
+                  ):
                       webhooks.append(parsed)
+              return webhooks, emails, im_targets, meta
+
+
+          def parse_notify_bundle(raw_json: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+              webhooks, emails, _im_targets, _meta = parse_notify_bundle_full(raw_json)
               return webhooks, emails
 
 
@@ -356,30 +647,191 @@ jobs:
               return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
-          def _send_webhook(
-              target: Dict[str, Any], event: Dict[str, Any], now_iso: str
-          ) -> Tuple[str, bool, str]:
-              provider = str(target.get("provider") or "generic").strip().lower()
-              name = str(target.get("name") or provider).strip() or provider
-              label = f"webhook:{provider}:{name}"
-              if target.get("enabled") is False:
-                  return label, False, "disabled"
-              events_filter = target.get("events")
-              if isinstance(events_filter, list) and events_filter:
-                  allowed = {str(e).strip() for e in events_filter if str(e).strip()}
-                  if allowed and event["kind"] not in allowed:
-                      return label, False, "filtered"
+          def _normalize_mention_users(raw: Any) -> List[str]:
+              if not raw:
+                  return []
+              if isinstance(raw, str):
+                  items = [x.strip() for x in raw.split(",") if x.strip()]
+              elif isinstance(raw, list):
+                  items = [str(x).strip() for x in raw if x is not None and str(x).strip()]
+              else:
+                  return []
+              seen = set()
+              out: List[str] = []
+              for item in items:
+                  if item not in seen:
+                      seen.add(item)
+                      out.append(item)
+              return out
 
+
+          def _is_provider_error_code(code: Any, *, expected_ok: int) -> bool:
+              if code is None:
+                  return False
+              if isinstance(code, bool):
+                  return True
+              try:
+                  return int(code) != expected_ok
+              except (TypeError, ValueError):
+                  return str(code).strip() not in ("", str(expected_ok))
+
+
+          def _check_provider_api_error(provider: str, resp_body: bytes) -> Optional[str]:
+              if not resp_body:
+                  return None
+              try:
+                  parsed = json.loads(resp_body.decode("utf-8", errors="replace"))
+              except ValueError:
+                  return None
+              if not isinstance(parsed, dict):
+                  return None
+              if provider == "telegram" and parsed.get("ok") is False:
+                  return f"telegram_error: {parsed.get('description', 'unknown')}"
+              if provider == "feishu":
+                  code = parsed.get("code")
+                  if code is None:
+                      code = parsed.get("StatusCode")
+                  if _is_provider_error_code(code, expected_ok=0):
+                      msg = parsed.get("msg", parsed.get("StatusMessage", ""))
+                      return f"feishu_error({code}): {msg}"
+              if provider in ("dingtalk", "wecom"):
+                  errcode = parsed.get("errcode")
+                  if _is_provider_error_code(errcode, expected_ok=0):
+                      return f"{provider}_error({errcode}): {parsed.get('errmsg', '')}"
+              if provider == "pushplus":
+                  code = parsed.get("code")
+                  if _is_provider_error_code(code, expected_ok=200):
+                      return f"pushplus_error({code}): {parsed.get('msg', '')}"
+              if provider == "serverchan":
+                  code = parsed.get("code")
+                  if _is_provider_error_code(code, expected_ok=0):
+                      return f"serverchan_error({code}): {parsed.get('message', '')}"
+              if provider == "bark":
+                  code = parsed.get("code")
+                  if _is_provider_error_code(code, expected_ok=200):
+                      return f"bark_error({code}): {parsed.get('message', '')}"
+              return None
+
+
+          def _split_mobile_and_userid(users: List[str]) -> Tuple[List[str], List[str]]:
+              mobiles: List[str] = []
+              user_ids: List[str] = []
+              seen_mobiles = set()
+              seen_users = set()
+              for raw in users:
+                  item = str(raw or "").strip()
+                  if not item:
+                      continue
+                  lower = item.lower()
+                  if lower.startswith("mobile:"):
+                      val = item[7:].strip()
+                      if val and val not in seen_mobiles:
+                          seen_mobiles.add(val)
+                          mobiles.append(val)
+                      continue
+                  if lower.startswith("userid:"):
+                      val = item[7:].strip()
+                      if val and val not in seen_users:
+                          seen_users.add(val)
+                          user_ids.append(val)
+                      continue
+                  if lower.startswith("user:"):
+                      val = item[5:].strip()
+                      if val and val not in seen_users:
+                          seen_users.add(val)
+                          user_ids.append(val)
+                      continue
+                  stripped = item.lstrip("@").strip()
+                  if not stripped:
+                      continue
+                  if _PHONE_RE.match(stripped):
+                      if stripped not in seen_mobiles:
+                          seen_mobiles.add(stripped)
+                          mobiles.append(stripped)
+                  else:
+                      if stripped not in seen_users:
+                          seen_users.add(stripped)
+                          user_ids.append(stripped)
+              return mobiles, user_ids
+
+
+          def _parse_discord_mentions(users: List[str]) -> Tuple[List[str], List[str]]:
+              dc_users: List[str] = []
+              dc_roles: List[str] = []
+              seen_users = set()
+              seen_roles = set()
+              for raw in users:
+                  item = str(raw or "").strip()
+                  if not item:
+                      continue
+                  lower = item.lower()
+                  if lower.startswith("role:"):
+                      rid = item[5:].strip()
+                      if _DIGITS_RE.match(rid) and rid not in seen_roles:
+                          seen_roles.add(rid)
+                          dc_roles.append(rid)
+                      continue
+                  if lower.startswith("user:"):
+                      uid = item[5:].strip().lstrip("@").strip()
+                      if _DIGITS_RE.match(uid) and uid not in seen_users:
+                          seen_users.add(uid)
+                          dc_users.append(uid)
+                      continue
+                  if item.startswith("<@&") and item.endswith(">"):
+                      rid = item[3:-1].strip()
+                      if _DIGITS_RE.match(rid) and rid not in seen_roles:
+                          seen_roles.add(rid)
+                          dc_roles.append(rid)
+                      continue
+                  if item.startswith("<@!") and item.endswith(">"):
+                      uid = item[3:-1].strip()
+                      if _DIGITS_RE.match(uid) and uid not in seen_users:
+                          seen_users.add(uid)
+                          dc_users.append(uid)
+                      continue
+                  if item.startswith("<@") and item.endswith(">"):
+                      uid = item[2:-1].strip()
+                      if _DIGITS_RE.match(uid) and uid not in seen_users:
+                          seen_users.add(uid)
+                          dc_users.append(uid)
+                      continue
+                  cleaned = item.lstrip("@").strip()
+                  if _DIGITS_RE.match(cleaned) and cleaned not in seen_users:
+                      seen_users.add(cleaned)
+                      dc_users.append(cleaned)
+              return dc_users[:100], dc_roles[:100]
+
+
+          def _build_webhook_request(
+              provider: str,
+              target: Dict[str, Any],
+              event: Dict[str, Any],
+              now_iso: str,
+              *,
+              include_mentions: bool = True,
+          ) -> Tuple[str, Dict[str, str], bytes, bool]:
               url = str(target.get("url") or "").strip()
               token = str(target.get("token") or "").strip()
               secret = str(target.get("secret") or "").strip()
               chat_id = str(target.get("chat_id") or "").strip()
-              timeout = max(5, min(60, int(target.get("timeout_seconds") or 20)))
 
               title = str(event.get("title") or "")
               body = str(event.get("body") or "")
+              custom_msg = str(target.get("custom_message") or "").strip()
+              has_custom_msg = bool(custom_msg)
+              if has_custom_msg:
+                  body = render_post_release_template(
+                      custom_msg, _extract_template_vars(event, now_iso)
+                  )
               severity = str(event.get("severity") or "info")
               repo_url = str(event.get("repo_url") or "")
+
+              suppress = bool(target.get("suppress_mentions", False)) or (not include_mentions)
+              mention_all = False if suppress else bool(target.get("mention_all", False))
+              mention_users = [] if suppress else _normalize_mention_users(
+                  target.get("mention_users")
+              )
+              mentions_applied = False
 
               headers: Dict[str, str] = {
                   "User-Agent": "astrbot-deadman-cloud-watchdog/1.0",
@@ -387,18 +839,62 @@ jobs:
               raw_body: bytes
 
               if provider == "telegram":
-                  if not url and token:
-                      url = f"https://api.telegram.org/bot{token}/sendMessage"
-                  payload: Dict[str, Any] = {
-                      "chat_id": chat_id,
-                      "text": f"{title}\n\n{body}",
-                  }
+                  if not url and (token or secret):
+                      url = f"https://api.telegram.org/bot{token or secret}/sendMessage"
+                  tg_usernames: List[str] = []
+                  tg_numeric_ids: List[str] = []
+                  for u in mention_users:
+                      cleaned_u = u.lstrip("@").strip()
+                      if _DIGITS_RE.match(cleaned_u):
+                          if cleaned_u not in tg_numeric_ids:
+                              tg_numeric_ids.append(cleaned_u)
+                      elif _TG_USERNAME_RE.match(cleaned_u):
+                          if cleaned_u not in tg_usernames:
+                              tg_usernames.append(cleaned_u)
+                  base_text = body if has_custom_msg else (f"{title}\n\n{body}" if title else body)
+                  payload: Dict[str, Any] = {"chat_id": chat_id}
+                  if tg_numeric_ids:
+                      mention_parts = [f"@{u}" for u in tg_usernames] + [
+                          f'<a href="tg://user?id={uid}">@{uid}</a>' for uid in tg_numeric_ids
+                      ]
+                      escaped_text = html.escape(base_text, quote=False)
+                      payload["text"] = " ".join(mention_parts) + "\n" + escaped_text
+                      payload["parse_mode"] = "HTML"
+                      mentions_applied = True
+                  elif tg_usernames:
+                      payload["text"] = (
+                          " ".join(f"@{u}" for u in tg_usernames) + "\n" + base_text
+                      )
+                      mentions_applied = True
+                  else:
+                      payload["text"] = base_text
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
               elif provider == "discord":
                   color = DISCORD_COLORS.get(severity, DISCORD_COLORS["info"])
+                  dc_users, dc_roles = _parse_discord_mentions(mention_users)
+                  allowed_mentions: Dict[str, Any] = {
+                      "parse": ["everyone"] if mention_all else [],
+                  }
+                  if dc_users:
+                      allowed_mentions["users"] = dc_users
+                  if dc_roles:
+                      allowed_mentions["roles"] = dc_roles
+                  prefix_parts: List[str] = []
+                  if mention_all:
+                      prefix_parts.append("@everyone")
+                  prefix_parts.extend(f"<@{uid}>" for uid in dc_users)
+                  prefix_parts.extend(f"<@&{rid}>" for rid in dc_roles)
+                  base_content = body if has_custom_msg else title
+                  if prefix_parts:
+                      mentions_applied = True
+                      content_str = (" ".join(prefix_parts) + " " + base_content).strip()
+                  else:
+                      content_str = base_content
+                  if len(content_str) > 2000:
+                      content_str = content_str[:1999].rstrip() + "…"
                   payload = {
-                      "content": title[:2000],
+                      "content": content_str,
                       "embeds": [
                           {
                               "title": title[:256],
@@ -406,6 +902,7 @@ jobs:
                               "color": color,
                           }
                       ],
+                      "allowed_mentions": allowed_mentions,
                   }
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -426,24 +923,48 @@ jobs:
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
               elif provider == "serverchan":
+                  if not url.startswith(("http://", "https://")) and (url or secret or token):
+                      sendkey = url or secret or token
+                      url = f"https://sctapi.ftqq.com/{sendkey}.send"
                   payload = {"title": title[:256], "desp": body}
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
               elif provider == "pushplus":
-                  if not url:
+                  resolved_tok = token or secret
+                  if url.startswith(("http://", "https://")):
+                      if not resolved_tok:
+                          qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                          resolved_tok = (qs.get("token") or [""])[0]
+                  else:
+                      resolved_tok = resolved_tok or url
                       url = "https://www.pushplus.plus/send"
                   payload = {
-                      "token": token or secret,
+                      "token": resolved_tok,
                       "title": title,
                       "content": body,
                       "template": "markdown",
                   }
+                  if chat_id:
+                      payload["topic"] = chat_id
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
               elif provider == "feishu":
+                  at_tags: List[str] = []
+                  if mention_all:
+                      at_tags.append('<at user_id="all">所有人</at>')
+                  for u in mention_users:
+                      clean_u = re.sub(r'[<>"\'\s]', "", u.lstrip("@"))
+                      if clean_u:
+                          at_tags.append(f'<at user_id="{clean_u}"></at>')
+                  base_text = body if has_custom_msg else (f"{title}\n\n{body}" if title else body)
+                  if at_tags:
+                      mentions_applied = True
+                      text_content = " ".join(at_tags) + "\n" + base_text
+                  else:
+                      text_content = base_text
                   payload = {
                       "msg_type": "text",
-                      "content": {"text": f"{title}\n\n{body}"},
+                      "content": {"text": text_content},
                   }
                   if secret:
                       ts = str(int(time.time()))
@@ -463,27 +984,66 @@ jobs:
                       sign = urllib.parse.quote_plus(base64.b64encode(digest).decode("utf-8"))
                       sep = "&" if "?" in url else "?"
                       url = f"{url}{sep}timestamp={ts_ms}&sign={sign}"
+                  at_mobiles, at_user_ids = _split_mobile_and_userid(mention_users)
+                  md_text = (
+                      body if has_custom_msg else (f"### {title}\n\n{body}" if title else body)
+                  )
+                  at_tokens = [f"@{m}" for m in at_mobiles] + [f"@{u}" for u in at_user_ids]
+                  missing_tokens = [tok for tok in at_tokens if tok not in md_text]
+                  if missing_tokens:
+                      md_text = f"{md_text}\n\n{' '.join(missing_tokens)}"
                   payload = {
                       "msgtype": "markdown",
-                      "markdown": {"title": title, "text": f"### {title}\n\n{body}"},
+                      "markdown": {"title": title, "text": md_text},
                   }
+                  if mention_all or at_mobiles or at_user_ids:
+                      mentions_applied = True
+                      payload["at"] = {
+                          "isAtAll": mention_all,
+                          "atMobiles": at_mobiles,
+                          "atUserIds": at_user_ids,
+                      }
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
               elif provider == "wecom":
-                  payload = {
-                      "msgtype": "markdown",
-                      "markdown": {"content": f"### {title}\n{body}"},
-                  }
+                  mentioned_mobile_list, wecom_user_ids = _split_mobile_and_userid(mention_users)
+                  if mention_all or mentioned_mobile_list or wecom_user_ids:
+                      mentions_applied = True
+                      mentioned_list: List[str] = ["@all"] if mention_all else []
+                      for uid in wecom_user_ids:
+                          if uid != "@all" and uid not in mentioned_list:
+                              mentioned_list.append(uid)
+                      plain_text = (
+                          body if has_custom_msg else (f"{title}\n\n{body}" if title else body)
+                      )
+                      text_obj: Dict[str, Any] = {
+                          "content": _truncate_utf8_bytes(plain_text, 2048),
+                      }
+                      if mentioned_list:
+                          text_obj["mentioned_list"] = mentioned_list
+                      if mentioned_mobile_list:
+                          text_obj["mentioned_mobile_list"] = mentioned_mobile_list
+                      payload = {"msgtype": "text", "text": text_obj}
+                  else:
+                      md_content = (
+                          body if has_custom_msg else (f"### {title}\n{body}" if title else body)
+                      )
+                      payload = {
+                          "msgtype": "markdown",
+                          "markdown": {"content": md_content},
+                      }
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
               elif provider == "ntfy":
                   headers["Content-Type"] = "text/plain; charset=utf-8"
-                  try:
-                      title.encode("latin-1")
-                      headers["Title"] = title
-                  except UnicodeEncodeError:
-                      headers["Title"] = Header(title, "utf-8").encode()
+                  headers["Title"] = _encode_http_header_value(title)
                   headers["Priority"] = NTFY_PRIORITIES.get(severity, "3")
+                  headers["Tags"] = NTFY_TAGS.get(severity, "information_source")
+                  if repo_url:
+                      headers["Click"] = _encode_http_header_value(repo_url)
+                  auth_tok = secret or token
+                  if auth_tok:
+                      headers["Authorization"] = f"Bearer {auth_tok}"
                   raw_body = body.encode("utf-8")
               else:
                   payload = {
@@ -495,23 +1055,600 @@ jobs:
                       "repo_url": repo_url,
                       "remaining_hours": event.get("remaining_hours"),
                       "timestamp_utc": now_iso,
+                      "mentions": {
+                          "all": mention_all,
+                          "users": list(mention_users),
+                      },
                       "extra": event.get("extra", {}),
                   }
                   headers["Content-Type"] = "application/json; charset=utf-8"
                   raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                  if secret:
+                      sig = hmac.new(
+                          secret.encode("utf-8"), raw_body, hashlib.sha256
+                      ).hexdigest()
+                      headers["X-Deadman-Signature"] = f"sha256={sig}"
+
+              return url, headers, raw_body, mentions_applied
+
+
+          def _post_http_raw(
+              url: str, headers: Dict[str, str], body: bytes, timeout: int
+          ) -> Tuple[int, bytes, Optional[str]]:
+              req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+              try:
+                  with _urlopen_safe(req, timeout=timeout) as resp:
+                      code = int(getattr(resp, "status", 200))
+                      return code, resp.read(), None
+              except urllib.error.HTTPError as exc:
+                  try:
+                      err_body = exc.read()
+                  except Exception:
+                      err_body = b""
+                  return int(exc.code), err_body, None
+              except Exception as exc:
+                  return 0, b"", type(exc).__name__
+
+
+          def _send_webhook(
+              target: Dict[str, Any], event: Dict[str, Any], now_iso: str
+          ) -> Tuple[str, bool, str]:
+              provider = str(target.get("provider") or "generic").strip().lower()
+              name = str(target.get("name") or provider).strip() or provider
+              label = f"webhook:{provider}:{name}"
+              if target.get("enabled") is False:
+                  return label, False, "disabled"
+              events_filter = target.get("events")
+              if isinstance(events_filter, list) and events_filter:
+                  allowed = {str(e).strip() for e in events_filter if str(e).strip()}
+                  if allowed and event["kind"] not in allowed:
+                      return label, False, "filtered"
+
+              timeout = max(5, min(60, int(target.get("timeout_seconds") or 20)))
+              fallback_without_mention = bool(target.get("fallback_without_mention", True))
+
+              raw_url = str(target.get("url") or "").strip()
+              raw_token = str(target.get("token") or "").strip()
+              raw_secret = str(target.get("secret") or "").strip()
+              for sec_val in (raw_url, raw_token, raw_secret):
+                  _emit_github_mask(sec_val)
+
+              url, headers, raw_body, mentions_applied = _build_webhook_request(
+                  provider, target, event, now_iso, include_mentions=True
+              )
+              secrets_to_scrub = [raw_url, raw_token, raw_secret, url]
 
               if not _safe_http_url(url):
                   return label, False, "invalid_url"
 
-              req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
+              code, resp_body, exc_name = _post_http_raw(url, headers, raw_body, timeout)
+              if exc_name is not None:
+                  return label, False, _scrub_secrets(exc_name, secrets_to_scrub)
+
+              if 200 <= code < 300:
+                  api_err = _check_provider_api_error(provider, resp_body)
+                  if api_err is None:
+                      return label, True, f"HTTP {code}"
+                  if (
+                      mentions_applied
+                      and fallback_without_mention
+                      and provider in ("feishu", "dingtalk", "wecom", "telegram")
+                  ):
+                      fb_url, fb_hdrs, fb_body, _ = _build_webhook_request(
+                          provider, target, event, now_iso, include_mentions=False
+                      )
+                      fb_code, fb_resp, fb_exc = _post_http_raw(
+                          fb_url, fb_hdrs, fb_body, timeout
+                      )
+                      if (
+                          fb_exc is None
+                          and 200 <= fb_code < 300
+                          and _check_provider_api_error(provider, fb_resp) is None
+                      ):
+                          return label, True, f"HTTP {fb_code} (fallback_no_mention)"
+                  return label, False, _scrub_secrets(api_err, secrets_to_scrub)
+
+              # Never fallback-retry on auth errors (401/403).
+              if (
+                  code == 400
+                  and mentions_applied
+                  and fallback_without_mention
+                  and provider in ("telegram", "discord")
+              ):
+                  fb_url, fb_hdrs, fb_body, _ = _build_webhook_request(
+                      provider, target, event, now_iso, include_mentions=False
+                  )
+                  fb_code, fb_resp, fb_exc = _post_http_raw(fb_url, fb_hdrs, fb_body, timeout)
+                  if (
+                      fb_exc is None
+                      and 200 <= fb_code < 300
+                      and _check_provider_api_error(provider, fb_resp) is None
+                  ):
+                      return label, True, f"HTTP {fb_code} (fallback_no_mention)"
+
+              return label, False, _scrub_secrets(f"HTTP {code}", secrets_to_scrub)
+
+
+          def _build_onebot_segments(
+              body_text: str, *, include_at_all: bool, mention_uids: List[str]
+          ) -> List[Dict[str, Any]]:
+              segments: List[Dict[str, Any]] = []
+              if include_at_all:
+                  segments.append({"type": "at", "data": {"qq": "all"}})
+              for uid in mention_uids:
+                  segments.append({"type": "at", "data": {"qq": str(uid)}})
+              if body_text:
+                  text_val = (" " + body_text) if segments else body_text
+                  segments.append({"type": "text", "data": {"text": text_val}})
+              return segments
+
+
+          def _parse_positive_int_id(value: Any) -> Optional[int]:
+              if value is None or isinstance(value, bool):
+                  return None
+              if isinstance(value, int):
+                  return value if value > 0 else None
+              text = str(value).strip()
+              if not _DIGITS_RE.match(text):
+                  return None
+              num = int(text)
+              return num if num > 0 else None
+
+
+          def _normalize_onebot_uids(raw: Any) -> List[str]:
+              if not raw or isinstance(raw, bool):
+                  return []
+              if isinstance(raw, str):
+                  items: List[Any] = [x.strip() for x in raw.split(",")]
+              elif isinstance(raw, list):
+                  items = raw
+              else:
+                  return []
+              seen = set()
+              out: List[str] = []
+              for item in items:
+                  if item is None or isinstance(item, bool):
+                      continue
+                  cleaned = str(item).strip().lstrip("@").strip()
+                  if not _DIGITS_RE.match(cleaned):
+                      continue
+                  if int(cleaned) <= 0 or cleaned in seen:
+                      continue
+                  seen.add(cleaned)
+                  out.append(cleaned)
+              return out
+
+
+          def _check_onebot_response(
+              http_status: int, resp_body: bytes
+          ) -> Tuple[bool, Optional[int], bool, str]:
+              """Return (ok, retcode, is_no_retry, detail)."""
+              if http_status in (401, 403, 404):
+                  return False, None, True, f"HTTP {http_status}"
+              if not (200 <= http_status < 300):
+                  return False, None, True, f"HTTP {http_status}"
+              if not resp_body or not resp_body.strip():
+                  return False, None, True, "empty_response"
               try:
-                  with _urlopen_safe(req, timeout=timeout) as resp:
-                      code = int(getattr(resp, "status", 200))
-                      return label, (200 <= code < 300), f"HTTP {code}"
-              except urllib.error.HTTPError as exc:
-                  return label, False, f"HTTP {exc.code}"
-              except Exception as exc:
-                  return label, False, type(exc).__name__
+                  parsed = json.loads(resp_body.decode("utf-8", errors="replace"))
+              except ValueError:
+                  return False, None, True, "invalid_json_response"
+              if not isinstance(parsed, dict):
+                  return False, None, True, "invalid_json_response"
+              status_val = str(parsed.get("status") or "").strip().lower()
+              retcode_raw = parsed.get("retcode")
+              retcode: Optional[int] = None
+              if retcode_raw is not None and not isinstance(retcode_raw, bool):
+                  try:
+                      retcode = int(retcode_raw)
+                  except (TypeError, ValueError):
+                      retcode = None
+              if status_val in ("ok", "async") and retcode == 0:
+                  return True, 0, False, f"status={status_val}"
+              if retcode is None or not status_val or retcode == 0:
+                  return False, retcode, True, "invalid_onebot_response"
+              if retcode in (1401, 1403, 1404):
+                  return False, retcode, True, f"onebot_error({retcode})"
+              msg = str(parsed.get("wording") or parsed.get("message") or "").strip()[:160]
+              detail = f"onebot_error({retcode}): {msg}" if msg else f"onebot_error({retcode})"
+              return False, retcode, False, detail
+
+
+          def _send_onebot_v11(
+              target: Dict[str, Any],
+              event: Dict[str, Any],
+              now_iso: str,
+              *,
+              label: str,
+              endpoint_url: str,
+              token: str,
+              body_text: str,
+              secrets_to_scrub: List[str],
+              timeout: int,
+          ) -> Tuple[str, bool, str]:
+              target_type = str(target.get("target_type") or "group").strip().lower()
+              int_id = _parse_positive_int_id(target.get("target_id"))
+              if int_id is None:
+                  return label, False, "invalid_target_id"
+
+              base_url = endpoint_url.rstrip("/")
+              headers: Dict[str, str] = {
+                  "Content-Type": "application/json; charset=utf-8",
+                  "User-Agent": "astrbot-deadman-cloud-watchdog/1.0",
+              }
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+
+              if target_type == "private":
+                  payload = {
+                      "user_id": int_id,
+                      "message": _build_onebot_segments(
+                          body_text, include_at_all=False, mention_uids=[]
+                      ),
+                      "auto_escape": False,
+                  }
+                  raw_payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                  code, resp_body, exc_name = _post_http_raw(
+                      f"{base_url}/send_private_msg", headers, raw_payload, timeout
+                  )
+                  if exc_name is not None:
+                      return label, False, _scrub_secrets(exc_name, secrets_to_scrub)
+                  ok, _rc, _no_retry, detail = _check_onebot_response(code, resp_body)
+                  return label, ok, _scrub_secrets(detail, secrets_to_scrub)
+
+              suppress = bool(target.get("suppress_mentions", False))
+              use_at_all = (not suppress) and bool(target.get("mention_all", False))
+              use_uids = [] if suppress else _normalize_onebot_uids(target.get("mention_users"))
+              fallback_without_mention = bool(target.get("fallback_without_mention", True))
+              preflight_downgraded = False
+
+              # Layer 1: Optional fast pre-flight probe for @all quota/permission.
+              if use_at_all and fallback_without_mention:
+                  pf_payload = json.dumps({"group_id": int_id}).encode("utf-8")
+                  pf_code, pf_body, pf_exc = _post_http_raw(
+                      f"{base_url}/get_group_at_all_remain",
+                      headers,
+                      pf_payload,
+                      min(4, timeout),
+                  )
+                  if pf_exc is None:
+                      if pf_code in (401, 403):
+                          return (
+                              label,
+                              False,
+                              _scrub_secrets(
+                                  f"onebot_auth_failed:HTTP_{pf_code}", secrets_to_scrub
+                              ),
+                          )
+                      if 200 <= pf_code < 300 and pf_body:
+                          try:
+                              pf_parsed = json.loads(pf_body.decode("utf-8", errors="replace"))
+                          except ValueError:
+                              pf_parsed = None
+                          if isinstance(pf_parsed, dict):
+                              pf_rc_raw = pf_parsed.get("retcode")
+                              pf_rc: Optional[int] = None
+                              if pf_rc_raw is not None and not isinstance(pf_rc_raw, bool):
+                                  try:
+                                      pf_rc = int(pf_rc_raw)
+                                  except (TypeError, ValueError):
+                                      pf_rc = None
+                              if pf_rc in (1401, 1403):
+                                  return (
+                                      label,
+                                      False,
+                                      _scrub_secrets(
+                                          f"onebot_auth_failed:retcode_{pf_rc}",
+                                          secrets_to_scrub,
+                                      ),
+                                  )
+                              pf_status = str(pf_parsed.get("status") or "").strip().lower()
+                              if (
+                                  pf_status in ("ok", "async")
+                                  and pf_rc == 0
+                                  and isinstance(pf_parsed.get("data"), dict)
+                              ):
+                                  pf_data = pf_parsed["data"]
+                                  can_all = pf_data.get("can_at_all")
+                                  rem_grp = pf_data.get("remain_at_all_count_for_group")
+                                  rem_uin = pf_data.get("remain_at_all_count_for_uin")
+                                  grp_exhausted = (
+                                      isinstance(rem_grp, (int, float))
+                                      and not isinstance(rem_grp, bool)
+                                      and rem_grp <= 0
+                                  )
+                                  uin_exhausted = (
+                                      isinstance(rem_uin, (int, float))
+                                      and not isinstance(rem_uin, bool)
+                                      and rem_uin <= 0
+                                  )
+                                  if can_all is False or grp_exhausted or uin_exhausted:
+                                      use_at_all = False
+                                      preflight_downgraded = True
+
+              # Layer 2: Send group message + deterministic reactive fallback.
+              def _send_group(inc_all: bool, uids: List[str]) -> Tuple[int, bytes, Optional[str]]:
+                  seg_payload = {
+                      "group_id": int_id,
+                      "message": _build_onebot_segments(
+                          body_text, include_at_all=inc_all, mention_uids=uids
+                      ),
+                      "auto_escape": False,
+                  }
+                  return _post_http_raw(
+                      f"{base_url}/send_group_msg",
+                      headers,
+                      json.dumps(seg_payload, ensure_ascii=False).encode("utf-8"),
+                      timeout,
+                  )
+
+              code, resp_body, exc_name = _send_group(use_at_all, use_uids)
+              if exc_name is not None:
+                  # Never fallback-retry on network/timeout errors.
+                  return label, False, _scrub_secrets(exc_name, secrets_to_scrub)
+
+              ok, rc, no_retry, detail = _check_onebot_response(code, resp_body)
+              if ok:
+                  out_detail = (
+                      "sent_fallback_preflight_no_at_all" if preflight_downgraded else detail
+                  )
+                  return label, True, out_detail
+
+              if no_retry or not fallback_without_mention or not (200 <= code < 300):
+                  return label, False, _scrub_secrets(detail, secrets_to_scrub)
+
+              orig_rc = rc
+              if use_at_all:
+                  fb_code, fb_body, fb_exc = _send_group(False, use_uids)
+                  if fb_exc is None:
+                      fb_ok, _fb_rc, fb_no_retry, fb_detail = _check_onebot_response(
+                          fb_code, fb_body
+                      )
+                      if fb_ok:
+                          return label, True, f"sent_fallback_no_at_all(orig_retcode={orig_rc})"
+                      if (
+                          not fb_no_retry
+                          and (200 <= fb_code < 300)
+                          and use_uids
+                      ):
+                          pt_code, pt_body, pt_exc = _send_group(False, [])
+                          if pt_exc is None:
+                              pt_ok, _pt_rc, _pt_nr, _pt_det = _check_onebot_response(
+                                  pt_code, pt_body
+                              )
+                              if pt_ok:
+                                  return (
+                                      label,
+                                      True,
+                                      f"sent_fallback_plain_text(orig_retcode={orig_rc})",
+                                  )
+                      detail = fb_detail
+              elif use_uids:
+                  pt_code, pt_body, pt_exc = _send_group(False, [])
+                  if pt_exc is None:
+                      pt_ok, _pt_rc, _pt_nr, pt_det = _check_onebot_response(pt_code, pt_body)
+                      if pt_ok:
+                          return label, True, f"sent_fallback_plain_text(orig_retcode={orig_rc})"
+                      detail = pt_det
+
+              return label, False, _scrub_secrets(detail, secrets_to_scrub)
+
+
+          def _send_astrbot_openapi(
+              target: Dict[str, Any],
+              event: Dict[str, Any],
+              now_iso: str,
+              *,
+              label: str,
+              endpoint_url: str,
+              token: str,
+              body_text: str,
+              secrets_to_scrub: List[str],
+              timeout: int,
+          ) -> Tuple[str, bool, str]:
+              target_umo = str(
+                  target.get("target_id") or target.get("target_umo") or ""
+              ).strip()
+              if not target_umo:
+                  return label, False, "missing_target_umo"
+              if not token:
+                  return label, False, "missing_api_key"
+
+              base = endpoint_url.rstrip("/")
+              if base.endswith("/api/v1/im/messages"):
+                  url = base
+              elif base.endswith("/api/v1"):
+                  url = f"{base}/im/messages"
+              else:
+                  url = f"{base}/api/v1/im/messages"
+
+              text = body_text
+              raw_tt = str(target.get("target_type") or "").strip().lower()
+              if raw_tt in ("group", "private"):
+                  target_type = raw_tt
+              else:
+                  umo_parts = target_umo.split(":", 2)
+                  msg_t = umo_parts[1].strip().lower() if len(umo_parts) >= 2 else ""
+                  target_type = "private" if ("friend" in msg_t or "private" in msg_t) else "group"
+              suppress = bool(target.get("suppress_mentions", False))
+              fallback_without_mention = bool(target.get("fallback_without_mention", True))
+              mentions_applied = False
+              if target_type == "group" and not suppress:
+                  mention_all = bool(target.get("mention_all", False))
+                  mention_users = _normalize_mention_users(target.get("mention_users"))
+                  plat = str(target.get("platform_type") or "").strip().lower()
+                  if not plat and ":" in target_umo:
+                      plat = target_umo.split(":", 1)[0].strip().lower()
+                  prefix_parts: List[str] = []
+                  if "discord" in plat:
+                      if mention_all:
+                          prefix_parts.append("@everyone")
+                      dc_users, dc_roles = _parse_discord_mentions(mention_users)
+                      prefix_parts.extend(f"<@{uid}>" for uid in dc_users)
+                      prefix_parts.extend(f"<@&{rid}>" for rid in dc_roles)
+                      for raw_u in mention_users:
+                          cleaned_u = str(raw_u or "").strip()
+                          if not cleaned_u:
+                              continue
+                          low_u = cleaned_u.lower()
+                          if low_u.startswith(("role:", "user:", "<@")) or _DIGITS_RE.match(
+                              cleaned_u.lstrip("@")
+                          ):
+                              continue
+                          tok_u = f"@{cleaned_u.lstrip('@')}"
+                          if tok_u not in prefix_parts:
+                              prefix_parts.append(tok_u)
+                  elif "slack" in plat:
+                      if mention_all:
+                          prefix_parts.append("<!channel>")
+                      for u in mention_users:
+                          cleaned_u = str(u or "").strip()
+                          if not cleaned_u:
+                              continue
+                          tok_u = (
+                              cleaned_u
+                              if (cleaned_u.startswith("<@") and cleaned_u.endswith(">"))
+                              else f"<@{cleaned_u.lstrip('@')}>"
+                          )
+                          if tok_u not in prefix_parts:
+                              prefix_parts.append(tok_u)
+                  elif plat == "tg" or "telegram" in plat or plat.startswith(("tg_", "tg-")):
+                      for u in mention_users:
+                          uname = u.lstrip("@").strip()
+                          if uname and not _DIGITS_RE.match(uname) and _TG_USERNAME_RE.match(uname):
+                              tok_u = f"@{uname}"
+                              if tok_u not in prefix_parts:
+                                  prefix_parts.append(tok_u)
+                  if prefix_parts:
+                      mentions_applied = True
+                      text = (" ".join(prefix_parts) + " " + body_text).strip()
+
+              headers = {
+                  "Content-Type": "application/json; charset=utf-8",
+                  "X-API-Key": token,
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "astrbot-deadman-cloud-watchdog/1.0",
+              }
+
+              def _post_plain(msg_text: str) -> Tuple[bool, int, str]:
+                  payload = {
+                      "umo": target_umo,
+                      "unified_msg_origin": target_umo,
+                      "message": [{"type": "plain", "text": msg_text}],
+                  }
+                  c, rb, ex = _post_http_raw(
+                      url,
+                      headers,
+                      json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                      timeout,
+                  )
+                  if ex is not None:
+                      return False, 0, _scrub_secrets(ex, secrets_to_scrub)
+                  if not (200 <= c < 300):
+                      return False, c, _scrub_secrets(f"HTTP {c}", secrets_to_scrub)
+                  if rb:
+                      try:
+                          parsed = json.loads(rb.decode("utf-8", errors="replace"))
+                      except ValueError:
+                          parsed = None
+                      if (
+                          isinstance(parsed, dict)
+                          and str(parsed.get("status") or "").strip().lower() == "error"
+                      ):
+                          msg = str(
+                              parsed.get("message") or parsed.get("detail") or "unknown"
+                          ).strip()[:160]
+                          return (
+                              False,
+                              c,
+                              _scrub_secrets(f"astrbot_api_error: {msg}", secrets_to_scrub),
+                          )
+                  return True, c, f"HTTP {c}"
+
+              ok, code, detail = _post_plain(text)
+              if ok:
+                  return label, True, detail
+
+              # One-time fallback without mentions on HTTP 400 (never on 401/403 or timeout).
+              if code == 400 and mentions_applied and fallback_without_mention:
+                  fb_ok, fb_code, fb_detail = _post_plain(body_text)
+                  if fb_ok:
+                      return label, True, f"HTTP {fb_code} (fallback_no_mention)"
+                  return label, False, fb_detail
+
+              return label, False, detail
+
+
+          def _send_im_target(
+              target: Dict[str, Any], event: Dict[str, Any], now_iso: str
+          ) -> Tuple[str, bool, str]:
+              engine = str(target.get("engine") or "astrbot_openapi").strip().lower()
+              name = str(
+                  target.get("label") or target.get("name") or target.get("id") or engine
+              ).strip() or engine
+              label = f"im:{engine}:{name}"
+              if target.get("enabled") is False:
+                  return label, False, "disabled"
+
+              raw_endpoint = str(
+                  target.get("endpoint_url")
+                  or target.get("api_url")
+                  or target.get("url")
+                  or ""
+              ).strip()
+              clean_endpoint, query_token = _strip_access_token_query(raw_endpoint)
+              token = str(
+                  target.get("token")
+                  or target.get("api_key")
+                  or target.get("access_token")
+                  or target.get("secret")
+                  or query_token
+                  or ""
+              ).strip()
+
+              for sec_val in (token, query_token, raw_endpoint, clean_endpoint):
+                  _emit_github_mask(sec_val)
+              secrets_to_scrub = [token, query_token, raw_endpoint, clean_endpoint]
+
+              if not is_cloud_syncable_url(clean_endpoint, require_https=True):
+                  return label, False, "insecure_or_non_public_url"
+
+              timeout = max(5, min(60, int(target.get("timeout_seconds") or 20)))
+              custom_msg = str(target.get("custom_message") or "").strip()
+              if custom_msg:
+                  body_text = render_post_release_template(
+                      custom_msg, _extract_template_vars(event, now_iso)
+                  )
+              else:
+                  title = str(event.get("title") or "")
+                  body = str(event.get("body") or "")
+                  body_text = f"{title}\n\n{body}" if title else body
+
+              if engine == "onebot_v11":
+                  return _send_onebot_v11(
+                      target,
+                      event,
+                      now_iso,
+                      label=label,
+                      endpoint_url=clean_endpoint,
+                      token=token,
+                      body_text=body_text,
+                      secrets_to_scrub=secrets_to_scrub,
+                      timeout=timeout,
+                  )
+              if engine == "astrbot_openapi":
+                  return _send_astrbot_openapi(
+                      target,
+                      event,
+                      now_iso,
+                      label=label,
+                      endpoint_url=clean_endpoint,
+                      token=token,
+                      body_text=body_text,
+                      secrets_to_scrub=secrets_to_scrub,
+                      timeout=timeout,
+                  )
+              return label, False, f"unsupported_engine:{engine}"
 
 
           def _send_email(cfg: Dict[str, Any], event: Dict[str, Any]) -> Tuple[str, bool, str]:
@@ -522,6 +1659,7 @@ jobs:
               port = int(cfg.get("smtp_port") or 465)
               username = str(cfg.get("username") or "").strip()
               password = str(cfg.get("password") or "")
+              _emit_github_mask(password)
               from_addr = str(cfg.get("from_addr") or username).strip()
               raw_to = cfg.get("to_addrs") or []
               if isinstance(raw_to, str):
@@ -569,16 +1707,18 @@ jobs:
                           client.sendmail(from_addr, to_addrs, msg.as_string())
                   return label, True, "sent"
               except Exception as exc:
-                  return label, False, type(exc).__name__
+                  return label, False, _scrub_secrets(type(exc).__name__, [password])
 
 
           def dispatch_notifications(
               raw_json: str, event: Dict[str, Any], now_iso: str
           ) -> List[Tuple[str, bool, str]]:
-              webhooks, emails = parse_notify_bundle(raw_json)
+              webhooks, emails, im_targets, _meta = parse_notify_bundle_full(raw_json)
               results: List[Tuple[str, bool, str]] = []
               for wh in webhooks:
                   results.append(_send_webhook(wh, event, now_iso))
+              for im in im_targets:
+                  results.append(_send_im_target(im, event, now_iso))
               for em in emails:
                   results.append(_send_email(em, event))
               return results
@@ -591,7 +1731,7 @@ jobs:
                   text = path.read_text(encoding="utf-8", errors="replace").strip()
               except OSError:
                   return ""
-              if len(text) > max_chars:
+              if max_chars > 0 and len(text) > max_chars:
                   return text[:max_chars].rstrip() + "..."
               return text
 
@@ -722,7 +1862,30 @@ jobs:
               repo_url: str,
               triggered_utc: str,
               excerpt: str,
+              *,
+              bot_name: str = "",
+              release_tag: str = "",
+              restore_guide_name: str = "",
           ) -> Dict[str, Any]:
+              tag = (
+                  release_tag or os.environ.get("RELEASE_TAG", "") or "latest-backup"
+              ).strip() or "latest-backup"
+              guide_name = (restore_guide_name or "RESTORE-GUIDE.md").strip() or "RESTORE-GUIDE.md"
+              base_repo_url = repo_url.rstrip("/") if repo_url else ""
+              release_url = f"{base_repo_url}/releases/tag/{tag}" if base_repo_url else ""
+              restore_guide_url = (
+                  f"{base_repo_url}/releases/download/{tag}/{guide_name}"
+                  if base_repo_url
+                  else ""
+              )
+              resolved_bot_name = (
+                  (bot_name or os.environ.get("BOT_NAME", "")).strip()
+                  or (repo.split("/")[-1] if repo else "AstrBot")
+              )
+              raw_note = str(excerpt or "").strip()
+              body_excerpt = (
+                  raw_note[:1200].rstrip() + "..." if len(raw_note) > 1200 else raw_note
+              )
               if lang == "en":
                   title = f"[Deadman Released] Continuity repository is now public: {repo}"
                   body = (
@@ -730,8 +1893,8 @@ jobs:
                       f"Public URL: {repo_url}\n"
                       f"Released at (UTC): {triggered_utc}\n"
                   )
-                  if excerpt:
-                      body += f"\n--- MESSAGE.md ---\n{excerpt}"
+                  if body_excerpt:
+                      body += f"\n--- MESSAGE.md ---\n{body_excerpt}"
               else:
                   title = f"[死手已释放] 延续仓库已公开: {repo}"
                   body = (
@@ -739,8 +1902,8 @@ jobs:
                       f"公开访问地址: {repo_url}\n"
                       f"释放时间 (UTC): {triggered_utc}\n"
                   )
-                  if excerpt:
-                      body += f"\n--- MESSAGE.md 节选 ---\n{excerpt}"
+                  if body_excerpt:
+                      body += f"\n--- MESSAGE.md 节选 ---\n{body_excerpt}"
               return {
                   "kind": "triggered_public",
                   "title": title,
@@ -751,7 +1914,13 @@ jobs:
                   "remaining_hours": 0.0,
                   "extra": {
                       "triggered_public_utc": triggered_utc,
-                      "message_excerpt": excerpt,
+                      "message_excerpt": body_excerpt,
+                      "released_at": triggered_utc,
+                      "repo_url": repo_url,
+                      "release_url": release_url,
+                      "restore_guide_url": restore_guide_url,
+                      "sealed_note": raw_note,
+                      "bot_name": resolved_bot_name,
                   },
               }
 
@@ -1040,22 +2209,35 @@ jobs:
                       else:
                           notes.append("cloud_warning_due_but_notify_secret_empty")
 
-                  # Feature 4b: Idempotent Post-Release Trusted-Contact Notification.
+                  # Feature 4b: Cycle-Aware Idempotent Post-Release Notification.
                   repo_is_public_released = triggered_now or (
                       bool(triggered_utc) and repo_private is False
                   )
+                  effective_trigger_utc = str(triggered_utc or now_iso)
+                  already_sent = bool(cs.get("post_release_sent_utc")) and (
+                      cs.get("post_release_sent_for_trigger_utc")
+                      in (None, effective_trigger_utc)
+                  )
                   if (
                       repo_is_public_released
-                      and not cs.get("post_release_sent_utc")
+                      and not already_sent
                       and post_release_json
                   ):
-                      excerpt = read_message_excerpt(message_md_path)
+                      excerpt = read_message_excerpt(message_md_path, max_chars=0)
+                      _whs, _ems, _ims, bundle_meta = parse_notify_bundle_full(
+                          post_release_json
+                      )
                       pr_event = build_post_release_event(
                           lang,
                           repo,
                           repo_url,
-                          str(triggered_utc or now_iso),
+                          effective_trigger_utc,
                           excerpt,
+                          bot_name=str(bundle_meta.get("bot_name") or ""),
+                          release_tag=str(bundle_meta.get("release_tag") or ""),
+                          restore_guide_name=str(
+                              bundle_meta.get("restore_guide_name") or ""
+                          ),
                       )
                       results = dispatch_notifications(post_release_json, pr_event, now_iso)
                       for lbl, ok, detail in results:
@@ -1064,9 +2246,12 @@ jobs:
                           )
                       if any(ok for _, ok, _ in results):
                           cs["post_release_sent_utc"] = now_iso
+                          cs["post_release_sent_for_trigger_utc"] = effective_trigger_utc
                           cs["last_check_utc"] = now_iso
                           cloud_state_changed = True
                           notes.append("post_release_notified")
+                  elif repo_is_public_released and already_sent:
+                      notes.append("post_release_already_sent_for_cycle")
 
                   # Feature 1: 45-Day Anti-Disable Watchdog Ping (NEVER modifies heartbeat.json!).
                   if not trigger_locked:

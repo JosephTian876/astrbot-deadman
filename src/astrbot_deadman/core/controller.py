@@ -66,6 +66,7 @@ from astrbot_deadman.core.models import (
     ActivitySignal,
     AuditReport,
     ChannelResult,
+    CloudState,
     HeartbeatState,
     LocalRuntimeState,
     NotifyEvent,
@@ -88,6 +89,7 @@ from astrbot_deadman.core.state import StateStore
 logger = logging.getLogger(__name__)
 
 UNLOCK_CONFIRM_PHRASE: str = "UNLOCK-POST-TRIGGER"
+_CLOUD_POST_RELEASE_TRIGGER_FIELD: str = "post_release_sent_for_trigger_utc"
 STANDALONE_DECRYPT_FILENAME: str = "standalone_decrypt.py"
 _ENCRYPTED_ARTIFACT_RE = re.compile(r"\.enc(?:\.part\d+)?$", re.IGNORECASE)
 _EXCLUDED_DECRYPTOR_NAMES: frozenset[str] = frozenset(
@@ -579,6 +581,34 @@ class DeadmanController:
         repo = self.cfg.github.repo.strip()
         return f"https://github.com/{repo}" if repo else ""
 
+    def _release_url(self) -> str:
+        repo_url = self._repo_url()
+        if not repo_url:
+            return ""
+        tag = (self.cfg.github.release_tag or "latest-backup").strip() or "latest-backup"
+        return f"{repo_url}/releases/tag/{tag}"
+
+    def _restore_guide_url(self) -> str:
+        repo_url = self._repo_url()
+        if not repo_url:
+            return ""
+        tag = (self.cfg.github.release_tag or "latest-backup").strip() or "latest-backup"
+        guide_name = (self.cfg.archive.restore_guide_name or "RESTORE-GUIDE.md").strip()
+        guide_name = guide_name or "RESTORE-GUIDE.md"
+        return f"{repo_url}/releases/download/{tag}/{guide_name}"
+
+    def _read_local_sealed_note(self, max_chars: int = 800) -> str:
+        msg_path = self.cfg.resolve_path(self.cfg.state_dir) / "MESSAGE.md"
+        if not msg_path.is_file():
+            return ""
+        try:
+            text = msg_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError:
+            return ""
+        if max_chars > 0 and len(text) > max_chars:
+            return text[:max_chars].rstrip() + "..."
+        return text
+
     def _local_actor(self, suffix: str = "controller") -> str:
         return f"local:{self._hostname}:{suffix}"
 
@@ -944,20 +974,37 @@ class DeadmanController:
 
     def _build_post_release_event(self, released_iso: str) -> NotifyEvent:
         brand = self.cfg.profile.brand_name
+        bot_name = (
+            self.cfg.profile.bot_name.strip()
+            or self.cfg.profile.brand_name.strip()
+            or "AstrBot"
+        )
         repo = self.cfg.github.repo
         repo_url = self._repo_url()
+        release_url = self._release_url()
+        restore_guide_url = self._restore_guide_url()
+        sealed_note_raw = self._read_local_sealed_note(max_chars=0)
+        body_note = (
+            sealed_note_raw[:800].rstrip() + "…"
+            if len(sealed_note_raw) > 800
+            else sealed_note_raw
+        )
         if self._lang() == "en":
             title = f"[{brand}] Continuity archive released"
             body = (
                 f"The continuity repository ({repo}) was switched to public at {released_iso}. "
                 f"Access URL: {repo_url or repo}"
             )
+            if body_note:
+                body += f"\n\n--- MESSAGE.md ---\n{body_note}"
         else:
             title = f"[{brand}] 延续归档仓库已公开释放"
             body = (
                 f"延续仓库（{repo}）已于 {released_iso} 转为公开。"
                 f"访问地址：{repo_url or repo}"
             )
+            if body_note:
+                body += f"\n\n--- MESSAGE.md 节选 ---\n{body_note}"
         return NotifyEvent(
             kind="triggered_public",
             title=title,
@@ -965,7 +1012,15 @@ class DeadmanController:
             severity="critical",
             repo=repo,
             repo_url=repo_url,
-            extra={"triggered_public_utc": released_iso},
+            extra={
+                "triggered_public_utc": released_iso,
+                "released_at": released_iso,
+                "repo_url": repo_url,
+                "release_url": release_url,
+                "restore_guide_url": restore_guide_url,
+                "sealed_note": sealed_note_raw,
+                "bot_name": bot_name,
+            },
         )
 
     def _build_backup_failed_event(self, stage: str, reason: str) -> NotifyEvent:
@@ -1087,6 +1142,158 @@ class DeadmanController:
         except Exception as exc:
             logger.warning("Failed pushing remote heartbeat: %s", exc)
             return SyncResult(ok=False, action="push_heartbeat", detail=str(exc))
+
+    def _fetch_cloud_state_safe(
+        self,
+    ) -> Tuple[Optional[CloudState], Optional[PatExpiryInfo], Optional[str]]:
+        if not self._has_github_remote():
+            return (None, None, None)
+        assert self.github_sync is not None
+        fetch_fn = getattr(self.github_sync, "fetch_cloud_state", None)
+        if not callable(fetch_fn):
+            return (None, getattr(self.github_sync, "last_pat_expiry", None), None)
+        try:
+            cs, _sha = fetch_fn()
+            return (cs, getattr(self.github_sync, "last_pat_expiry", None), None)
+        except Exception as exc:
+            logger.warning("Failed fetching remote cloud state: %s", exc)
+            return (None, getattr(self.github_sync, "last_pat_expiry", None), str(exc))
+
+    def _push_cloud_state_safe(
+        self,
+        cs: CloudState,
+        *,
+        commit_message: Optional[str] = None,
+        max_conflict_retries: int = 3,
+    ) -> Optional[SyncResult]:
+        if not self._has_github_remote():
+            return None
+        assert self.github_sync is not None
+        push_fn = getattr(self.github_sync, "push_cloud_state", None)
+        if not callable(push_fn):
+            return None
+        try:
+            try:
+                return push_fn(
+                    cs,
+                    commit_message=commit_message,
+                    max_conflict_retries=max_conflict_retries,
+                )
+            except TypeError:
+                return push_fn(cs, commit_message=commit_message)
+        except Exception as exc:
+            logger.warning("Failed pushing remote cloud state: %s", exc)
+            return SyncResult(ok=False, action="push_cloud_state", detail=str(exc))
+
+    @staticmethod
+    def _is_channel_enabled(channel: Any) -> bool:
+        try:
+            return bool(getattr(channel, "enabled", True))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_channel_cloud_syncable(channel: Any) -> bool:
+        try:
+            return bool(getattr(channel, "is_cloud_syncable", True))
+        except Exception:
+            return True
+
+    def _dispatch_post_release_with_cloud_dedup(
+        self,
+        released_iso: str,
+    ) -> Tuple[NotifyEvent, List[ChannelResult], bool, List[ChannelResult]]:
+        """Dispatch post-release notices with Local <-> Cloud zero-double-send deduplication."""
+        release_event = self._build_post_release_event(released_iso)
+        pat_alert_sent = False
+        pat_notifications: List[ChannelResult] = []
+
+        remote_cs, cs_pat, _cs_err = self._fetch_cloud_state_safe()
+        if cs_pat is not None:
+            p_sent, p_res = self._process_pat_expiry(cs_pat)
+            pat_alert_sent = pat_alert_sent or p_sent
+            pat_notifications.extend(p_res)
+
+        cloud_already_sent = bool(
+            remote_cs is not None
+            and remote_cs.post_release_sent_utc
+            and getattr(remote_cs, _CLOUD_POST_RELEASE_TRIGGER_FIELD, None)
+            in (None, released_iso)
+        )
+
+        has_channel_list = hasattr(self.notifier, "post_release_channels")
+        raw_channels = (
+            list(getattr(self.notifier, "post_release_channels", ()) or ())
+            if has_channel_list
+            else []
+        )
+        enabled_channels = [ch for ch in raw_channels if self._is_channel_enabled(ch)]
+        local_only_channels = [
+            ch for ch in enabled_channels if not self._is_channel_cloud_syncable(ch)
+        ]
+        cloud_syncable_channels = [
+            ch for ch in enabled_channels if self._is_channel_cloud_syncable(ch)
+        ]
+
+        if cloud_already_sent:
+            if local_only_channels:
+                post_release_results = self.notifier.send_post_release_notices(
+                    event=release_event,
+                    channels=local_only_channels,
+                )
+            else:
+                post_release_results = []
+            return (release_event, post_release_results, pat_alert_sent, pat_notifications)
+
+        post_release_results = self.notifier.send_post_release_notices(event=release_event)
+
+        if has_channel_list:
+            if not cloud_syncable_channels:
+                should_mark_cloud_sent = True
+            elif len(post_release_results) == len(enabled_channels):
+                should_mark_cloud_sent = any(
+                    res.ok
+                    for ch, res in zip(enabled_channels, post_release_results, strict=True)
+                    if self._is_channel_cloud_syncable(ch)
+                )
+            else:
+                cloud_names = {str(getattr(ch, "name", "")) for ch in cloud_syncable_channels}
+                should_mark_cloud_sent = any(
+                    res.ok for res in post_release_results if res.channel in cloud_names
+                )
+        else:
+            should_mark_cloud_sent = (not post_release_results) or any(
+                res.ok for res in post_release_results
+            )
+
+        if should_mark_cloud_sent and self._has_github_remote():
+            cs_to_push = (
+                CloudState.from_dict(remote_cs.to_dict())
+                if remote_cs is not None
+                else CloudState()
+            )
+            cs_to_push.post_release_sent_utc = released_iso
+            setattr(cs_to_push, _CLOUD_POST_RELEASE_TRIGGER_FIELD, released_iso)
+            cs_to_push.last_check_utc = released_iso
+            cs_push_res = self._push_cloud_state_safe(
+                cs_to_push,
+                commit_message="chore(deadman): update cloud watchdog state [skip ci]",
+                max_conflict_retries=3,
+            )
+            if cs_push_res is not None:
+                p_sent, p_res = self._process_pat_expiry(
+                    cs_push_res.pat_expiry
+                    or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                pat_alert_sent = pat_alert_sent or p_sent
+                pat_notifications.extend(p_res)
+                if not cs_push_res.ok:
+                    logger.warning(
+                        "Failed persisting post_release_sent_utc to remote cloud_state.json: %s",
+                        cs_push_res.detail,
+                    )
+
+        return (release_event, post_release_results, pat_alert_sent, pat_notifications)
 
     # -----------------------------------------------------------------------
     # Public 4-Stage State Machine
@@ -2098,9 +2305,15 @@ class DeadmanController:
         with self._state_lock:
             state = self.state_store.load()
 
-        # Dispatch post-release notices to trusted contacts and owner channels.
-        release_event = self._build_post_release_event(released_iso)
-        post_release_results = self.notifier.send_post_release_notices(event=release_event)
+        # Dispatch post-release notices to trusted contacts (with cloud dedup) and owner channels.
+        (
+            release_event,
+            post_release_results,
+            cs_pat_sent,
+            cs_pat_results,
+        ) = self._dispatch_post_release_with_cloud_dedup(released_iso)
+        pat_alert_sent = pat_alert_sent or cs_pat_sent
+        notifications.extend(cs_pat_results)
         owner_release_results = self.notifier.dispatch(release_event)
         notifications.extend(owner_release_results)
 
@@ -3071,6 +3284,35 @@ class DeadmanController:
                         state.last_cloud_sync_utc = now_iso
                         self.state_store.save(state)
                     pushed = True
+
+            # Reset remote cloud_state post-release sent markers so future re-armed
+            # cycles are never permanently silenced.
+            remote_cs, cs_pat, _cs_err = self._fetch_cloud_state_safe()
+            if cs_pat is not None:
+                self._process_pat_expiry(cs_pat)
+            cs_reset = (
+                CloudState.from_dict(remote_cs.to_dict())
+                if remote_cs is not None
+                else CloudState()
+            )
+            cs_reset.post_release_sent_utc = None
+            setattr(cs_reset, _CLOUD_POST_RELEASE_TRIGGER_FIELD, None)
+            cs_reset.last_check_utc = now_iso
+            cs_push_res = self._push_cloud_state_safe(
+                cs_reset,
+                commit_message="chore(deadman): update cloud watchdog state [skip ci]",
+                max_conflict_retries=3,
+            )
+            if cs_push_res is not None:
+                self._process_pat_expiry(
+                    cs_push_res.pat_expiry
+                    or getattr(self.github_sync, "last_pat_expiry", None),
+                )
+                if not cs_push_res.ok:
+                    logger.warning(
+                        "Failed clearing post_release_sent_utc in remote cloud_state.json: %s",
+                        cs_push_res.detail,
+                    )
 
         return ControlResult(
             ok=True,

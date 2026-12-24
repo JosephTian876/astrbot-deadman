@@ -26,7 +26,7 @@ import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from astrbot_deadman.adapters.base import (
     DiskSpaceError,
@@ -82,6 +82,8 @@ DEFAULT_EXCLUDED_FILE_GLOBS: Tuple[str, ...] = (
     "*id_ed25519*",
     "*.dpapi",
     "*.sec",
+    ".master_key",
+    "local_state.json",
     "*-wal",
     "*-shm",
     "*-journal",
@@ -298,11 +300,60 @@ class _IgnoreRule:
         return bool(self.regex.match(clean))
 
 
-class _IgnoreMatcher:
-    """Evaluates mandatory safety exclusions, ``.deadmanignore``, and ``exclude_globs``."""
+def _relative_posix_if_nested(candidate: Path, source_root: Path) -> Optional[str]:
+    """Return relative POSIX path if ``candidate`` is strictly nested inside ``source_root``."""
+    try:
+        resolved_cand = candidate.expanduser().resolve()
+        resolved_root = source_root.resolve()
+    except OSError:
+        return None
+    root_parts = resolved_root.parts
+    cand_parts = resolved_cand.parts
+    if len(cand_parts) <= len(root_parts):
+        return None
+    if os.name == "nt":
+        if tuple(p.lower() for p in cand_parts[: len(root_parts)]) != tuple(
+            p.lower() for p in root_parts
+        ):
+            return None
+    elif cand_parts[: len(root_parts)] != root_parts:
+        return None
+    rel_posix = "/".join(cand_parts[len(root_parts) :]).strip("/")
+    return rel_posix or None
 
-    def __init__(self, rules: Sequence[_IgnoreRule]) -> None:
+
+def _matches_excluded_rel_path(rel_posix: str, excluded_rels: Sequence[str]) -> bool:
+    """Return True if ``rel_posix`` equals or sits beneath any runtime-excluded relative path."""
+    clean = rel_posix.strip("/")
+    if not clean or not excluded_rels:
+        return False
+    if os.name == "nt":
+        clean_cmp = clean.lower()
+        for exc in excluded_rels:
+            exc_cmp = exc.strip("/").lower()
+            if exc_cmp and (clean_cmp == exc_cmp or clean_cmp.startswith(f"{exc_cmp}/")):
+                return True
+        return False
+    for exc in excluded_rels:
+        exc_clean = exc.strip("/")
+        if exc_clean and (clean == exc_clean or clean.startswith(f"{exc_clean}/")):
+            return True
+    return False
+
+
+class _IgnoreMatcher:
+    """Evaluates mandatory safety exclusions, runtime self-exclusions, and user ignores."""
+
+    def __init__(
+        self,
+        rules: Sequence[_IgnoreRule],
+        *,
+        runtime_excluded_rels: Sequence[str] = (),
+    ) -> None:
         self._rules: Tuple[_IgnoreRule, ...] = tuple(rules)
+        self._runtime_excluded_rels: Tuple[str, ...] = tuple(
+            r.strip("/") for r in runtime_excluded_rels if r and r.strip("/")
+        )
 
     @classmethod
     def from_source(
@@ -311,6 +362,7 @@ class _IgnoreMatcher:
         *,
         exclude_globs: Sequence[str] = (),
         respect_deadmanignore: bool = True,
+        runtime_excluded_rels: Sequence[str] = (),
     ) -> Tuple[_IgnoreMatcher, bool]:
         rules: List[_IgnoreRule] = []
         ignore_file = source_root / ".deadmanignore"
@@ -334,12 +386,14 @@ class _IgnoreMatcher:
             if parsed is not None:
                 rules.append(parsed)
 
-        return cls(rules), found_ignore_file
+        return cls(rules, runtime_excluded_rels=runtime_excluded_rels), found_ignore_file
 
     def is_excluded(self, rel_posix: str, is_dir: bool = False) -> Tuple[bool, str]:
-        """Return ``(excluded, reason)``. Safety exclusions ALWAYS override user negations."""
+        """Return ``(excluded, reason)``. Safety and runtime exclusions ALWAYS win."""
         if is_default_safety_excluded(rel_posix, is_dir=is_dir):
             return True, "safety_default"
+        if _matches_excluded_rel_path(rel_posix, self._runtime_excluded_rels):
+            return True, "deadman_runtime"
 
         excluded = False
         for rule in self._rules:
@@ -1263,13 +1317,82 @@ class FolderAdapter(ArchiveAdapter):
         *,
         secret_store: Optional[SecretStore] = None,
         cipher: Optional[ArchiveCipher] = None,
+        config_path: Optional[Union[str, Path]] = None,
+        extra_excluded_paths: Sequence[Union[str, Path]] = (),
     ) -> None:
         self._secret_store = secret_store
         self._cipher = cipher
+        self._config_path: Optional[Path] = (
+            Path(config_path).expanduser().resolve() if config_path is not None else None
+        )
+        self._extra_excluded_paths: Tuple[Path, ...] = tuple(
+            Path(p).expanduser().resolve()
+            for p in extra_excluded_paths
+            if p is not None and str(p).strip()
+        )
 
     @property
     def adapter_id(self) -> str:
         return "folder"
+
+    def _collect_runtime_excluded_rels(
+        self,
+        cfg: DeadmanConfig,
+        source_root: Path,
+        *,
+        extra_paths: Sequence[Union[str, Path]] = (),
+    ) -> List[str]:
+        """Resolve deadman runtime paths nested strictly inside ``source_root``."""
+        candidates: List[Path] = []
+        if self._config_path is not None:
+            candidates.append(self._config_path)
+        cfg_path_attr = getattr(cfg, "config_path", None)
+        if cfg_path_attr is not None and str(cfg_path_attr).strip():
+            candidates.append(Path(cfg_path_attr))
+
+        for raw_cfg_path in (
+            cfg.state_dir,
+            cfg.state_file,
+            cfg.log_file,
+            cfg.secrets_dir,
+            cfg.archive.output_dir,
+        ):
+            text = str(raw_cfg_path or "").strip()
+            if text:
+                candidates.append(cfg.resolve_path(text))
+
+        candidates.extend(self._extra_excluded_paths)
+        for extra in extra_paths:
+            if extra is not None and str(extra).strip():
+                candidates.append(Path(extra))
+
+        rels: List[str] = []
+        seen: Set[str] = set()
+        for cand in candidates:
+            rel = _relative_posix_if_nested(cand, source_root)
+            if not rel:
+                continue
+            key = rel.lower() if os.name == "nt" else rel
+            if key not in seen:
+                seen.add(key)
+                rels.append(rel)
+        return rels
+
+    def _resolve_runtime_excluded_rels_safe(
+        self,
+        cfg: DeadmanConfig,
+        *,
+        extra_paths: Sequence[Union[str, Path]] = (),
+    ) -> List[str]:
+        """Best-effort runtime exclusion lookup for audit (tolerates unset/missing source_dir)."""
+        raw = str(cfg.archive.folder.source_dir or "").strip()
+        if not raw:
+            return []
+        try:
+            source_root = cfg.resolve_path(raw)
+        except OSError:
+            return []
+        return self._collect_runtime_excluded_rels(cfg, source_root, extra_paths=extra_paths)
 
     @staticmethod
     def _resolve_source_dir(cfg: DeadmanConfig) -> Path:
@@ -1296,13 +1419,19 @@ class FolderAdapter(ArchiveAdapter):
     def _plan_files(
         self,
         cfg: DeadmanConfig,
+        *,
+        extra_paths: Sequence[Union[str, Path]] = (),
     ) -> Tuple[Path, List[_PlannedFile], List[str], Dict[str, Any]]:
         source_root = self._resolve_source_dir(cfg)
         folder_cfg = cfg.archive.folder
+        runtime_excluded_rels = self._collect_runtime_excluded_rels(
+            cfg, source_root, extra_paths=extra_paths
+        )
         matcher, ignore_found = _IgnoreMatcher.from_source(
             source_root,
             exclude_globs=folder_cfg.exclude_globs,
             respect_deadmanignore=folder_cfg.respect_deadmanignore,
+            runtime_excluded_rels=runtime_excluded_rels,
         )
 
         planned: List[_PlannedFile] = []
@@ -1414,6 +1543,7 @@ class FolderAdapter(ArchiveAdapter):
             "excluded_count": excluded_count,
             "sqlite_count": sqlite_count,
             "blocked_symlinks": blocked_symlinks,
+            "runtime_excluded_paths": runtime_excluded_rels,
             "pii_mode": folder_cfg.pii_mode,
             "respect_deadmanignore": folder_cfg.respect_deadmanignore,
             "deadmanignore_found": ignore_found,
@@ -1497,11 +1627,17 @@ class FolderAdapter(ArchiveAdapter):
         encrypted: bool,
         archive_sha256: str,
         integrity_errors: Optional[List[str]] = None,
+        runtime_excluded_rels: Optional[Sequence[str]] = None,
     ) -> AuditReport:
         """Run independent zero-leak audit gates against a plaintext ZIP archive."""
         pii_mode = str(cfg.archive.folder.pii_mode or "scan_only")
         custom_denylist = list(cfg.archive.custom_denylist or [])
         enforce_os_paths = pii_mode == "scrub_and_audit"
+        effective_runtime_excludes = (
+            list(runtime_excluded_rels)
+            if runtime_excluded_rels is not None
+            else self._resolve_runtime_excluded_rels_safe(cfg)
+        )
 
         gate_integrity_errors: List[str] = list(integrity_errors or [])
         excluded_hits: List[str] = []
@@ -1541,7 +1677,9 @@ class FolderAdapter(ArchiveAdapter):
                             )
                             continue
 
-                        if is_default_safety_excluded(normalized, is_dir=False):
+                        if is_default_safety_excluded(
+                            normalized, is_dir=False
+                        ) or _matches_excluded_rel_path(normalized, effective_runtime_excludes):
                             excluded_hits.append(normalized)
 
                         # Extract single member safely into isolated temp path for inspection.
@@ -1724,11 +1862,14 @@ class FolderAdapter(ArchiveAdapter):
     ) -> BuildResult:
         """Build a ZIP64 archive, optional AEAD envelope, split parts, checksums, and guide."""
         _emit_progress(progress_cb, "discover", "Scanning source folder")
-        source_root, planned, warnings, meta = self._plan_files(cfg)
-        estimated_bytes = sum(item.size_bytes for item in planned)
-
         workdir_path = Path(workdir).resolve()
         output_path = Path(output_dir).resolve()
+        source_root, planned, warnings, meta = self._plan_files(
+            cfg,
+            extra_paths=(workdir_path, output_path),
+        )
+        estimated_bytes = sum(item.size_bytes for item in planned)
+
         workdir_path.mkdir(parents=True, exist_ok=True)
         output_path.mkdir(parents=True, exist_ok=True)
 
@@ -1802,6 +1943,7 @@ class FolderAdapter(ArchiveAdapter):
                 temp_dir,
                 encrypted=encrypted,
                 archive_sha256=plain_zip_sha256,
+                runtime_excluded_rels=meta.get("runtime_excluded_paths", ()),
             )
 
             decrypt_script_path: Optional[Path] = None

@@ -43,6 +43,288 @@ function stableJson(val) {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(val[k])}`).join(',')}}`;
 }
 
+const LOOPBACK_HOSTNAMES = new Set(['localhost', 'ip6-localhost', 'ip6-loopback']);
+const LOCAL_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.lan',
+  '.internal',
+  '.home.arpa',
+  '.localdomain',
+];
+const HOST_LABEL_RE = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+const IM_TARGET_UI_ONLY_KEYS = new Set([
+  'has_token',
+  'endpoint_masked',
+  'reachability',
+  'is_cloud_syncable',
+  'platform_type',
+  'token',
+]);
+
+function parseIpv4Octets(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const out = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function isLocalOnlyIpv4(octets) {
+  const [a, b, c] = octets;
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+  return false;
+}
+
+function parseIpv6Groups(rawHost) {
+  const host = rawHost.split('%', 1)[0].toLowerCase();
+  if (!host.includes(':')) return null;
+
+  // Handle dotted IPv4 tail (e.g. ::ffff:127.0.0.1)
+  let working = host;
+  const lastColon = working.lastIndexOf(':');
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const octets = parseIpv4Octets(tail);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const dblParts = working.split('::');
+  if (dblParts.length > 2) return null;
+  const left = dblParts[0] ? dblParts[0].split(':') : [];
+  const right = dblParts.length === 2 && dblParts[1] ? dblParts[1].split(':') : [];
+
+  const parseSegs = (segs) => {
+    const nums = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      nums.push(parseInt(seg, 16));
+    }
+    return nums;
+  };
+
+  const leftNums = parseSegs(left);
+  const rightNums = parseSegs(right);
+  if (!leftNums || !rightNums) return null;
+
+  if (dblParts.length === 1) {
+    return leftNums.length === 8 ? leftNums : null;
+  }
+  const missing = 8 - (leftNums.length + rightNums.length);
+  if (missing < 1) return null;
+  return [...leftNums, ...new Array(missing).fill(0), ...rightNums];
+}
+
+function isLocalOnlyIpv6(groups) {
+  const allZero = groups.every((g) => g === 0);
+  if (allZero) return true; // :: unspecified
+  const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+  if (isLoopback) return true; // ::1 loopback
+
+  // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+  const isV4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+  if (isV4Mapped) {
+    const octets = [
+      (groups[6] >> 8) & 0xff,
+      groups[6] & 0xff,
+      (groups[7] >> 8) & 0xff,
+      groups[7] & 0xff,
+    ];
+    return isLocalOnlyIpv4(octets);
+  }
+
+  const g0 = groups[0];
+  if ((g0 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((g0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if ((g0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (g0 === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true; // 100::/64 discard
+  if (g0 === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  return false;
+}
+
+/**
+ * Classify an HTTP(S) endpoint URL for cloud vs local-only reachability.
+ * Mirrors backend `core/notifier.py:classify_endpoint_reachability(url)`.
+ *
+ * @param {string} url
+ * @returns {'local_only' | 'public_https' | 'public_http' | 'invalid'}
+ */
+export function classifyEndpointReachability(url) {
+  if (typeof url !== 'string') return 'invalid';
+  const cleaned = url.trim();
+  if (!cleaned || /\s/.test(cleaned)) return 'invalid';
+
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch (_err) {
+    return 'invalid';
+  }
+
+  const scheme = parsed.protocol.toLowerCase();
+  if (scheme !== 'http:' && scheme !== 'https:') return 'invalid';
+
+  if (parsed.port) {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return 'invalid';
+  }
+
+  let host = String(parsed.hostname || '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  host = host.replace(/\.+$/, '');
+  if (!host || host.length > 253) return 'invalid';
+
+  // IPv6 check (including zone-scoped link-local)
+  if (host.includes(':')) {
+    const groups = parseIpv6Groups(host);
+    if (!groups) return 'invalid';
+    if (isLocalOnlyIpv6(groups)) return 'local_only';
+    return scheme === 'https:' ? 'public_https' : 'public_http';
+  }
+
+  // IPv4 check
+  const octets = parseIpv4Octets(host);
+  if (octets) {
+    if (isLocalOnlyIpv4(octets)) return 'local_only';
+    return scheme === 'https:' ? 'public_https' : 'public_http';
+  }
+
+  // Hostname structure check
+  if (host.includes('..') || host.startsWith('.') || host.includes('%')) {
+    return 'invalid';
+  }
+  const labels = host.split('.');
+  if (!labels.length || labels.some((lbl) => !HOST_LABEL_RE.test(lbl))) {
+    return 'invalid';
+  }
+
+  if (LOOPBACK_HOSTNAMES.has(host) || LOCAL_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
+    return 'local_only';
+  }
+
+  // Single-label Docker/LAN hostnames cannot be reached from cloud runners
+  if (!host.includes('.')) {
+    return 'local_only';
+  }
+
+  return scheme === 'https:' ? 'public_https' : 'public_http';
+}
+
+/**
+ * Return true if `url` is globally reachable from GitHub Actions cloud runners.
+ * @param {string} url
+ * @param {{ requireHttps?: boolean }} [options]
+ */
+export function isCloudSyncableUrl(url, { requireHttps = true } = {}) {
+  const cls = classifyEndpointReachability(url);
+  if (requireHttps) return cls === 'public_https';
+  return cls === 'public_https' || cls === 'public_http';
+}
+
+function normalizeStringList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const clean = String(item ?? '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function normalizeWebhookEntry(raw = {}) {
+  const copy = deepClone(raw && typeof raw === 'object' ? raw : {});
+  copy.name = String(copy.name || '').trim();
+  copy.provider = String(copy.provider || 'generic').trim().toLowerCase();
+  copy.enabled = copy.enabled !== false;
+  copy.url = String(copy.url || '').trim();
+  copy.url_secret_key = String(copy.url_secret_key || '').trim();
+  copy.secret_key = String(copy.secret_key || '').trim();
+  copy.chat_id = String(copy.chat_id || '').trim();
+  copy.events = Array.isArray(copy.events) ? copy.events.map((e) => String(e)) : [];
+  copy.timeout_seconds = Number.isFinite(Number(copy.timeout_seconds))
+    ? Math.max(1, Math.round(Number(copy.timeout_seconds)))
+    : 20;
+  copy.mention_all = Boolean(copy.mention_all);
+  copy.mention_users = normalizeStringList(copy.mention_users);
+  copy.custom_message = typeof copy.custom_message === 'string' ? copy.custom_message : '';
+  copy.fallback_without_mention = copy.fallback_without_mention !== false;
+  return copy;
+}
+
+/**
+ * Normalize a PostReleaseImTargetConfig entry cleanly while preserving optional
+ * API-provided display metadata (`has_token`, `endpoint_masked`, `reachability`, `is_cloud_syncable`).
+ * @param {any} raw
+ */
+export function normalizeImTarget(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const engine = String(src.engine || 'astrbot_openapi').trim().toLowerCase() === 'onebot_v11'
+    ? 'onebot_v11'
+    : 'astrbot_openapi';
+  const targetType = String(src.target_type || 'group').trim().toLowerCase() === 'private'
+    ? 'private'
+    : 'group';
+  const out = {
+    id: String(src.id || '').trim(),
+    label: String(src.label || '').trim(),
+    enabled: src.enabled !== false,
+    engine,
+    target_type: targetType,
+    target_id: String(src.target_id || '').trim(),
+    endpoint_url: String(src.endpoint_url || '').trim(),
+    token_secret_key: String(src.token_secret_key || '').trim(),
+    mention_all: Boolean(src.mention_all),
+    mention_users: normalizeStringList(src.mention_users),
+    custom_message: typeof src.custom_message === 'string' ? src.custom_message : '',
+    fallback_without_mention: src.fallback_without_mention !== false,
+    timeout_seconds: Number.isFinite(Number(src.timeout_seconds))
+      ? Math.max(1, Math.round(Number(src.timeout_seconds)))
+      : 20,
+    bypass_proxy: src.bypass_proxy !== false,
+  };
+  if (src.has_token !== undefined) out.has_token = Boolean(src.has_token);
+  if (typeof src.endpoint_masked === 'string') out.endpoint_masked = src.endpoint_masked;
+  if (typeof src.reachability === 'string') out.reachability = src.reachability;
+  if (src.is_cloud_syncable !== undefined) out.is_cloud_syncable = Boolean(src.is_cloud_syncable);
+  if (typeof src.platform_type === 'string' && src.platform_type) out.platform_type = src.platform_type;
+  return out;
+}
+
+function stripImTargetUiFields(target) {
+  const clean = {};
+  for (const [k, v] of Object.entries(target || {})) {
+    if (IM_TARGET_UI_ONLY_KEYS.has(k)) continue;
+    clean[k] = deepClone(v);
+  }
+  return clean;
+}
+
 /**
  * Normalize a plugin identifier for alias matching (mirrors backend discovery.py).
  * Strips `astrbot_plugin_` / `astrbot-plugin-` prefix and lowercases.
@@ -289,9 +571,12 @@ export function createDraftFromConfig(cfg = {}) {
         from_addr: String(mail.from_addr || ''),
         to_addrs: Array.isArray(mail.to_addrs) ? [...mail.to_addrs] : [],
       },
-      webhooks: Array.isArray(notif.webhooks) ? notif.webhooks.map((w) => deepClone(w)) : [],
+      webhooks: Array.isArray(notif.webhooks) ? notif.webhooks.map((w) => normalizeWebhookEntry(w)) : [],
       post_release_contacts: Array.isArray(notif.post_release_contacts)
-        ? notif.post_release_contacts.map((c) => deepClone(c))
+        ? notif.post_release_contacts.map((c) => normalizeWebhookEntry(c))
+        : [],
+      post_release_im_targets: Array.isArray(notif.post_release_im_targets)
+        ? notif.post_release_im_targets.map((t) => normalizeImTarget(t))
         : [],
       post_release_emails: Array.isArray(notif.post_release_emails) ? [...notif.post_release_emails] : [],
       cloud_prewarning_enabled: notif.cloud_prewarning_enabled !== false,
@@ -305,6 +590,8 @@ export function createDraftFromConfig(cfg = {}) {
     pendingSmtpPassword: '',
   };
 }
+
+export const buildDraftFromConfig = createDraftFromConfig;
 
 function sectionSlice(draft, section) {
   switch (section) {
@@ -335,7 +622,12 @@ function sectionSlice(draft, section) {
       return { encryption_enabled: Boolean(draft.archive.encryption_enabled) };
     case 'notifications':
       return {
-        notifications: draft.notifications,
+        notifications: {
+          ...draft.notifications,
+          post_release_im_targets: Array.isArray(draft.notifications.post_release_im_targets)
+            ? draft.notifications.post_release_im_targets.map(stripImTargetUiFields)
+            : [],
+        },
         pendingSecrets: draft.pendingSecrets,
         pendingSmtpPassword: draft.pendingSmtpPassword,
       };
@@ -422,6 +714,32 @@ function recomputeDirtySections() {
   }
   _state.dirtySections = dirty;
   return dirty;
+}
+
+export const computeDirtySections = recomputeDirtySections;
+
+/**
+ * Look up any staged (unsaved) OneBot access token for an IM target in `draft.pendingSecrets`.
+ * Checks both `target.token_secret_key` and `im_token_pending::<target.id>`.
+ * @param {any} target
+ * @param {Record<string, string>} [pendingSecretsOverride]
+ * @returns {string}
+ */
+export function getImTargetPendingToken(target, pendingSecretsOverride = null) {
+  if (!target || typeof target !== 'object') return '';
+  const pending = pendingSecretsOverride || _state.draft.pendingSecrets || {};
+  const secretKey = String(target.token_secret_key || '').trim();
+  if (secretKey && typeof pending[secretKey] === 'string' && pending[secretKey].trim()) {
+    return pending[secretKey].trim();
+  }
+  const tid = String(target.id || '').trim();
+  if (tid) {
+    const idKey = `im_token_pending::${tid}`;
+    if (typeof pending[idKey] === 'string' && pending[idKey].trim()) {
+      return pending[idKey].trim();
+    }
+  }
+  return '';
 }
 
 /**
@@ -938,6 +1256,32 @@ export function buildConfigPatch({ sections = null, syncCloud = true, language =
 
   if (include('notifications')) {
     const mail = d.notifications.email;
+    const pendingSecrets = d.pendingSecrets && typeof d.pendingSecrets === 'object' ? d.pendingSecrets : {};
+    const consumedImSecretKeys = new Set();
+
+    const imTargets = (Array.isArray(d.notifications.post_release_im_targets)
+      ? d.notifications.post_release_im_targets
+      : []
+    ).map((rawTarget) => {
+      const norm = normalizeImTarget(rawTarget);
+      const clean = stripImTargetUiFields(norm);
+      const secretKey = clean.token_secret_key || '';
+      const pendingByKey = secretKey && typeof pendingSecrets[secretKey] === 'string'
+        ? pendingSecrets[secretKey].trim()
+        : '';
+      const idKey = clean.id ? `im_token_pending::${clean.id}` : '';
+      const pendingById = idKey && typeof pendingSecrets[idKey] === 'string'
+        ? pendingSecrets[idKey].trim()
+        : '';
+      const inlineToken = pendingByKey || pendingById;
+      if (secretKey && pendingByKey) consumedImSecretKeys.add(secretKey);
+      if (idKey && pendingById) consumedImSecretKeys.add(idKey);
+      if (inlineToken) {
+        clean.token = inlineToken;
+      }
+      return clean;
+    });
+
     payload.notifications = {
       astrbot_im: {
         enabled: Boolean(d.notifications.astrbot_im.enabled),
@@ -957,15 +1301,26 @@ export function buildConfigPatch({ sections = null, syncCloud = true, language =
         from_addr: String(mail.from_addr || '').trim(),
         to_addrs: [...mail.to_addrs],
       },
-      webhooks: d.notifications.webhooks.map((w) => deepClone(w)),
-      post_release_contacts: d.notifications.post_release_contacts.map((c) => deepClone(c)),
+      webhooks: d.notifications.webhooks.map((w) => normalizeWebhookEntry(w)),
+      post_release_contacts: d.notifications.post_release_contacts.map((c) => normalizeWebhookEntry(c)),
+      post_release_im_targets: imTargets,
       post_release_emails: [...d.notifications.post_release_emails],
       cloud_prewarning_enabled: Boolean(d.notifications.cloud_prewarning_enabled),
     };
     const smtpPw = String(d.pendingSmtpPassword || '').trim();
     if (smtpPw) payload.smtp_password = smtpPw;
-    if (d.pendingSecrets && Object.keys(d.pendingSecrets).length > 0) {
-      payload.secrets = { ...d.pendingSecrets };
+
+    const remainingSecrets = {};
+    for (const [k, v] of Object.entries(pendingSecrets)) {
+      if (consumedImSecretKeys.has(k) || k.startsWith('im_token_pending::') || k.startsWith('im_token_')) {
+        continue;
+      }
+      if (typeof v === 'string' && v.trim()) {
+        remainingSecrets[k] = v;
+      }
+    }
+    if (Object.keys(remainingSecrets).length > 0) {
+      payload.secrets = remainingSecrets;
     }
   }
 
@@ -1043,6 +1398,14 @@ export async function saveConfigPatch({
         if (sections.includes('crypto')) {
           _state.baselineDraft.archive.encryption_enabled = serverDraft.archive.encryption_enabled;
           _state.draft.archive.encryption_enabled = serverDraft.archive.encryption_enabled;
+        }
+        if (sections.includes('notifications')) {
+          _state.baselineDraft.notifications = deepClone(serverDraft.notifications);
+          _state.draft.notifications = deepClone(serverDraft.notifications);
+          _state.baselineDraft.pendingSecrets = {};
+          _state.draft.pendingSecrets = {};
+          _state.baselineDraft.pendingSmtpPassword = '';
+          _state.draft.pendingSmtpPassword = '';
         }
       }
     } else if (fullSave) {

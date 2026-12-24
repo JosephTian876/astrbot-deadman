@@ -10,7 +10,9 @@
  */
 
 import * as api from '../api.js';
+import { apiTestImTarget } from '../api.js';
 import * as store from '../store.js';
+import { classifyEndpointReachability } from '../store.js';
 import { t, getLang, localizeTaskState, getWebhookMeta, listWebhookProviders } from '../i18n.js';
 import { createIcon } from '../icons.js';
 import { createSegmented } from '../ui/segmented.js';
@@ -19,6 +21,7 @@ import { setTooltip } from '../ui/tooltip.js';
 import { openModal, closeModal } from '../ui/modal.js';
 import { showToast } from '../ui/toast.js';
 import { mountScopePicker } from '../components/scope-picker.js';
+import { initImTargetModal, openImTargetModal } from '../components/im-target-modal.js';
 import {
   clearEl,
   isFiniteNum,
@@ -50,6 +53,7 @@ const _ctx = {
   whModalMode: 'webhook', // 'webhook' | 'contact'
   whEditIndex: -1,
   whSelectedProvider: 'telegram',
+  whMentionUsers: [],
   autostartBusy: { guardian: false, web: false },
   webHighlightTimer: null,
 };
@@ -469,8 +473,408 @@ export async function handleSaveRulesConfig(ev) {
 }
 
 /* ==========================================================================
+   Safe 3-Button @all Drill Confirmation & Post-Release IM Farewell Manager
+   ========================================================================== */
+
+function resolveImTargetEndpoint(item, draft) {
+  const direct = String(item?.endpoint_url || '').trim();
+  if (direct) return direct;
+  if (item?.engine === 'onebot_v11') return '';
+  const inherited = String(draft?.notifications?.astrbot_im?.api_url || '').trim();
+  return inherited || 'http://127.0.0.1:6185';
+}
+
+function getImTargetReachability(item, draft) {
+  const url = resolveImTargetEndpoint(item, draft);
+  if (typeof classifyEndpointReachability === 'function') {
+    return classifyEndpointReachability(url);
+  }
+  return String(item?.reachability || 'local_only');
+}
+
+function maskSingleIdSegment(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '--';
+  if (s.length <= 4) return '****';
+  if (s.length <= 6) return `${s.slice(0, 1)}***${s.slice(-1)}`;
+  return `${s.slice(0, 3)}***${s.slice(-3)}`;
+}
+
+function formatImTargetIdDisplay(item) {
+  const raw = String(item?.target_id || '').trim();
+  if (!raw) return '--';
+  const isPrivate = item?.target_type === 'private';
+  const parts = raw.split(':');
+  if (parts.length >= 3 && (parts[1] === 'GroupMessage' || parts[1] === 'FriendMessage')) {
+    const plat = parts[0];
+    const sid = parts.slice(2).join(':');
+    return `${plat} · ${isPrivate ? maskSingleIdSegment(sid) : sid}`;
+  }
+  return isPrivate ? maskSingleIdSegment(raw) : raw;
+}
+
+async function confirmMentionAllDrill(kind = 'im') {
+  if (typeof _ctx.confirmDialog !== 'function') {
+    return { proceed: true, suppressMentions: true };
+  }
+  const titleKey = kind === 'webhook' ? 'wh_mentions.drill_confirm_title' : 'im_farewell.drill_confirm_title';
+  const bodyKey = kind === 'webhook' ? 'wh_mentions.drill_confirm_desc' : 'im_farewell.drill_confirm_desc';
+  const body = t(bodyKey);
+  const choice = await _ctx.confirmDialog({
+    title: t(titleKey),
+    body,
+    desc: body,
+    confirmText: t('im_farewell.drill_safe_btn'),
+    altText: t('im_farewell.drill_real_at_btn'),
+    altTone: 'warn',
+    cancelText: t('common.cancel'),
+  });
+  if (choice === 'confirm' || choice === true) {
+    return { proceed: true, suppressMentions: true };
+  }
+  if (choice === 'alt') {
+    return { proceed: true, suppressMentions: false };
+  }
+  return { proceed: false, suppressMentions: true };
+}
+
+async function runSingleImTargetTest(targetObj, { btnEl = null, resultBoxEl = null, rawTokenOverride = undefined } = {}) {
+  const isGroup = targetObj?.target_type !== 'private';
+  const hasMentionAll = isGroup && Boolean(targetObj?.mention_all);
+  let suppressMentions = false;
+
+  if (hasMentionAll) {
+    const gate = await confirmMentionAllDrill('im');
+    if (!gate.proceed) return { aborted: true, ok: false };
+    suppressMentions = gate.suppressMentions;
+  }
+
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const pending = store.getState().draft.pendingSecrets || {};
+    const rawToken = rawTokenOverride !== undefined
+      ? rawTokenOverride
+      : (targetObj.token_secret_key && pending[targetObj.token_secret_key]
+        ? pending[targetObj.token_secret_key]
+        : '');
+    const payload = {
+      target: { ...targetObj },
+      suppress_mentions: suppressMentions,
+    };
+    if (rawToken) payload.token = rawToken;
+
+    const res = await apiTestImTarget(payload);
+    const detail = (res.data && res.data.detail) || (res.ok ? 'OK' : t('log.failed'));
+    if (resultBoxEl) {
+      resultBoxEl.className = `proxy-test-result mono mt-8 ${res.ok ? 'is-ok' : 'is-danger'}`;
+      resultBoxEl.textContent = detail;
+    }
+    if (res.ok) {
+      showToast(t(suppressMentions ? 'im_farewell.toast_test_ok_suppressed' : 'im_farewell.toast_test_ok'), 'ok');
+    } else {
+      showToast(t('im_farewell.toast_test_fail', { detail }), 'danger');
+    }
+    return res;
+  } catch (err) {
+    showToast(t('im_farewell.toast_test_fail', { detail: String(err) }), 'danger');
+    return { ok: false, detail: String(err) };
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+function buildReachabilityBadge(reach) {
+  const badge = document.createElement('span');
+  badge.setAttribute('tabindex', '0');
+  if (reach === 'public_https') {
+    badge.className = 'tag tag-ok mono reach-pill is-cloud';
+    badge.appendChild(createIcon('cloud', { size: 11 }));
+    const lbl = document.createElement('span');
+    lbl.textContent = t('im_farewell.reach_cloud');
+    badge.appendChild(lbl);
+    setTooltip(badge, {
+      title: t('tip.reachability_cloud.title'),
+      body: t('tip.reachability_cloud.body'),
+      tone: 'ok',
+    });
+    return badge;
+  }
+  if (reach === 'public_http') {
+    badge.className = 'tag tag-warn mono reach-pill is-http';
+    badge.appendChild(createIcon('alert-triangle', { size: 11 }));
+    const lbl = document.createElement('span');
+    lbl.textContent = t('im_farewell.reach_http');
+    badge.appendChild(lbl);
+    setTooltip(badge, {
+      title: t('tip.reachability_http.title'),
+      body: t('tip.reachability_http.body'),
+      tone: 'warn',
+    });
+    return badge;
+  }
+  if (reach === 'invalid') {
+    badge.className = 'tag tag-danger mono reach-pill is-invalid';
+    badge.appendChild(createIcon('alert-triangle', { size: 11 }));
+    const lbl = document.createElement('span');
+    lbl.textContent = t('im_farewell.reach_invalid');
+    badge.appendChild(lbl);
+    setTooltip(badge, {
+      title: t('tip.reachability_local.title'),
+      body: t('tip.reachability_local.body'),
+      tone: 'danger',
+    });
+    return badge;
+  }
+  badge.className = 'tag tag-warn mono reach-pill is-local';
+  badge.appendChild(createIcon('laptop', { size: 11 }));
+  const lbl = document.createElement('span');
+  lbl.textContent = t('im_farewell.reach_local');
+  badge.appendChild(lbl);
+  setTooltip(badge, {
+    title: t('tip.reachability_local.title'),
+    body: t('tip.reachability_local.body'),
+    tone: 'warn',
+  });
+  return badge;
+}
+
+function renderImCloudNudge() {
+  const nudge = $('im-cloud-nudge');
+  if (!nudge) return;
+  const draft = store.getState().draft;
+  const notif = draft.notifications || {};
+  const imTargets = Array.isArray(notif.post_release_im_targets) ? notif.post_release_im_targets : [];
+  const contacts = Array.isArray(notif.post_release_contacts) ? notif.post_release_contacts : [];
+  const emails = Array.isArray(notif.post_release_emails) ? notif.post_release_emails : [];
+  const hasSmtpHost = Boolean(String(notif.email?.smtp_host || '').trim());
+
+  let localOnlyImCount = 0;
+  let cloudImCount = 0;
+  imTargets.forEach((item) => {
+    if (!item || item.enabled === false) return;
+    if (getImTargetReachability(item, draft) === 'public_https') {
+      cloudImCount += 1;
+    } else {
+      localOnlyImCount += 1;
+    }
+  });
+
+  const enabledContactsCount = contacts.filter((c) => {
+    if (!c || c.enabled === false) return false;
+    const rawUrl = String(c.url || '').trim();
+    if (rawUrl && classifyEndpointReachability(rawUrl) === 'local_only') return false;
+    return true;
+  }).length;
+  const emailCount = hasSmtpHost ? emails.filter((e) => String(e || '').trim()).length : 0;
+  const totalCloudChannels = enabledContactsCount + emailCount + cloudImCount;
+
+  nudge.classList.toggle('is-hidden', !(localOnlyImCount >= 1 && totalCloudChannels === 0));
+}
+
+function renderImTargetsList() {
+  const container = $('im-targets-list');
+  if (!container) return;
+  const draft = store.getState().draft;
+  const targets = Array.isArray(draft.notifications.post_release_im_targets)
+    ? draft.notifications.post_release_im_targets
+    : [];
+  clearEl(container);
+
+  if (!targets.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-line mono';
+    empty.textContent = t('im_farewell.empty');
+    container.appendChild(empty);
+    renderImCloudNudge();
+    return;
+  }
+
+  targets.forEach((item, idx) => {
+    const enabled = item.enabled !== false;
+    const isPrivate = item.target_type === 'private';
+    const isOneBot = item.engine === 'onebot_v11';
+    const reach = getImTargetReachability(item, draft);
+
+    const row = document.createElement('div');
+    row.className = `channel-row im-target-row ${enabled ? 'is-enabled' : 'is-disabled'} ${reach === 'public_https' ? 'is-cloud' : 'is-local'}`;
+
+    // Row 1: Left (Status LED + Kind + Label + Engine) | Right (Reachability Badge)
+    const topRow = document.createElement('div');
+    topRow.className = 'im-target-top';
+
+    const headLeft = document.createElement('div');
+    headLeft.className = 'im-target-head-left';
+
+    const led = document.createElement('span');
+    led.className = `led ${enabled ? 'led-ok' : 'led-idle'}`;
+    led.setAttribute('aria-hidden', 'true');
+    headLeft.appendChild(led);
+
+    const kindBadge = document.createElement('span');
+    kindBadge.className = `tag ${isPrivate ? 'tag-neutral' : 'tag-info'}`;
+    kindBadge.appendChild(createIcon(isPrivate ? 'message-circle' : 'users', { size: 11 }));
+    const kindLbl = document.createElement('span');
+    kindLbl.textContent = t(isPrivate ? 'im_farewell.kind_private' : 'im_farewell.kind_group');
+    kindBadge.appendChild(kindLbl);
+    headLeft.appendChild(kindBadge);
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'channel-name';
+    nameEl.textContent = item.label || item.target_id || t(isPrivate ? 'im_farewell.kind_private' : 'im_farewell.kind_group');
+    headLeft.appendChild(nameEl);
+
+    const engineBadge = document.createElement('span');
+    engineBadge.className = 'tag tag-neutral mono';
+    engineBadge.textContent = t(isOneBot ? 'im_farewell.engine_onebot' : 'im_farewell.engine_astrbot');
+    headLeft.appendChild(engineBadge);
+
+    topRow.appendChild(headLeft);
+    topRow.appendChild(buildReachabilityBadge(reach));
+
+    // Row 2: Masked/Group ID + Mention/Template Mini-Tags | Actions
+    const bottomRow = document.createElement('div');
+    bottomRow.className = 'im-target-bottom';
+
+    const metaWrap = document.createElement('div');
+    metaWrap.className = 'im-target-meta';
+
+    const idEl = document.createElement('span');
+    idEl.className = 'im-target-id-label mono';
+    idEl.textContent = formatImTargetIdDisplay(item);
+    metaWrap.appendChild(idEl);
+
+    if (!isPrivate && item.mention_all) {
+      const atAllTag = document.createElement('span');
+      atAllTag.className = 'im-mention-pill is-all mono';
+      atAllTag.appendChild(createIcon('at-sign', { size: 10 }));
+      const txt = document.createElement('span');
+      txt.textContent = t('im_farewell.badge_mention_all').replace(/^@/, '');
+      atAllTag.appendChild(txt);
+      metaWrap.appendChild(atAllTag);
+    }
+
+    const mentionUsers = Array.isArray(item.mention_users) ? item.mention_users.filter(Boolean) : [];
+    if (!isPrivate && mentionUsers.length > 0) {
+      const atUsersTag = document.createElement('span');
+      atUsersTag.className = 'im-mention-pill mono';
+      atUsersTag.appendChild(createIcon('at-sign', { size: 10 }));
+      const txt = document.createElement('span');
+      txt.textContent = t('im_farewell.badge_mention_users', { n: mentionUsers.length }).replace(/^@/, '');
+      atUsersTag.appendChild(txt);
+      metaWrap.appendChild(atUsersTag);
+    }
+
+    if (String(item.custom_message || '').trim()) {
+      const customTag = document.createElement('span');
+      customTag.className = 'tag tag-neutral';
+      customTag.appendChild(createIcon('file-text', { size: 10 }));
+      const txt = document.createElement('span');
+      txt.textContent = t('im_farewell.badge_custom_msg');
+      customTag.appendChild(txt);
+      metaWrap.appendChild(customTag);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'channel-actions';
+
+    const btnTest = document.createElement('button');
+    btnTest.type = 'button';
+    btnTest.className = 'hw-btn hw-btn-micro';
+    btnTest.appendChild(createIcon('send', { size: 11 }));
+    const testLbl = document.createElement('span');
+    testLbl.textContent = t('im_farewell.btn_drill_test');
+    btnTest.appendChild(testLbl);
+    btnTest.addEventListener('click', () => runSingleImTargetTest(item, { btnEl: btnTest }));
+
+    const btnEdit = document.createElement('button');
+    btnEdit.type = 'button';
+    btnEdit.className = 'hw-btn hw-btn-micro';
+    btnEdit.appendChild(createIcon('edit', { size: 11 }));
+    const editLbl = document.createElement('span');
+    editLbl.textContent = t('common.edit');
+    btnEdit.appendChild(editLbl);
+    btnEdit.addEventListener('click', () => openImTargetModal(item, idx));
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'hw-btn hw-btn-micro hw-btn-danger-outline';
+    btnDel.appendChild(createIcon('trash', { size: 11 }));
+    const delLbl = document.createElement('span');
+    delLbl.textContent = t('common.delete');
+    btnDel.appendChild(delLbl);
+    btnDel.addEventListener('click', () => {
+      store.updateDraft((d) => {
+        const list = d.notifications.post_release_im_targets;
+        if (Array.isArray(list)) list.splice(idx, 1);
+      });
+    });
+
+    actions.appendChild(btnTest);
+    actions.appendChild(btnEdit);
+    actions.appendChild(btnDel);
+
+    bottomRow.appendChild(metaWrap);
+    bottomRow.appendChild(actions);
+
+    row.appendChild(topRow);
+    row.appendChild(bottomRow);
+    container.appendChild(row);
+  });
+
+  renderImCloudNudge();
+}
+
+/* ==========================================================================
    10-Platform Webhook & Post-Release Contact Manager (Custom .provider-grid!)
    ========================================================================== */
+
+function renderWebhookMentionChips() {
+  const rack = $('wh-mention-chips');
+  if (!rack) return;
+  clearEl(rack);
+  if (!_ctx.whMentionUsers.length) {
+    const empty = document.createElement('span');
+    empty.className = 'empty-line mono';
+    empty.textContent = t('wh_mentions.mention_users_empty');
+    rack.appendChild(empty);
+    return;
+  }
+  _ctx.whMentionUsers.forEach((uid, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'group-chip mono';
+    const txt = document.createElement('span');
+    txt.textContent = uid.startsWith('@') ? uid : `@${uid}`;
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'chip-del';
+    delBtn.setAttribute('aria-label', `${t('common.delete')} ${uid}`);
+    delBtn.appendChild(createIcon('x', { size: 12 }));
+    delBtn.addEventListener('click', () => {
+      _ctx.whMentionUsers.splice(idx, 1);
+      renderWebhookMentionChips();
+    });
+    chip.appendChild(txt);
+    chip.appendChild(delBtn);
+    rack.appendChild(chip);
+  });
+}
+
+function addWebhookMentionFromInput() {
+  const inp = $('wh-mention-users-input');
+  if (!inp) return;
+  const raw = String(inp.value || '').trim();
+  if (!raw) return;
+  const entries = raw.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean);
+  let changed = false;
+  entries.forEach((val) => {
+    if (!_ctx.whMentionUsers.includes(val)) {
+      _ctx.whMentionUsers.push(val);
+      changed = true;
+    }
+  });
+  inp.value = '';
+  if (changed) renderWebhookMentionChips();
+}
 
 function renderProviderGrid() {
   const grid = $('wh-provider-grid');
@@ -512,6 +916,38 @@ function syncWebhookModalProviderFields() {
   if (hintEl) hintEl.textContent = meta.hint[lang] || meta.hint.en;
   if (chatWrap) chatWrap.classList.toggle('is-hidden', !meta.needsChatId);
   if (secWrap) secWrap.classList.toggle('is-hidden', !meta.needsSecret && _ctx.whSelectedProvider !== 'generic');
+
+  // Dynamic Cloud Webhook Mention Controls
+  const ms = meta.mentionSupport || null;
+  const mentionsWrap = $('wh-mentions-wrap');
+  const mentionAllWrap = $('wh-mention-all-wrap');
+  const mentionHintEl = $('wh-mention-hint');
+  const mentionInp = $('wh-mention-users-input');
+  if (mentionsWrap) {
+    mentionsWrap.classList.toggle('is-hidden', !ms);
+  }
+  if (mentionAllWrap) {
+    mentionAllWrap.classList.toggle('is-hidden', !(ms && ms.all));
+  }
+  if (mentionHintEl) {
+    if (ms && ms.hint) {
+      mentionHintEl.textContent = typeof ms.hint === 'string'
+        ? ms.hint
+        : (ms.hint[lang] || ms.hint.en || '');
+    } else {
+      mentionHintEl.textContent = '';
+    }
+  }
+  if (mentionInp && ms) {
+    const rawPh = ms.userPlaceholder || ms.placeholder;
+    if (rawPh) {
+      mentionInp.placeholder = typeof rawPh === 'string'
+        ? rawPh
+        : (rawPh[lang] || rawPh.en || t('wh_mentions.mention_users_placeholder'));
+    } else {
+      mentionInp.placeholder = t('wh_mentions.mention_users_placeholder');
+    }
+  }
 }
 
 function openWebhookModal(mode, index) {
@@ -530,6 +966,7 @@ function openWebhookModal(mode, index) {
   }
 
   _ctx.whSelectedProvider = existing ? (existing.provider || 'generic') : 'telegram';
+  _ctx.whMentionUsers = Array.isArray(existing?.mention_users) ? [...existing.mention_users] : [];
   renderProviderGrid();
 
   const setVal = (id, v) => {
@@ -540,10 +977,17 @@ function openWebhookModal(mode, index) {
   // Never pre-fill a server-masked URL into the raw input; keep blank to preserve stored secret
   setVal('wh-url', existing && existing.url ? existing.url : '');
   setVal('wh-chat-id', existing ? (existing.chat_id || '') : '');
+  setVal('wh-mention-users-input', '');
   const pendingSec = existing && existing.secret_key && draft.pendingSecrets[existing.secret_key]
     ? draft.pendingSecrets[existing.secret_key]
     : '';
   setVal('wh-secret', pendingSec);
+
+  const mentionAllEl = $('wh-mention-all');
+  if (mentionAllEl) mentionAllEl.checked = Boolean(existing?.mention_all);
+  const fallbackEl = $('wh-fallback-no-mention');
+  if (fallbackEl) fallbackEl.checked = existing ? existing.fallback_without_mention !== false : true;
+  renderWebhookMentionChips();
 
   const savedHintEl = $('wh-url-saved-hint');
   if (savedHintEl) {
@@ -576,11 +1020,22 @@ function openWebhookModal(mode, index) {
 
 function buildWebhookFromModal() {
   const provider = (_ctx.whSelectedProvider || 'generic').trim().toLowerCase();
+  const meta = getWebhookMeta(provider);
+  const ms = meta.mentionSupport || null;
   const name = ($('wh-name')?.value || '').trim() || provider;
   const url = ($('wh-url')?.value || '').trim();
   const chatId = ($('wh-chat-id')?.value || '').trim();
   const rawSecret = ($('wh-secret')?.value || '').trim();
   const enabled = Boolean($('wh-enabled')?.checked);
+
+  // Flush any un-submitted user entry in mention input
+  const pendingMentionRaw = ($('wh-mention-users-input')?.value || '').trim();
+  const mentionUsers = [..._ctx.whMentionUsers];
+  if (pendingMentionRaw && ms && ms.users) {
+    pendingMentionRaw.split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean).forEach((val) => {
+      if (!mentionUsers.includes(val)) mentionUsers.push(val);
+    });
+  }
 
   const draft = store.getState().draft;
   const arr = _ctx.whModalMode === 'contact' ? draft.notifications.post_release_contacts : draft.notifications.webhooks;
@@ -607,12 +1062,26 @@ function buildWebhookFromModal() {
       chat_id: chatId,
       events: existing && Array.isArray(existing.events) ? existing.events : [],
       timeout_seconds: (existing && existing.timeout_seconds) || 20,
+      mention_all: Boolean(ms && ms.all && $('wh-mention-all')?.checked),
+      mention_users: ms && ms.users ? mentionUsers : [],
+      custom_message: existing && existing.custom_message ? existing.custom_message : '',
+      fallback_without_mention: $('wh-fallback-no-mention') ? Boolean($('wh-fallback-no-mention').checked) : true,
     },
     rawSecret,
   };
 }
 
 async function runSingleWebhookTest(whObj, btnEl, resultBoxEl, rawSecretOverride) {
+  const meta = getWebhookMeta(whObj?.provider);
+  const hasMentionAll = Boolean(meta?.mentionSupport?.all && whObj?.mention_all);
+  let suppressMentions = false;
+
+  if (hasMentionAll) {
+    const gate = await confirmMentionAllDrill('webhook');
+    if (!gate.proceed) return;
+    suppressMentions = gate.suppressMentions;
+  }
+
   if (btnEl) btnEl.disabled = true;
   try {
     const pending = store.getState().draft.pendingSecrets || {};
@@ -621,7 +1090,8 @@ async function runSingleWebhookTest(whObj, btnEl, resultBoxEl, rawSecretOverride
       ? rawSecretOverride
       : (whObj.secret_key && pending[whObj.secret_key] ? pending[whObj.secret_key] : '');
     if (rawSec) payload.secret = rawSec;
-    const res = await api.testWebhook(payload);
+    const testFn = typeof api.apiTestWebhook === 'function' ? api.apiTestWebhook : api.testWebhook;
+    const res = await testFn(payload, { suppressMentions, suppress_mentions: suppressMentions });
     const detail = (res.data && res.data.detail) || (res.ok ? 'OK' : t('log.failed'));
     if (resultBoxEl) {
       resultBoxEl.className = `proxy-test-result mono mt-12 ${res.ok ? 'is-ok' : 'is-danger'}`;
@@ -681,6 +1151,27 @@ function renderWebhookList(mode) {
     info.appendChild(badge);
     info.appendChild(nameEl);
     info.appendChild(urlEl);
+
+    if (meta.mentionSupport?.all && item.mention_all) {
+      const atAllChip = document.createElement('span');
+      atAllChip.className = 'im-mention-pill is-all mono';
+      atAllChip.appendChild(createIcon('at-sign', { size: 10 }));
+      const txt = document.createElement('span');
+      txt.textContent = t('wh_mentions.badge_all').replace(/^@/, '');
+      atAllChip.appendChild(txt);
+      info.appendChild(atAllChip);
+    }
+
+    const mUsers = Array.isArray(item.mention_users) ? item.mention_users.filter(Boolean) : [];
+    if (meta.mentionSupport?.users && mUsers.length > 0) {
+      const atUsersChip = document.createElement('span');
+      atUsersChip.className = 'im-mention-pill mono';
+      atUsersChip.appendChild(createIcon('at-sign', { size: 10 }));
+      const txt = document.createElement('span');
+      txt.textContent = t('wh_mentions.badge_users', { n: mUsers.length }).replace(/^@/, '');
+      atUsersChip.appendChild(txt);
+      info.appendChild(atUsersChip);
+    }
 
     const actions = document.createElement('div');
     actions.className = 'channel-actions';
@@ -1198,8 +1689,11 @@ export function renderRules({ rebuildSegmented = false } = {}) {
     mountSmtpSecuritySegmented();
     mountProxyModeSegmented();
     renderProviderGrid();
+    syncWebhookModalProviderFields();
+    renderWebhookMentionChips();
     refreshPasswordToggles($('view-rules'));
     refreshPasswordToggles($('modal-webhook'));
+    refreshPasswordToggles($('modal-im-target'));
   }
 
   // Server read-only credential badges
@@ -1280,6 +1774,7 @@ export function renderRules({ rebuildSegmented = false } = {}) {
 
   setChk('cfg-cloud-prewarning', d.notifications.cloud_prewarning_enabled);
   renderWebhookList('webhook');
+  renderImTargetsList();
   renderWebhookList('contact');
   syncInputIfNotFocused($('cfg-post-release-emails'), (d.notifications.post_release_emails || []).join(', '));
 
@@ -1460,11 +1955,61 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
     },
   });
 
+  // Post-Release IM Farewell Target Modal & Quick Actions
+  initImTargetModal({
+    onSave(targetObj, editIndex, tokenMeta) {
+      const rawToken = typeof tokenMeta === 'string'
+        ? tokenMeta
+        : (tokenMeta && typeof tokenMeta.rawToken === 'string' ? tokenMeta.rawToken : '');
+      const secretKey = (tokenMeta && typeof tokenMeta === 'object' && tokenMeta.tokenSecretKey)
+        ? tokenMeta.tokenSecretKey
+        : targetObj.token_secret_key;
+      store.updateDraft((d) => {
+        if (!Array.isArray(d.notifications.post_release_im_targets)) {
+          d.notifications.post_release_im_targets = [];
+        }
+        if (rawToken && secretKey) {
+          d.pendingSecrets[secretKey] = rawToken;
+        }
+        if (editIndex >= 0 && editIndex < d.notifications.post_release_im_targets.length) {
+          d.notifications.post_release_im_targets[editIndex] = targetObj;
+        } else {
+          d.notifications.post_release_im_targets.push(targetObj);
+        }
+      });
+      showToast(t('im_farewell.toast_saved_draft'), 'info', 2800);
+    },
+    onTest(targetObj, opts = {}) {
+      return runSingleImTargetTest(targetObj, {
+        btnEl: opts.btnEl || $('btn-im-modal-test'),
+        resultBoxEl: opts.resultEl || opts.resultBoxEl || null,
+        rawTokenOverride: opts.rawToken !== undefined ? opts.rawToken : opts.token,
+      });
+    },
+  });
+
+  const btnAddIm = $('btn-add-im-target');
+  if (btnAddIm) btnAddIm.addEventListener('click', () => openImTargetModal(null, -1));
+  const btnImAddCloud = $('btn-im-add-cloud-contact');
+  if (btnImAddCloud) btnImAddCloud.addEventListener('click', () => openWebhookModal('contact', -1));
+
   // Webhooks & Contacts Modal
   const btnAddWh = $('btn-add-webhook');
   const btnAddCt = $('btn-add-contact');
   if (btnAddWh) btnAddWh.addEventListener('click', () => openWebhookModal('webhook', -1));
   if (btnAddCt) btnAddCt.addEventListener('click', () => openWebhookModal('contact', -1));
+
+  const btnWhAddMention = $('btn-wh-add-mention');
+  if (btnWhAddMention) btnWhAddMention.addEventListener('click', addWebhookMentionFromInput);
+  const whMentionInp = $('wh-mention-users-input');
+  if (whMentionInp) {
+    whMentionInp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        addWebhookMentionFromInput();
+      }
+    });
+  }
 
   const closeWh = () => closeModal('modal-webhook');
   if ($('btn-close-webhook-modal')) $('btn-close-webhook-modal').addEventListener('click', closeWh);

@@ -262,6 +262,7 @@ KNOWN_SECRET_PREFIXES: Tuple[str, ...] = (
     "xo" + "xr-",
     "xo" + "xs-",
     "hf" + "_",
+    "abk" + "_",
     "eyJ",
 )
 
@@ -300,6 +301,10 @@ UNIVERSAL_SECRET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "huggingface_token",
         re.compile(r"\b" + "hf" + r"_[A-Za-z0-9]{24,}\b"),
+    ),
+    (
+        "astrbot_openapi_key",
+        re.compile(r"\b" + "abk" + r"_[A-Za-z0-9_-]{20,}\b"),
     ),
     (
         "jwt_token",
@@ -384,6 +389,7 @@ _SECRET_RULE_LITERAL_TRIGGERS: Dict[str, Tuple[str, ...]] = {
     "telegram_bot_token": (":",),
     "aws_access_key": ("AK" + "IA", "AS" + "IA"),
     "huggingface_token": ("hf" + "_",),
+    "astrbot_openapi_key": ("abk" + "_",),
     "jwt_token": ("eyJ",),
     "pem_private_key": ("PRIVATE" + " KEY",),
     "basic_auth_url": ("://",),
@@ -428,6 +434,7 @@ _RAW_SECRET_BYTE_TRIGGERS: Tuple[Tuple[bytes, Tuple[str, ...]], ...] = (
     (b"AK" + b"IA", ("aws_access_key",)),
     (b"AS" + b"IA", ("aws_access_key",)),
     (b"hf" + b"_", ("huggingface_token",)),
+    (b"abk" + b"_", ("astrbot_openapi_key",)),
     (b"eyJ", ("jwt_token",)),
     (b"PRIVATE" + b" KEY", ("pem_private_key",)),
     (b"webhooks/", ("discord_webhook",)),
@@ -2642,7 +2649,7 @@ class ZeroLeakAuditor:
                 if _after_overlap(match.end()):
                     g4.add(f"{location} [relay_host]: {mask_sensitive(match.group(0))}")
 
-        # Fast per-rule C-speed literal pre-filter for all 17 universal secret regexes.
+        # Fast per-rule C-speed literal pre-filter for all 18 universal secret regexes.
         require_pem_body = in_plugins_dir and (
             is_code or location.lower().endswith("/_conf_schema.json")
         )

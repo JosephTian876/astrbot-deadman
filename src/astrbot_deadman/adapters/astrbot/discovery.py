@@ -34,6 +34,7 @@ from astrbot_deadman.adapters.astrbot.plugin_rules.loader import (
 )
 from astrbot_deadman.adapters.astrbot.umo import (
     MESSAGE_TYPE_FRIEND,
+    MESSAGE_TYPE_GROUP,
     PRIVATE_ONLY_PLATFORMS,
     ParsedUmo,
     discover_owner_ids,
@@ -49,6 +50,7 @@ from astrbot_deadman.adapters.astrbot.umo import (
     normalize_platform_type,
     parse_or_synthesize_group_ref,
     parse_umo,
+    rewrite_group_umo,
 )
 from astrbot_deadman.adapters.base import (
     SecurityPathError,
@@ -92,6 +94,7 @@ _FILENAME_SECRET_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9])" + "xo" + r"x[baprs]-[0-9A-Za-z-]{10,}"),
     re.compile(r"(?<![A-Za-z0-9])" + "AK" + r"IA[0-9A-Z]{16}"),
     re.compile(r"(?<![A-Za-z0-9])" + "hf" + r"_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9])" + "abk" + r"_[A-Za-z0-9_-]{20,}"),
     re.compile(r"(?<![A-Za-z0-9])" + "cli" + r"_[a-fA-F0-9]{12,32}"),
     re.compile(
         r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
@@ -1341,6 +1344,7 @@ def discover_astrbot_context(
         display_name_prio: int = 0,
         pmh_delta: int = 0,
         conv_event_delta: int = 0,
+        observed_umo: str = "",
     ) -> None:
         key = (platform_id, group_id)
         entry = group_records.setdefault(
@@ -1350,6 +1354,7 @@ def discover_astrbot_context(
                 "display_name_prio": 0,
                 "pmh_count": 0,
                 "conv_event_count": 0,
+                "umo_counts": {},
             },
         )
         clean_name = display_name.strip()
@@ -1362,6 +1367,13 @@ def discover_astrbot_context(
             entry["pmh_count"] += pmh_delta
         if conv_event_delta > 0:
             entry["conv_event_count"] += conv_event_delta
+        clean_umo = observed_umo.strip()
+        if clean_umo:
+            umo_counts: Dict[str, int] = entry["umo_counts"]
+            delta = (pmh_delta if pmh_delta > 0 else 0) + (
+                conv_event_delta if conv_event_delta > 0 else 0
+            )
+            umo_counts[clean_umo] = umo_counts.get(clean_umo, 0) + delta
 
     def _register_private_chat(
         parsed: ParsedUmo,
@@ -1457,12 +1469,17 @@ def discover_astrbot_context(
             private_umos.add(parsed.canonical)
             raw_private_dm_session_ids.add(parsed.session_id)
             return
+        sanitized_umo = (
+            rewrite_group_umo(parsed, group_id, preserve_topic_suffix=True)
+            or f"{parsed.platform_id}:{MESSAGE_TYPE_GROUP}:{group_id}"
+        )
         _register_group(
             parsed.platform_id,
             group_id,
             display_name=display_name,
             display_name_prio=display_name_prio,
             conv_event_delta=conv_event_delta,
+            observed_umo=sanitized_umo,
         )
         emb_sender = extract_sender_id_from_umo(
             parsed, owner_ids, platform_types=platform_types
@@ -1542,7 +1559,17 @@ def discover_astrbot_context(
                                 parsed_u, owner_ids, platform_types=platform_types
                             )
                             if gid_u and sid not in owner_ids:
-                                _register_group(parsed_u.platform_id, gid_u)
+                                sanitized_u = (
+                                    rewrite_group_umo(
+                                        parsed_u, gid_u, preserve_topic_suffix=True
+                                    )
+                                    or f"{parsed_u.platform_id}:{MESSAGE_TYPE_GROUP}:{gid_u}"
+                                )
+                                _register_group(
+                                    parsed_u.platform_id,
+                                    gid_u,
+                                    observed_umo=sanitized_u,
+                                )
                                 group_senders_by_group.setdefault(
                                     (parsed_u.platform_id, gid_u), set()
                                 ).add(sid)
@@ -1819,7 +1846,18 @@ def discover_astrbot_context(
                                     raw_private_dm_session_ids.add(parsed_uid.session_id)
                                     continue
                                 canon_pid, canonical_gid = ref
-                                _register_group(canon_pid, canonical_gid, pmh_delta=cnt)
+                                sanitized_pmh_umo = (
+                                    rewrite_group_umo(
+                                        parsed_uid, canonical_gid, preserve_topic_suffix=True
+                                    )
+                                    or f"{canon_pid}:{MESSAGE_TYPE_GROUP}:{canonical_gid}"
+                                )
+                                _register_group(
+                                    canon_pid,
+                                    canonical_gid,
+                                    pmh_delta=cnt,
+                                    observed_umo=sanitized_pmh_umo,
+                                )
                                 group_pmh_user_ids.setdefault(
                                     (canon_pid, canonical_gid), set()
                                 ).add((pid, uid))
@@ -1862,15 +1900,33 @@ def discover_astrbot_context(
                                 continue
                             canon_pid, canonical_gid = ref
 
+                            bare_sanitized_umo = (
+                                rewrite_group_umo(
+                                    ParsedUmo(canon_pid, MESSAGE_TYPE_GROUP, uid),
+                                    canonical_gid,
+                                    preserve_topic_suffix=True,
+                                )
+                                or f"{canon_pid}:{MESSAGE_TYPE_GROUP}:{canonical_gid}"
+                            )
                             if (canon_pid, canonical_gid) in group_records:
-                                _register_group(canon_pid, canonical_gid, pmh_delta=cnt)
+                                _register_group(
+                                    canon_pid,
+                                    canonical_gid,
+                                    pmh_delta=cnt,
+                                    observed_umo=bare_sanitized_umo,
+                                )
                                 group_pmh_user_ids.setdefault(
                                     (canon_pid, canonical_gid), set()
                                 ).add((pid, uid))
                             elif uid not in raw_private_dm_session_ids and (
                                 non_self > 0 or "#" in uid or uid.startswith("room%")
                             ):
-                                _register_group(canon_pid, canonical_gid, pmh_delta=cnt)
+                                _register_group(
+                                    canon_pid,
+                                    canonical_gid,
+                                    pmh_delta=cnt,
+                                    observed_umo=bare_sanitized_umo,
+                                )
                                 group_pmh_user_ids.setdefault(
                                     (canon_pid, canonical_gid), set()
                                 ).add((pid, uid))
@@ -1955,6 +2011,16 @@ def discover_astrbot_context(
         if wl:
             whitelisted_group_ids.add(gid)
             whitelisted_group_member_ids.update(group_senders_by_group.get((pid, gid), ()))
+        default_umo = f"{pid}:{MESSAGE_TYPE_GROUP}:{gid}"
+        umo_counts: Dict[str, int] = info["umo_counts"]
+        if umo_counts:
+            # Prefer highest observed activity; break ties by plain non-topic UMO, then lex order.
+            resolved_umo = min(
+                umo_counts.items(),
+                key=lambda kv: (-kv[1], "#" in kv[0], kv[0]),
+            )[0]
+        else:
+            resolved_umo = default_umo
         discovered_groups.append(
             DiscoveredGroup(
                 platform_id=pid,
@@ -1964,6 +2030,8 @@ def discover_astrbot_context(
                 whitelisted=wl,
                 platform_enabled=p_enabled,
                 is_inactive=is_inactive,
+                umo=resolved_umo,
+                platform_type=platform_types.get(pid, ""),
             )
         )
     discovered_groups.sort(
@@ -2370,11 +2438,253 @@ def discover_astrbot(
     ).summary
 
 
+_BOT_SELF_SENDER_IDS = frozenset({"bot", "astrbot", "system", "self"})
+_BOT_SELF_CONFIG_KEYS = ("self_id", "bot_id", "uin", "qq_id")
+
+
+def _extract_platform_self_ids(
+    cmd_config: Optional[Mapping[str, Any]],
+    platform_id: str,
+) -> Set[str]:
+    """Extract configured bot self IDs (if any) for ``platform_id`` from AstrBot config."""
+    found: Set[str] = set()
+    if not isinstance(cmd_config, Mapping):
+        return found
+    platforms = cmd_config.get("platform")
+    if not isinstance(platforms, list):
+        return found
+    for entry in platforms:
+        if not isinstance(entry, Mapping):
+            continue
+        pid = str(entry.get("id") or "").strip()
+        if pid != platform_id:
+            continue
+        for key in _BOT_SELF_CONFIG_KEYS:
+            val = entry.get(key)
+            if val is None or isinstance(val, bool):
+                continue
+            cleaned = str(val).strip()
+            if cleaned:
+                found.add(cleaned)
+    return found
+
+
+def discover_group_recent_members(
+    data_dir: Union[str, Path],
+    platform_id: str,
+    group_id: str,
+    *,
+    limit: int = 50,
+    exclude_sender_ids: Collection[str] = (),
+) -> List[Dict[str, str]]:
+    """Query ``platform_message_history`` strictly read-only for recent non-bot group members.
+
+    Intended ONLY for explicit on-demand invocation by local authenticated UI pickers.
+    NEVER called by default ``discover_astrbot()`` so default ``DiscoverySummary`` stays
+    free of third-party group member identifiers.
+
+    Returns up to ``limit`` most-recently-seen unique members ordered newest-first, each
+    as ``{"sender_id": str, "sender_name": str, "masked_id": str}``.
+    """
+    cap = min(int(limit), 500)
+    if cap <= 0:
+        return []
+
+    raw_pid = str(platform_id or "").strip()
+    raw_gid = str(group_id or "").strip()
+    if not raw_gid:
+        return []
+
+    root = Path(data_dir).expanduser()
+    if not root.is_dir():
+        return []
+    main_db_path = root / "data_v4.db"
+    if not main_db_path.is_file() or not _is_within_root(main_db_path, root):
+        return []
+
+    # Best-effort read-only config inspection for platform types, owners & configured bot self IDs.
+    platform_types: Dict[str, str] = {}
+    owner_ids: Set[str] = set()
+    self_ids: Set[str] = {
+        str(item).strip() for item in exclude_sender_ids if item is not None and str(item).strip()
+    }
+    cmd_cfg_path = root / "cmd_config.json"
+    cmd_cfg_data = (
+        _read_json_file(cmd_cfg_path)
+        if cmd_cfg_path.is_file() and _is_within_root(cmd_cfg_path, root)
+        else None
+    )
+    if cmd_cfg_data is not None:
+        platform_types.update(extract_platform_types_from_config(cmd_cfg_data))
+        owner_ids.update(discover_owner_ids(cmd_cfg_data))
+
+    config_dir = root / "config"
+    abconf_datas: List[Dict[str, Any]] = []
+    if config_dir.is_dir() and _is_within_root(config_dir, root):
+        for cfg_file in sorted(config_dir.glob("abconf_*.json")):
+            if not cfg_file.is_file() or not _is_within_root(cfg_file, root):
+                continue
+            ab_data = _read_json_file(cfg_file)
+            if ab_data is not None:
+                abconf_datas.append(ab_data)
+                platform_types.update(extract_platform_types_from_config(ab_data))
+                owner_ids.update(discover_owner_ids(ab_data))
+
+    # Normalize target (platform_id, canonical group_id, optional Telegram #thread_id).
+    parsed_target = parse_umo(raw_gid)
+    target_topic = ""
+    if parsed_target is not None:
+        if (
+            is_private_umo(parsed_target, platform_types=platform_types)
+            or not parsed_target.is_group
+        ):
+            return []
+        target_pid = parsed_target.platform_id
+        if "#" in parsed_target.session_id:
+            target_topic = parsed_target.session_id.split("#", 1)[1].strip()
+        target_base_gid = (
+            extract_group_id(parsed_target, owner_ids, platform_types=platform_types) or ""
+        )
+    else:
+        if not raw_pid or raw_gid.startswith("webchat!"):
+            return []
+        if "#" in raw_gid:
+            target_topic = raw_gid.split("#", 1)[1].strip()
+        ref = parse_or_synthesize_group_ref(
+            raw_pid, raw_gid, platform_types, owner_ids=owner_ids
+        )
+        if ref is None:
+            return []
+        target_pid, target_base_gid = ref
+
+    if not target_pid or not target_base_gid:
+        return []
+
+    if cmd_cfg_data is not None:
+        self_ids.update(_extract_platform_self_ids(cmd_cfg_data, target_pid))
+    for ab_data in abconf_datas:
+        self_ids.update(_extract_platform_self_ids(ab_data, target_pid))
+
+    members: List[Dict[str, str]] = []
+    member_index: Dict[str, int] = {}
+    missing_name_count = 0
+
+    try:
+        with closing(_open_sqlite_readonly(main_db_path)) as conn:
+            if "platform_message_history" not in _existing_tables(conn):
+                return []
+            pmh_cols = _table_columns(conn, "platform_message_history")
+            if not {"platform_id", "user_id", "sender_id"}.issubset(pmh_cols):
+                return []
+
+            has_sname = "sender_name" in pmh_cols
+            has_created_at = "created_at" in pmh_cols
+            has_id = "id" in pmh_cols
+            has_role = "role" in pmh_cols
+
+            sel_sname = "sender_name" if has_sname else "NULL AS sender_name"
+            sel_role = "role" if has_role else "NULL AS role"
+            if has_created_at and has_id:
+                order_clause = "created_at DESC, id DESC"
+            elif has_created_at:
+                order_clause = "created_at DESC, rowid DESC"
+            elif has_id:
+                order_clause = "id DESC"
+            else:
+                order_clause = "rowid DESC"
+
+            sql = (
+                f"SELECT user_id, sender_id, {sel_sname}, {sel_role} "
+                "FROM platform_message_history "
+                "WHERE platform_id = ? "
+                "  AND user_id IS NOT NULL "
+                "  AND INSTR(user_id, ?) > 0 "
+                "  AND sender_id IS NOT NULL "
+                "  AND TRIM(sender_id) != '' "
+                f"ORDER BY {order_clause}"
+            )
+            cursor = conn.execute(sql, (target_pid, target_base_gid))
+            scanned_rows = 0
+            post_cap_backfill_rows = 0
+            max_total_scan = 50000
+            max_post_cap_backfill = 500
+
+            for row in cursor:
+                scanned_rows += 1
+                if scanned_rows > max_total_scan:
+                    break
+
+                row_uid = str(row["user_id"] or "").strip()
+                row_ref = parse_or_synthesize_group_ref(
+                    target_pid, row_uid, platform_types, owner_ids=owner_ids
+                )
+                if row_ref != (target_pid, target_base_gid):
+                    continue
+
+                if target_topic:
+                    parsed_row = parse_umo(row_uid)
+                    row_sess = parsed_row.session_id if parsed_row is not None else row_uid
+                    if "#" not in row_sess or row_sess.split("#", 1)[1].strip() != target_topic:
+                        continue
+
+                role_val = str(row["role"] or "").strip().lower()
+                if role_val in ("assistant", "system", "bot"):
+                    continue
+
+                sid = str(row["sender_id"] or "").strip()
+                sname = str(row["sender_name"] or "").strip()
+                if not sid:
+                    continue
+                if sid.lower() in _BOT_SELF_SENDER_IDS or sid in self_ids:
+                    continue
+                if sname.lower() == "bot":
+                    continue
+
+                existing_idx = member_index.get(sid)
+                if existing_idx is None:
+                    if len(members) < cap:
+                        member_index[sid] = len(members)
+                        members.append(
+                            {
+                                "sender_id": sid,
+                                "sender_name": sname,
+                                "masked_id": mask_private_id(sid),
+                            }
+                        )
+                        if not sname:
+                            missing_name_count += 1
+                        if len(members) >= cap and missing_name_count == 0:
+                            break
+                    else:
+                        post_cap_backfill_rows += 1
+                        if (
+                            missing_name_count == 0
+                            or post_cap_backfill_rows >= max_post_cap_backfill
+                        ):
+                            break
+                else:
+                    if sname and not members[existing_idx]["sender_name"]:
+                        members[existing_idx]["sender_name"] = sname
+                        missing_name_count = max(0, missing_name_count - 1)
+                        if len(members) >= cap and missing_name_count == 0:
+                            break
+                    elif len(members) >= cap:
+                        post_cap_backfill_rows += 1
+                        if post_cap_backfill_rows >= max_post_cap_backfill:
+                            break
+    except sqlite3.Error as exc:
+        logger.debug("discover_group_recent_members read-only query failed: %s", exc)
+        return []
+
+    return members
+
+
 __all__ = [
     "AstrBotDiscoveryContext",
     "detect_astrbot_version",
     "discover_astrbot",
     "discover_astrbot_context",
+    "discover_group_recent_members",
     "extract_plugin_metadata",
     "parse_plugin_metadata_yaml",
 ]

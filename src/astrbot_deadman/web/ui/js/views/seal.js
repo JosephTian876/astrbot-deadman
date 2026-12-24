@@ -12,6 +12,7 @@
 
 import * as api from '../api.js';
 import * as store from '../store.js';
+import { classifyEndpointReachability } from '../store.js';
 import { t, getLang } from '../i18n.js';
 import { setDrawerOpen, bindDrawerToggle } from '../ui/drawer.js';
 import { openModal, closeModal } from '../ui/modal.js';
@@ -399,6 +400,74 @@ async function handleConfirmUnlock() {
   }
 }
 
+function renderPostReleaseBreakdown() {
+  const el = $('seal-post-release-breakdown');
+  if (!el) return;
+  const st = store.getState();
+  const notif = st.draft?.notifications || {};
+  const contacts = Array.isArray(notif.post_release_contacts) ? notif.post_release_contacts : [];
+  const emails = Array.isArray(notif.post_release_emails) ? notif.post_release_emails : [];
+  const imTargets = Array.isArray(notif.post_release_im_targets) ? notif.post_release_im_targets : [];
+  const inheritedAstrbotUrl = String(notif.astrbot_im?.api_url || '').trim();
+  const hasSmtpHost = Boolean(String(notif.email?.smtp_host || '').trim());
+
+  let cloudCount = 0;
+  let localOnlyCount = 0;
+
+  contacts.forEach((c) => {
+    if (!c || c.enabled === false) return;
+    const rawUrl = String(c.url || '').trim();
+    const hasConfiguredEndpoint = Boolean(rawUrl || c.url_secret_key || c.has_url || c.secret_key);
+    if (!hasConfiguredEndpoint) return;
+    if (/^https?:\/\//i.test(rawUrl) && classifyEndpointReachability(rawUrl) === 'local_only') {
+      localOnlyCount += 1;
+    } else {
+      cloudCount += 1;
+    }
+  });
+
+  if (hasSmtpHost) {
+    cloudCount += emails.filter((addr) => String(addr || '').trim()).length;
+  }
+
+  imTargets.forEach((item) => {
+    if (!item || item.enabled === false) return;
+    const directUrl = String(item.endpoint_url || '').trim();
+    const resolvedUrl = directUrl || (item.engine === 'onebot_v11' ? '' : inheritedAstrbotUrl);
+    const reach = typeof classifyEndpointReachability === 'function'
+      ? classifyEndpointReachability(resolvedUrl)
+      : String(item.reachability || 'local_only');
+    if (reach === 'public_https') {
+      cloudCount += 1;
+    } else {
+      localOnlyCount += 1;
+    }
+  });
+
+  if (cloudCount === 0 && localOnlyCount === 0 && !store.isDirty()) {
+    const summary = st.bootstrap?.cloud_post_release_summary;
+    if (summary && typeof summary === 'object') {
+      cloudCount = Number(summary.cloud_syncable) || 0;
+      localOnlyCount = Number(summary.local_only) || 0;
+    }
+  }
+
+  if (cloudCount === 0 && localOnlyCount === 0) {
+    el.textContent = t('seal.sync_breakdown_empty');
+    el.classList.remove('is-hidden');
+    return;
+  }
+
+  if (cloudCount > 0 && localOnlyCount > 0) {
+    el.textContent = t('seal.sync_breakdown_both', { cloud: cloudCount, local: localOnlyCount });
+  } else if (localOnlyCount > 0) {
+    el.textContent = t('seal.sync_breakdown_local_only', { local: localOnlyCount });
+  } else {
+    el.textContent = t('seal.sync_breakdown_cloud_only', { cloud: cloudCount });
+  }
+  el.classList.remove('is-hidden');
+}
+
 /* ==========================================================================
    Main Seal View Renderer
    ========================================================================== */
@@ -553,6 +622,7 @@ export function renderSealView() {
     btnDisarm.disabled = locked;
   }
 
+  renderPostReleaseBreakdown();
   refreshPasswordToggles($('view-seal'));
 }
 
@@ -648,4 +718,9 @@ export function initSeal(callbacks = {}) {
     });
   }
   bind('btn-confirm-unlock', handleConfirmUnlock);
+
+  // Keep Seal post-release breakdown reactive to Rules draft edits
+  store.subscribe(() => {
+    renderPostReleaseBreakdown();
+  }, ['draft', 'bootstrap']);
 }

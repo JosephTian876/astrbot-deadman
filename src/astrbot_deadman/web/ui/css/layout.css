@@ -804,6 +804,102 @@ button.save-bar-tag:focus-visible {
   color: var(--text-secondary);
 }
 
+/* ==========================================================================
+   Post-Release IM Farewell Target Cards, Reachability Pills & Seal Breakdown
+   100% tokens.css var(--*) — ZERO hardcoded color literals!
+   ========================================================================== */
+.im-target-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 11px 13px;
+  border-left: 3px solid var(--border-strong);
+  transition:
+    background-color var(--dur-fast) var(--ease-mechanical),
+    border-color var(--dur-fast) var(--ease-mechanical);
+}
+
+.im-target-row:hover {
+  background: var(--surface-panel-hover);
+  border-color: var(--border-hover);
+}
+
+.im-target-row.is-cloud {
+  border-left-color: var(--led-ok);
+}
+
+.im-target-row.is-local {
+  border-left-color: var(--led-warn);
+}
+
+.im-target-row.is-disabled {
+  opacity: 0.68;
+  border-left-color: var(--led-idle);
+}
+
+.im-target-top,
+.im-target-bottom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.im-target-head-left,
+.im-target-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 7px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.im-target-id-label {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.reach-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: help;
+}
+
+.reach-pill.is-cloud {
+  color: var(--ok-text);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+
+.reach-pill.is-local,
+.reach-pill.is-http {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.reach-pill.is-invalid {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.seal-sync-breakdown {
+  margin: 4px 0 0 24px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .task-main {
   display: flex;
   flex-direction: column;
@@ -1881,5 +1977,36 @@ button.save-bar-tag:focus-visible {
     justify-content: space-between;
     padding-top: 9px;
     border-top: 1px solid var(--border-hairline);
+  }
+
+  .im-target-row {
+    padding: 10px 11px;
+  }
+
+  .im-target-bottom {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .im-target-meta {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .im-target-row .channel-actions {
+    width: 100%;
+    justify-content: flex-end;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-hairline);
+    gap: 6px;
+  }
+
+  .im-target-id-label {
+    max-width: 100%;
+  }
+
+  .seal-sync-breakdown {
+    margin-left: 0;
   }
 }

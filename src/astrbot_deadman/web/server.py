@@ -19,6 +19,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -49,13 +50,19 @@ from typing import (
 )
 
 from astrbot_deadman import APP_NAME, __version__
-from astrbot_deadman.adapters.astrbot.discovery import discover_astrbot
+from astrbot_deadman.adapters.astrbot.discovery import (
+    discover_astrbot,
+    discover_group_recent_members,
+)
 from astrbot_deadman.adapters.astrbot.umo import is_private_whitelisted, mask_private_id
 from astrbot_deadman.adapters.folder import FolderAdapter
 from astrbot_deadman.core.config import (
     CLOUD_CHECK_INTERVALS,
+    IM_TARGET_ENGINES,
+    IM_TARGET_TYPES,
     ConfigValidationError,
     DeadmanConfig,
+    PostReleaseImTargetConfig,
     load_config,
     save_config,
 )
@@ -93,9 +100,18 @@ from astrbot_deadman.core.models import (
     utc_now,
 )
 from astrbot_deadman.core.notifier import (
+    DEFAULT_DRILL_BANNER,
+    SUPPORTED_ONEBOT_PROBE_ACTIONS,
     SUPPORTED_WEBHOOK_PROVIDERS,
+    AstrBotOpenApiChannel,
+    OneBotV11Channel,
     UniversalWebhookChannel,
+    classify_endpoint_reachability,
+    is_cloud_syncable_url,
+    mask_numeric_id,
+    probe_onebot_v11,
 )
+from astrbot_deadman.core.notifier import scrub_secrets as scrub_notifier_secrets
 from astrbot_deadman.core.runtime import bundle_asset_path, is_frozen, runtime_base_dir
 from astrbot_deadman.core.scheduler import create_scheduler_provider
 from astrbot_deadman.core.secret_store import create_default_secret_store, scrub_secret
@@ -120,9 +136,46 @@ DEMO_SSE_STEP_DELAY_SECONDS = 0.32
 CONSOLE_SERVER_META_FILENAME = "console_server.json"
 WEBHOOK_URL_MASK_TOKEN = "••••"
 WEBHOOK_URL_SECRET_PREFIX = "webhook_url_"
+IM_TOKEN_SECRET_PREFIX = "im_token_"
+CLOUD_SECRET_MAX_BYTES = 48 * 1024
 _WEBHOOK_COMPUTED_KEYS = frozenset({"url_masked", "has_url", "has_secret"})
+_IM_TARGET_COMPUTED_KEYS = frozenset(
+    {"has_token", "endpoint_masked", "reachability", "is_cloud_syncable", "token"}
+)
+_DEFAULT_RESERVED_IM_SECRET_KEYS = frozenset(
+    {
+        "github_pat",
+        "smtp_password",
+        "archive_passphrase",
+        "console_auth_token",
+        "webhook_keepalive_token",
+        "astrbot_openapi_key",
+    }
+)
 _SECRET_KEY_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _WEBHOOK_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+class CloudSecretBundleTooLargeError(ValueError):
+    """Raised when a serialized GitHub Actions secret JSON exceeds the 48 KiB limit."""
+
+    def __init__(self, size_bytes: int, limit_bytes: int = CLOUD_SECRET_MAX_BYTES) -> None:
+        self.size_bytes = int(size_bytes)
+        self.limit_bytes = int(limit_bytes)
+        self.error_code = "cloud_secret_too_large"
+        super().__init__(
+            f"Serialized cloud secret JSON ({self.size_bytes} bytes) exceeds "
+            f"the GitHub Actions secret limit of {self.limit_bytes} bytes (48 KiB)."
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": False,
+            "error": self.error_code,
+            "detail": str(self),
+            "size_bytes": self.size_bytes,
+            "limit_bytes": self.limit_bytes,
+        }
 
 ARM_CONFIRM_PHRASES = frozenset({"确认启用", "confirm arm"})
 UNLOCK_CONFIRM_PHRASES = frozenset({"确认解除锁定", "unlock", "unlock-post-trigger"})
@@ -165,6 +218,25 @@ def get_bundle_ui_dir() -> Path:
 def _parse_bool_flag(raw: Optional[str]) -> bool:
     """Parse common truthy query/form flags (``1``, ``true``, ``yes``)."""
     return (raw or "").strip().lower() in ("1", "true", "yes")
+
+
+def _clamp_timeout_seconds(
+    raw_value: Any,
+    *,
+    default: float = 20.0,
+    minimum: float = 1.0,
+    maximum: float = 60.0,
+) -> float:
+    """Safely parse and clamp HTTP timeout_seconds into ``[minimum, maximum]``."""
+    if raw_value is None or isinstance(raw_value, bool) or raw_value == "":
+        return float(default)
+    try:
+        parsed = float(raw_value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(parsed):
+        return float(default)
+    return max(float(minimum), min(float(maximum), parsed))
 
 
 def _decode_and_check_static_path(raw_path: str) -> Tuple[Optional[Tuple[str, ...]], int, str]:
@@ -415,9 +487,88 @@ def _collect_existing_webhook_url_keys(cfg: DeadmanConfig) -> set[str]:
     return keys
 
 
+def _reserved_non_webhook_secret_keys_for_cfg(cfg: DeadmanConfig) -> frozenset[str]:
+    """Return all non-webhook secret keys (core secrets + IM token keys) blocked for webhooks."""
+    keys: set[str] = set(_DEFAULT_RESERVED_IM_SECRET_KEYS)
+    for k in (
+        cfg.github.token_secret_key,
+        cfg.notifications.email.password_secret_key,
+        cfg.archive.encryption_passphrase_key,
+        cfg.activity.webhook_keepalive_token_key,
+        cfg.notifications.astrbot_im.openapi_key_secret,
+        cfg.web.auth_token_secret_key,
+    ):
+        cleaned = (k or "").strip()
+        if cleaned:
+            keys.add(cleaned)
+    for im_target in cfg.notifications.post_release_im_targets:
+        cleaned = (im_target.token_secret_key or "").strip()
+        if cleaned:
+            keys.add(cleaned)
+    return frozenset(keys)
+
+
+def _is_valid_webhook_secret_key(key: str, reserved_keys: Collection[str]) -> bool:
+    """Return True iff key is safe for webhook ``secret_key`` (blocks core, IM & URL namespaces)."""
+    cleaned = (key or "").strip()
+    if not cleaned:
+        return False
+    if not _is_valid_secret_key(cleaned):
+        return False
+    if cleaned in reserved_keys or cleaned in _DEFAULT_RESERVED_IM_SECRET_KEYS:
+        return False
+    if cleaned.startswith(IM_TOKEN_SECRET_PREFIX):
+        return False
+    if cleaned.startswith(WEBHOOK_URL_SECRET_PREFIX):
+        return False
+    return True
+
+
+def _is_valid_webhook_url_secret_key(
+    key: str,
+    reserved_keys: Collection[str],
+    existing_url_keys: Collection[str] = (),
+) -> bool:
+    """Return True iff key is safe for webhook ``url_secret_key``."""
+    cleaned = (key or "").strip()
+    if not cleaned:
+        return False
+    if not _is_valid_secret_key(cleaned):
+        return False
+    if cleaned in reserved_keys or cleaned in _DEFAULT_RESERVED_IM_SECRET_KEYS:
+        return False
+    if cleaned.startswith(IM_TOKEN_SECRET_PREFIX):
+        return False
+    if cleaned.startswith(WEBHOOK_URL_SECRET_PREFIX):
+        return True
+    return cleaned in existing_url_keys
+
+
+def _resolve_webhook_effective_url(
+    provider: str,
+    resolved_url: str,
+    resolved_secret: str,
+) -> str:
+    """Resolve effective outbound URL for a webhook target (matches UniversalWebhookChannel)."""
+    url = (resolved_url or "").strip()
+    secret = (resolved_secret or "").strip()
+    prov = (provider or "generic").strip().lower()
+    if url.startswith(("http://", "https://")) or "://" in url:
+        return url
+    if prov == "pushplus" and (secret or url):
+        return "https://www.pushplus.plus/send"
+    if prov == "telegram" and (url or secret):
+        return f"https://api.telegram.org/bot{url or secret}/sendMessage"
+    if prov == "serverchan" and (url or secret):
+        return f"https://sctapi.ftqq.com/{url or secret}.send"
+    return url
+
+
 def _serialize_webhook_targets(
     raw_items: Sequence[Mapping[str, Any]],
     lookup_secret: Callable[[str], Optional[str]],
+    *,
+    reserved_keys: Collection[str] = (),
 ) -> List[Dict[str, Any]]:
     """Return API-safe webhook dicts: raw URL is never returned, only host-masked preview."""
     result: List[Dict[str, Any]] = []
@@ -427,12 +578,360 @@ def _serialize_webhook_targets(
         url_secret_key = str(entry.get("url_secret_key") or "").strip()
         effective_url = raw_url
         if not effective_url and url_secret_key:
-            effective_url = (lookup_secret(url_secret_key) or "").strip()
+            if _is_valid_webhook_url_secret_key(
+                url_secret_key, reserved_keys, (url_secret_key,)
+            ):
+                effective_url = (lookup_secret(url_secret_key) or "").strip()
+            else:
+                entry["url_secret_key"] = ""
         entry["url"] = ""
         entry["url_masked"] = _mask_webhook_url(effective_url) if effective_url else ""
         entry["has_url"] = bool(effective_url)
+        entry["mention_all"] = bool(entry.get("mention_all", False))
+        raw_users = entry.get("mention_users")
+        entry["mention_users"] = list(raw_users) if isinstance(raw_users, (list, tuple)) else []
+        entry["custom_message"] = str(entry.get("custom_message") or "")
+        entry["fallback_without_mention"] = bool(entry.get("fallback_without_mention", True))
         result.append(entry)
     return result
+
+
+def _strip_access_token_from_url(raw_url: str) -> Tuple[str, str]:
+    """Strip any ``?access_token=...`` or ``?token=...`` query param from an endpoint URL."""
+    cleaned = str(raw_url or "").strip()
+    if not cleaned:
+        return "", ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return cleaned, ""
+    if not parsed.query:
+        return cleaned, ""
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    kept: List[Tuple[str, str]] = []
+    extracted = ""
+    found_param = False
+    for key, val in pairs:
+        if key.lower() in ("access_token", "token"):
+            found_param = True
+            if val.strip() and not extracted:
+                extracted = val.strip()
+        else:
+            kept.append((key, val))
+    if not found_param:
+        return cleaned, ""
+    new_query = urllib.parse.urlencode(kept)
+    stripped_url = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment)
+    )
+    return stripped_url, extracted
+
+
+def _is_masked_secret_token(raw_token: str) -> bool:
+    """Return True if a submitted token is a masked UI placeholder rather than a raw token."""
+    cleaned = (raw_token or "").strip()
+    if not cleaned:
+        return False
+    if WEBHOOK_URL_MASK_TOKEN in cleaned or cleaned == "...":
+        return True
+    return len(cleaned) >= 4 and set(cleaned) <= {"*", "•"}
+
+
+def _mask_endpoint_url(raw_url: str) -> str:
+    """Return a clean scheme://host[:port][/••••] preview with zero query/userinfo secrets."""
+    cleaned, _qtok = _strip_access_token_from_url(raw_url)
+    if not cleaned:
+        return ""
+    if WEBHOOK_URL_MASK_TOKEN in cleaned:
+        return cleaned
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError:
+        return WEBHOOK_URL_MASK_TOKEN
+    scheme = (parsed.scheme or "").lower()
+    hostname = parsed.hostname
+    if scheme in ("http", "https") and hostname:
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None:
+            host_display = f"{host_display}:{port}"
+        path_clean = (parsed.path or "").strip()
+        if path_clean and path_clean != "/":
+            return f"{scheme}://{host_display}/{WEBHOOK_URL_MASK_TOKEN}"
+        return f"{scheme}://{host_display}"
+    return WEBHOOK_URL_MASK_TOKEN
+
+
+def _make_im_token_secret_key(engine: str, label_or_id: str) -> str:
+    raw_slug = f"{engine}_{label_or_id}".lower()
+    slug = _WEBHOOK_SLUG_RE.sub("_", raw_slug).strip("_")[:32] or "im"
+    return f"{IM_TOKEN_SECRET_PREFIX}pr_{slug}_{secrets.token_hex(6)}"
+
+
+def _collect_existing_im_token_keys(cfg: DeadmanConfig) -> set[str]:
+    keys: set[str] = set()
+    for target in cfg.notifications.post_release_im_targets:
+        key = (target.token_secret_key or "").strip()
+        if key:
+            keys.add(key)
+    return keys
+
+
+def _reserved_non_im_secret_keys_for_cfg(cfg: DeadmanConfig) -> frozenset[str]:
+    keys: set[str] = set(_DEFAULT_RESERVED_IM_SECRET_KEYS)
+    for k in (
+        cfg.github.token_secret_key,
+        cfg.notifications.email.password_secret_key,
+        cfg.archive.encryption_passphrase_key,
+        cfg.activity.webhook_keepalive_token_key,
+        cfg.notifications.astrbot_im.openapi_key_secret,
+        cfg.web.auth_token_secret_key,
+    ):
+        cleaned = (k or "").strip()
+        if cleaned:
+            keys.add(cleaned)
+    for wh in (*cfg.notifications.webhooks, *cfg.notifications.post_release_contacts):
+        for k in (wh.url_secret_key, wh.secret_key):
+            cleaned = (k or "").strip()
+            if cleaned:
+                keys.add(cleaned)
+    return frozenset(keys)
+
+
+def _is_valid_im_token_secret_key(key: str, reserved_keys: Collection[str]) -> bool:
+    """Return True iff key is a safe, non-reserved ``im_token_*`` secret store key."""
+    cleaned = (key or "").strip()
+    if not cleaned:
+        return False
+    if not _is_valid_secret_key(cleaned):
+        return False
+    if cleaned in reserved_keys:
+        return False
+    if cleaned.startswith(WEBHOOK_URL_SECRET_PREFIX):
+        return False
+    return cleaned.startswith(IM_TOKEN_SECRET_PREFIX)
+
+
+def _resolve_astrbot_openapi_key(
+    cfg: DeadmanConfig,
+    secret_store: SecretStore,
+) -> str:
+    """Resolve the configured AstrBot OpenAPI key from SecretStore or optional key file."""
+    im_cfg = cfg.notifications.astrbot_im
+    key_secret = (im_cfg.openapi_key_secret or "").strip()
+    if key_secret:
+        found = (secret_store.get(key_secret) or "").strip()
+        if found:
+            return found
+    key_file = (im_cfg.openapi_key_file or "").strip()
+    if key_file:
+        try:
+            key_path = cfg.resolve_path(key_file)
+            if key_path.is_file():
+                return key_path.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            pass
+    return ""
+
+
+def _serialize_im_targets(
+    raw_items: Sequence[Mapping[str, Any]],
+    lookup_secret: Callable[[str], Optional[str]],
+    *,
+    default_astrbot_api_url: str = "",
+    default_astrbot_has_key: bool = False,
+    reserved_keys: Collection[str] = (),
+) -> List[Dict[str, Any]]:
+    """Return API-safe IM target dicts: ZERO raw tokens or ?access_token= ever returned."""
+    default_clean_api_url, _ = _strip_access_token_from_url(default_astrbot_api_url)
+    result: List[Dict[str, Any]] = []
+    for item in raw_items:
+        entry = dict(item)
+        entry.pop("token", None)
+        engine = str(entry.get("engine") or "astrbot_openapi").strip().lower()
+        raw_ep = str(entry.get("endpoint_url") or "").strip()
+        clean_ep, legacy_qtok = _strip_access_token_from_url(raw_ep)
+        entry["endpoint_url"] = clean_ep
+
+        effective_ep = clean_ep
+        if not effective_ep and engine == "astrbot_openapi":
+            effective_ep = default_clean_api_url
+
+        token_secret_key = str(entry.get("token_secret_key") or "").strip()
+        stored_token = ""
+        if token_secret_key and _is_valid_im_token_secret_key(token_secret_key, reserved_keys):
+            stored_token = (lookup_secret(token_secret_key) or "").strip()
+        elif token_secret_key and not _is_valid_im_token_secret_key(
+            token_secret_key, reserved_keys
+        ):
+            entry["token_secret_key"] = ""
+            token_secret_key = ""
+
+        has_token = bool(stored_token or legacy_qtok)
+        if not has_token and engine == "astrbot_openapi" and not token_secret_key:
+            has_token = bool(default_astrbot_has_key)
+
+        reachability = classify_endpoint_reachability(effective_ep)
+        entry["has_token"] = has_token
+        entry["endpoint_masked"] = _mask_endpoint_url(effective_ep) if effective_ep else ""
+        entry["reachability"] = reachability
+        entry["is_cloud_syncable"] = is_cloud_syncable_url(effective_ep, require_https=True)
+        result.append(entry)
+    return result
+
+
+def _prepare_im_targets_for_save(
+    merged_dict: Dict[str, Any],
+    existing_cfg: DeadmanConfig,
+    reserved_keys: Collection[str],
+    *,
+    raw_secrets_in: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, str], set[str]]:
+    """Sanitize ``notifications.post_release_im_targets`` in-place and isolate tokens.
+
+    - Strips any ``?access_token=...`` from ``endpoint_url`` and treats it as submitted token.
+    - Rejects reserved non-IM secret keys (raises ``ConfigValidationError``).
+    - Moves non-empty, non-masked tokens into ``secret_writes`` under ``im_token_pr_*`` keys
+      (or existing valid ``im_token_*`` keys), stripping raw ``token`` before config persistence.
+    """
+    notif = merged_dict.get("notifications")
+    if not isinstance(notif, dict):
+        return {}, _collect_existing_im_token_keys(existing_cfg)
+
+    raw_list = notif.get("post_release_im_targets")
+    if not isinstance(raw_list, list):
+        return {}, _collect_existing_im_token_keys(existing_cfg)
+
+    secret_writes: Dict[str, str] = {}
+    used_keys: set[str] = set()
+    cleaned_list: List[Any] = []
+    pending_secrets = raw_secrets_in or {}
+
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, Mapping):
+            cleaned_list.append(item)
+            continue
+
+        raw_ep = str(item.get("endpoint_url") or "").strip()
+        clean_ep, query_token = _strip_access_token_from_url(raw_ep)
+        submitted_inline_token = str(item.get("token") or "").strip()
+        submitted_key = str(item.get("token_secret_key") or "").strip()
+
+        if submitted_key and not _is_valid_im_token_secret_key(submitted_key, reserved_keys):
+            raise ConfigValidationError(
+                f"notifications.post_release_im_targets[{idx}].token_secret_key "
+                f"rejects reserved or invalid secret key {submitted_key!r}; "
+                f"must be empty or start with '{IM_TOKEN_SECRET_PREFIX}'."
+            )
+
+        entry = {k: v for k, v in item.items() if k not in _IM_TARGET_COMPUTED_KEYS}
+        entry["endpoint_url"] = clean_ep
+        engine = str(entry.get("engine") or "astrbot_openapi").strip().lower() or "astrbot_openapi"
+        label_or_id = str(
+            entry.get("label") or entry.get("target_id") or entry.get("id") or engine
+        ).strip()
+
+        effective_token = ""
+        if submitted_inline_token and not _is_masked_secret_token(submitted_inline_token):
+            effective_token = submitted_inline_token
+        elif query_token and not _is_masked_secret_token(query_token):
+            effective_token = query_token
+        elif submitted_key and submitted_key in pending_secrets:
+            cand = str(pending_secrets.get(submitted_key) or "").strip()
+            if cand and not _is_masked_secret_token(cand):
+                effective_token = cand
+
+        if effective_token:
+            key = submitted_key if (submitted_key and submitted_key not in used_keys) else ""
+            if not key:
+                key = _make_im_token_secret_key(engine, label_or_id)
+            secret_writes[key] = effective_token
+            entry["token_secret_key"] = key
+            used_keys.add(key)
+        elif submitted_key:
+            entry["token_secret_key"] = submitted_key
+            used_keys.add(submitted_key)
+        else:
+            # Migrate any legacy ?access_token= embedded in existing config.json
+            legacy_qtok = ""
+            if idx < len(existing_cfg.notifications.post_release_im_targets):
+                cand_existing = existing_cfg.notifications.post_release_im_targets[idx]
+                _, extracted = _strip_access_token_from_url(cand_existing.endpoint_url)
+                if extracted:
+                    legacy_qtok = extracted
+            if legacy_qtok:
+                key = _make_im_token_secret_key(engine, label_or_id)
+                secret_writes[key] = legacy_qtok
+                entry["token_secret_key"] = key
+                used_keys.add(key)
+            else:
+                entry["token_secret_key"] = ""
+
+        cleaned_list.append(entry)
+
+    notif["post_release_im_targets"] = cleaned_list
+    return secret_writes, used_keys
+
+
+def _compute_cloud_post_release_summary(
+    cfg: DeadmanConfig,
+    lookup_secret: Callable[[str], Optional[str]],
+) -> Dict[str, int]:
+    """Compute live counts of cloud-syncable vs local-only post-release targets."""
+    cloud_syncable = 0
+    local_only = 0
+    reserved_wh_keys = _reserved_non_webhook_secret_keys_for_cfg(cfg)
+    configured_url_keys = _collect_existing_webhook_url_keys(cfg)
+
+    for target in cfg.notifications.post_release_contacts:
+        if not target.enabled:
+            continue
+        resolved_url = target.url.strip()
+        ukey = target.url_secret_key.strip()
+        if (
+            not resolved_url
+            and ukey
+            and _is_valid_webhook_url_secret_key(ukey, reserved_wh_keys, configured_url_keys)
+        ):
+            resolved_url = (lookup_secret(ukey) or "").strip()
+        resolved_secret = ""
+        skey = target.secret_key.strip()
+        if skey and _is_valid_webhook_secret_key(skey, reserved_wh_keys):
+            resolved_secret = (lookup_secret(skey) or "").strip()
+        if not resolved_url and not resolved_secret:
+            continue
+        effective_url = _resolve_webhook_effective_url(
+            target.provider, resolved_url, resolved_secret
+        )
+        if is_cloud_syncable_url(effective_url, require_https=True):
+            cloud_syncable += 1
+        else:
+            local_only += 1
+
+    email_cfg = cfg.notifications.email
+    pr_emails = [addr.strip() for addr in cfg.notifications.post_release_emails if addr.strip()]
+    if pr_emails and email_cfg.smtp_host.strip():
+        cloud_syncable += len(pr_emails)
+
+    default_ab_url, _ = _strip_access_token_from_url(cfg.notifications.astrbot_im.api_url)
+    for im_target in cfg.notifications.post_release_im_targets:
+        if not im_target.enabled:
+            continue
+        clean_ep, _ = _strip_access_token_from_url(im_target.endpoint_url)
+        if not clean_ep and im_target.engine == "astrbot_openapi":
+            clean_ep = default_ab_url
+        if is_cloud_syncable_url(clean_ep, require_https=True):
+            cloud_syncable += 1
+        else:
+            local_only += 1
+
+    return {
+        "cloud_syncable": cloud_syncable,
+        "local_only": local_only,
+    }
 
 
 def _prepare_webhook_targets_for_save(
@@ -442,6 +941,8 @@ def _prepare_webhook_targets_for_save(
 ) -> Tuple[Dict[str, str], set[str]]:
     """Sanitize webhook lists in-place, moving raw URLs into secret_store updates.
 
+    Raises ``ConfigValidationError`` if ``secret_key`` or ``url_secret_key`` attempts to
+    reference reserved core secrets or cross-namespace ``im_token_*`` / ``webhook_url_*`` keys.
     Returns ``(secret_writes, active_url_secret_keys)``. Callers must apply
     ``secret_writes`` only after ``DeadmanConfig.validate()`` succeeds.
     """
@@ -469,18 +970,33 @@ def _prepare_webhook_targets_for_save(
             entry = {k: v for k, v in item.items() if k not in _WEBHOOK_COMPUTED_KEYS}
             submitted_url = str(entry.get("url") or "").strip()
             submitted_key = str(entry.get("url_secret_key") or "").strip()
+            submitted_secret_key = str(entry.get("secret_key") or "").strip()
             provider = str(entry.get("provider") or "generic").strip().lower() or "generic"
             name = str(entry.get("name") or provider).strip()
 
+            if submitted_secret_key and not _is_valid_webhook_secret_key(
+                submitted_secret_key, reserved_keys
+            ):
+                raise ConfigValidationError(
+                    f"notifications.{field_name}[{idx}].secret_key rejects reserved "
+                    f"or cross-namespace secret key {submitted_secret_key!r}."
+                )
+            entry["secret_key"] = submitted_secret_key
+
             if submitted_key and (
                 not _is_valid_secret_key(submitted_key)
-                or (
-                    submitted_key not in existing_keys
-                    and (
-                        not submitted_key.startswith(WEBHOOK_URL_SECRET_PREFIX)
-                        or submitted_key in reserved_keys
-                    )
+                or submitted_key in reserved_keys
+                or submitted_key in _DEFAULT_RESERVED_IM_SECRET_KEYS
+                or submitted_key.startswith(IM_TOKEN_SECRET_PREFIX)
+            ):
+                raise ConfigValidationError(
+                    f"notifications.{field_name}[{idx}].url_secret_key rejects reserved "
+                    f"or cross-namespace secret key {submitted_key!r}."
                 )
+
+            if submitted_key and (
+                submitted_key not in existing_keys
+                and not submitted_key.startswith(WEBHOOK_URL_SECRET_PREFIX)
             ):
                 submitted_key = ""
 
@@ -1120,21 +1636,43 @@ def build_cloud_notify_bundle(
     *,
     post_release: bool = False,
 ) -> Dict[str, Any]:
-    """Build JSON payload for DEADMAN_CLOUD_NOTIFY_JSON or DEADMAN_POST_RELEASE_JSON."""
+    """Build JSON payload for DEADMAN_CLOUD_NOTIFY_JSON or DEADMAN_POST_RELEASE_JSON.
+
+    Enforces strict cloud reachability filtering (``is_cloud_syncable_url(..., require_https=True)``
+    for webhooks and ``post_release_im_targets``), blocks cross-namespace/reserved secret keys,
+    and validates that the serialized JSON payload stays strictly below the 48 KiB GitHub Secret
+    limit.
+    """
     targets = (
         cfg.notifications.post_release_contacts if post_release else cfg.notifications.webhooks
     )
+    reserved_wh_keys = _reserved_non_webhook_secret_keys_for_cfg(cfg)
+    configured_url_keys = _collect_existing_webhook_url_keys(cfg)
     serialized_webhooks: List[Dict[str, Any]] = []
+    cloud_syncable_webhooks = 0
+    skipped_local_only_webhooks = 0
     for target in targets:
         if not target.enabled:
             continue
         resolved_url = target.url.strip()
-        if not resolved_url and target.url_secret_key.strip():
-            resolved_url = (secret_store.get(target.url_secret_key.strip()) or "").strip()
+        ukey = target.url_secret_key.strip()
+        if (
+            not resolved_url
+            and ukey
+            and _is_valid_webhook_url_secret_key(ukey, reserved_wh_keys, configured_url_keys)
+        ):
+            resolved_url = (secret_store.get(ukey) or "").strip()
         resolved_secret = ""
-        if target.secret_key.strip():
-            resolved_secret = (secret_store.get(target.secret_key.strip()) or "").strip()
+        skey = target.secret_key.strip()
+        if skey and _is_valid_webhook_secret_key(skey, reserved_wh_keys):
+            resolved_secret = (secret_store.get(skey) or "").strip()
         if not resolved_url and not resolved_secret:
+            continue
+        effective_url = _resolve_webhook_effective_url(
+            target.provider, resolved_url, resolved_secret
+        )
+        if not is_cloud_syncable_url(effective_url, require_https=True):
+            skipped_local_only_webhooks += 1
             continue
         serialized_webhooks.append(
             {
@@ -1146,8 +1684,13 @@ def build_cloud_notify_bundle(
                 "chat_id": target.chat_id,
                 "events": list(target.events),
                 "timeout_seconds": int(target.timeout_seconds),
+                "mention_all": bool(target.mention_all),
+                "mention_users": list(target.mention_users),
+                "custom_message": str(target.custom_message or ""),
+                "fallback_without_mention": bool(target.fallback_without_mention),
             }
         )
+        cloud_syncable_webhooks += 1
 
     bundle: Dict[str, Any] = {"webhooks": serialized_webhooks}
     email_cfg = cfg.notifications.email
@@ -1171,6 +1714,73 @@ def build_cloud_notify_bundle(
             "to_addrs": to_addrs,
             "timeout_seconds": int(email_cfg.timeout_seconds),
         }
+
+    if post_release:
+        reserved_keys = _reserved_non_im_secret_keys_for_cfg(cfg)
+        default_ab_url, default_ab_qtok = _strip_access_token_from_url(
+            cfg.notifications.astrbot_im.api_url
+        )
+        default_ab_key = _resolve_astrbot_openapi_key(cfg, secret_store) or default_ab_qtok
+        serialized_im_targets: List[Dict[str, Any]] = []
+        cloud_syncable_im_targets = 0
+        skipped_local_only_im_targets = 0
+
+        for im_target in cfg.notifications.post_release_im_targets:
+            if not im_target.enabled:
+                continue
+            clean_ep, query_tok = _strip_access_token_from_url(im_target.endpoint_url)
+            if not clean_ep and im_target.engine == "astrbot_openapi":
+                clean_ep = default_ab_url
+            if not is_cloud_syncable_url(clean_ep, require_https=True):
+                skipped_local_only_im_targets += 1
+                continue
+
+            resolved_token = ""
+            tok_key = (im_target.token_secret_key or "").strip()
+            if tok_key and _is_valid_im_token_secret_key(tok_key, reserved_keys):
+                resolved_token = (secret_store.get(tok_key) or "").strip()
+            if not resolved_token and query_tok:
+                resolved_token = query_tok
+            if not resolved_token and im_target.engine == "astrbot_openapi" and not tok_key:
+                resolved_token = default_ab_key
+
+            serialized_im_targets.append(
+                {
+                    "id": im_target.id,
+                    "label": im_target.label or im_target.target_id or im_target.engine,
+                    "enabled": True,
+                    "engine": im_target.engine,
+                    "target_type": im_target.target_type,
+                    "target_id": im_target.target_id,
+                    "endpoint_url": clean_ep,
+                    "token": resolved_token,
+                    "mention_all": bool(im_target.effective_mention_all),
+                    "mention_users": list(im_target.effective_mention_users),
+                    "custom_message": str(im_target.custom_message or ""),
+                    "fallback_without_mention": bool(im_target.fallback_without_mention),
+                    "timeout_seconds": int(im_target.timeout_seconds),
+                }
+            )
+            cloud_syncable_im_targets += 1
+
+        bundle["im_targets"] = serialized_im_targets
+        if cfg.profile.bot_name.strip():
+            bundle["bot_name"] = cfg.profile.bot_name.strip()
+        if cfg.github.release_tag.strip():
+            bundle["release_tag"] = cfg.github.release_tag.strip()
+        if cfg.archive.restore_guide_name.strip():
+            bundle["restore_guide_name"] = cfg.archive.restore_guide_name.strip()
+        bundle["meta"] = {
+            "cloud_syncable_im_targets": cloud_syncable_im_targets,
+            "skipped_local_only_im_targets": skipped_local_only_im_targets,
+            "cloud_syncable_webhooks": cloud_syncable_webhooks,
+            "skipped_local_only_webhooks": skipped_local_only_webhooks,
+        }
+
+    encoded_size = len(json.dumps(bundle, ensure_ascii=False).encode("utf-8"))
+    if encoded_size >= CLOUD_SECRET_MAX_BYTES:
+        raise CloudSecretBundleTooLargeError(encoded_size, CLOUD_SECRET_MAX_BYTES)
+
     return bundle
 
 
@@ -1426,11 +2036,15 @@ def bootstrap_private_repository(
     local_msg_path.write_text(files["MESSAGE.md"], encoding="utf-8", newline="\n")
 
     secret_results: Dict[str, Any] = {}
+    pr_sync_meta: Dict[str, int] = {}
     if sync_secrets:
         rel_res = client.set_actions_secret(SECRET_RELEASE_TOKEN, active_token)
         secret_results[SECRET_RELEASE_TOKEN] = rel_res.to_dict()
         if sync_cloud_notify:
-            notify_bundle = build_cloud_notify_bundle(cfg, secret_store, post_release=False)
+            try:
+                notify_bundle = build_cloud_notify_bundle(cfg, secret_store, post_release=False)
+            except CloudSecretBundleTooLargeError as exc:
+                return 400, exc.to_dict()
             if notify_bundle.get("webhooks") or notify_bundle.get("email"):
                 cn_res = client.set_actions_secret(
                     SECRET_CLOUD_NOTIFY,
@@ -1438,16 +2052,43 @@ def bootstrap_private_repository(
                 )
                 secret_results[SECRET_CLOUD_NOTIFY] = cn_res.to_dict()
         if sync_post_release:
-            pr_bundle = build_cloud_notify_bundle(cfg, secret_store, post_release=True)
-            if pr_bundle.get("webhooks") or pr_bundle.get("email"):
+            try:
+                pr_bundle = build_cloud_notify_bundle(cfg, secret_store, post_release=True)
+            except CloudSecretBundleTooLargeError as exc:
+                return 400, exc.to_dict()
+            bundle_meta = (
+                pr_bundle.get("meta") if isinstance(pr_bundle.get("meta"), Mapping) else {}
+            )
+            pr_sync_meta = {
+                "cloud_syncable_im_targets": int(
+                    bundle_meta.get("cloud_syncable_im_targets", 0)
+                ),
+                "skipped_local_only_im_targets": int(
+                    bundle_meta.get("skipped_local_only_im_targets", 0)
+                ),
+                "cloud_syncable_webhooks": int(
+                    bundle_meta.get("cloud_syncable_webhooks", 0)
+                ),
+                "skipped_local_only_webhooks": int(
+                    bundle_meta.get("skipped_local_only_webhooks", 0)
+                ),
+            }
+            if (
+                pr_bundle.get("webhooks")
+                or pr_bundle.get("email")
+                or pr_bundle.get("im_targets")
+            ):
                 pr_res = client.set_actions_secret(
                     SECRET_POST_RELEASE,
                     json.dumps(pr_bundle, ensure_ascii=False),
                 )
-                secret_results[SECRET_POST_RELEASE] = pr_res.to_dict()
+                secret_results[SECRET_POST_RELEASE] = {
+                    **pr_res.to_dict(),
+                    **pr_sync_meta,
+                }
 
     snapshot = client.inspect_remote()
-    return 200, {
+    result_payload: Dict[str, Any] = {
         "ok": True,
         "repo": clean_repo,
         "files_bootstrapped": sorted(files.keys()),
@@ -1455,6 +2096,9 @@ def bootstrap_private_repository(
         "secrets": secret_results,
         "remote": snapshot.to_dict(),
     }
+    if pr_sync_meta:
+        result_payload.update(pr_sync_meta)
+    return 200, result_payload
 
 
 # ---------------------------------------------------------------------------
@@ -1484,6 +2128,7 @@ class DemoBackend:
         cfg.archive.astrbot.plugin_policies.setdefault("weather_widget", "generic_scrub")
         cfg.archive.astrbot.plugin_policies.setdefault("private_vault_plugin", "exclude")
         self._webhook_urls: Dict[str, str] = {}
+        self._im_tokens: Dict[str, str] = {}
         for section_tag, items in (
             ("wh", cfg.notifications.webhooks),
             ("pr", cfg.notifications.post_release_contacts),
@@ -1499,6 +2144,48 @@ class DemoBackend:
                     self._webhook_urls[key] = raw_u
                     target.url_secret_key = key
                     target.url = ""
+        is_en_init = str(cfg.profile.language or "zh").strip().lower().startswith("en")
+        self._demo_im_default_label_customized: bool = bool(
+            cfg.notifications.post_release_im_targets
+        )
+        if not cfg.notifications.post_release_im_targets:
+            demo_im_key = "im_token_pr_demo_onebot_000001"
+            self._im_tokens[demo_im_key] = "demo-onebot-token-never-exposed"
+            cfg.notifications.post_release_im_targets = [
+                PostReleaseImTargetConfig(
+                    id="demo_im_1",
+                    label=(
+                        "Community Chat A (Demo)"
+                        if is_en_init
+                        else "社区交流群 A（演示）"
+                    ),
+                    enabled=True,
+                    engine="onebot_v11",
+                    target_type="group",
+                    target_id="10086001",
+                    endpoint_url="http://127.0.0.1:3000",
+                    token_secret_key=demo_im_key,
+                    mention_all=True,
+                    mention_users=[],
+                    custom_message="",
+                    fallback_without_mention=True,
+                    timeout_seconds=20,
+                    bypass_proxy=True,
+                )
+            ]
+        else:
+            reserved_init = _reserved_non_im_secret_keys_for_cfg(cfg)
+            for im_t in cfg.notifications.post_release_im_targets:
+                clean_ep, qtok = _strip_access_token_from_url(im_t.endpoint_url)
+                im_t.endpoint_url = clean_ep
+                if qtok:
+                    key = (im_t.token_secret_key or "").strip()
+                    if not _is_valid_im_token_secret_key(key, reserved_init):
+                        key = _make_im_token_secret_key(
+                            im_t.engine or "onebot_v11", im_t.label or im_t.target_id or "im"
+                        )
+                    self._im_tokens[key] = qtok
+                    im_t.token_secret_key = key
         self.cfg = cfg
 
         now = utc_now()
@@ -1514,6 +2201,7 @@ class DemoBackend:
         self.has_smtp_password: bool = False
         self.has_archive_passphrase: bool = False
         self.has_webhook_keepalive_token: bool = True
+        self.has_astrbot_openapi_key: bool = True
         self.message_customized: bool = False
         self.message_source: str = "local"
         self.message_text: str = self.default_message_for_language()
@@ -1573,6 +2261,16 @@ class DemoBackend:
         with self._lock:
             if not self.message_customized:
                 self.message_text = self.default_message_for_language()
+            if not self._demo_im_default_label_customized:
+                for item in self.cfg.notifications.post_release_im_targets:
+                    if item.id == "demo_im_1" and item.label in (
+                        "社区交流群 A（演示）",
+                        "Community Chat A (Demo)",
+                    ):
+                        item.label = self.tr(
+                            "社区交流群 A（演示）",
+                            "Community Chat A (Demo)",
+                        )
 
     def _build_demo_private_chats(self) -> List[DiscoveredPrivateChat]:
         priv_wl = list(self.cfg.archive.astrbot.private_whitelist)
@@ -1760,15 +2458,26 @@ class DemoBackend:
             )
             pat_exp = now + timedelta(days=120, hours=12)
             cfg_dict = self.cfg.to_dict()
+            reserved_im_keys = _reserved_non_im_secret_keys_for_cfg(self.cfg)
+            reserved_wh_keys = _reserved_non_webhook_secret_keys_for_cfg(self.cfg)
             notif_dict = cfg_dict.get("notifications")
             if isinstance(notif_dict, dict):
                 notif_dict["webhooks"] = _serialize_webhook_targets(
                     notif_dict.get("webhooks") or (),
                     self._webhook_urls.get,
+                    reserved_keys=reserved_wh_keys,
                 )
                 notif_dict["post_release_contacts"] = _serialize_webhook_targets(
                     notif_dict.get("post_release_contacts") or (),
                     self._webhook_urls.get,
+                    reserved_keys=reserved_wh_keys,
+                )
+                notif_dict["post_release_im_targets"] = _serialize_im_targets(
+                    notif_dict.get("post_release_im_targets") or (),
+                    self._im_tokens.get,
+                    default_astrbot_api_url=self.cfg.notifications.astrbot_im.api_url,
+                    default_astrbot_has_key=self.has_astrbot_openapi_key,
+                    reserved_keys=reserved_im_keys,
                 )
             cfg_dict.update(
                 {
@@ -1776,9 +2485,15 @@ class DemoBackend:
                     "has_smtp_password": self.has_smtp_password,
                     "has_archive_passphrase": self.has_archive_passphrase,
                     "has_webhook_keepalive_token": self.has_webhook_keepalive_token,
+                    "has_astrbot_openapi_key": self.has_astrbot_openapi_key,
+                    "has_console_auth_token": False,
                     "detected_system_proxy": "",
                     "effective_proxy": "direct",
                 }
+            )
+            cloud_pr_summary = _compute_cloud_post_release_summary(
+                self.cfg,
+                self._webhook_urls.get,
             )
             return {
                 "ok": True,
@@ -1864,6 +2579,7 @@ class DemoBackend:
                     ),
                 },
                 "config": cfg_dict,
+                "cloud_post_release_summary": cloud_pr_summary,
                 "message": {"text": self.get_message_text(), "source": self.message_source},
                 "audit": self._mock_audit(),
                 "tasks": list(self.tasks),
@@ -1922,6 +2638,8 @@ class DemoBackend:
                     ),
                     platform_enabled=True,
                     is_inactive=False,
+                    umo="telegram:GroupMessage:demo_group_1001",
+                    platform_type="telegram",
                 ),
                 DiscoveredGroup(
                     platform_id="discord",
@@ -1933,6 +2651,8 @@ class DemoBackend:
                     ),
                     platform_enabled=True,
                     is_inactive=False,
+                    umo="discord:GroupMessage:demo_group_1002",
+                    platform_type="discord",
                 ),
                 DiscoveredGroup(
                     platform_id="qq_official_disabled",
@@ -1946,6 +2666,8 @@ class DemoBackend:
                     ),
                     platform_enabled=False,
                     is_inactive=True,
+                    umo="qq_official_disabled:GroupMessage:demo_group_legacy_9001",
+                    platform_type="qq_official",
                 ),
             ]
             plugins = [
@@ -2366,6 +3088,157 @@ class DemoBackend:
                 "candidates": ["/demo/astrbot/data"],
                 "discovery": summary.to_dict(),
             }
+
+    def discover_group_members_payload(
+        self,
+        *,
+        platform_id: str,
+        group_id: str,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            members = [
+                {
+                    "sender_id": "demo_member_101",
+                    "sender_name": self.tr("小林（演示）", "Alex (Demo)"),
+                    "masked_id": mask_private_id("demo_member_101"),
+                },
+                {
+                    "sender_id": "demo_member_102",
+                    "sender_name": self.tr("小雨（演示）", "Mina (Demo)"),
+                    "masked_id": mask_private_id("demo_member_102"),
+                },
+                {
+                    "sender_id": "demo_member_103",
+                    "sender_name": self.tr("阿哲（演示）", "Ken (Demo)"),
+                    "masked_id": mask_private_id("demo_member_103"),
+                },
+            ]
+            return {
+                "ok": True,
+                "demo_mode": True,
+                "platform_id": platform_id or "telegram",
+                "group_id": group_id,
+                "members": members[: max(1, int(limit))],
+            }
+
+    def probe_onebot_payload(
+        self,
+        *,
+        action: str,
+        endpoint_url: str,
+        group_id: Any = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            clean_ep, _ = _strip_access_token_from_url(endpoint_url)
+            reachability = classify_endpoint_reachability(clean_ep) if clean_ep else "local_only"
+            base: Dict[str, Any] = {
+                "ok": True,
+                "demo_mode": True,
+                "action": action,
+                "http_status": 200,
+                "retcode": 0,
+                "latency_ms": 12.4,
+                "reachability": reachability,
+                "detail": f"ok:{action} (demo)",
+            }
+            if action == "get_login_info":
+                bot_nick = self.tr("小助手 (演示)", "DemoBot (Demo)")
+                base.update(
+                    {
+                        "nickname": bot_nick,
+                        "masked_user_id": "200***001",
+                        "data": {
+                            "nickname": bot_nick,
+                            "masked_user_id": "200***001",
+                        },
+                    }
+                )
+                return base
+            if action == "get_group_list":
+                base["data"] = [
+                    {
+                        "group_id": 10086001,
+                        "group_name": self.tr("社区交流群 A", "Community Chat A"),
+                        "member_count": 42,
+                        "max_member_count": 200,
+                    },
+                    {
+                        "group_id": 10086002,
+                        "group_name": self.tr("开发讨论群 B", "Dev Hangout B"),
+                        "member_count": 18,
+                        "max_member_count": 200,
+                    },
+                ]
+                return base
+            if action == "get_friend_list":
+                base["data"] = [
+                    {
+                        "user_id": 30010001,
+                        "masked_user_id": "300***001",
+                        "nickname": self.tr("林晓", "Alice"),
+                        "remark": self.tr("好友 · 林晓", "Friend · Alice"),
+                    },
+                    {
+                        "user_id": 30010002,
+                        "masked_user_id": "300***002",
+                        "nickname": self.tr("陈默", "Bob"),
+                        "remark": self.tr("好友 · 陈默", "Friend · Bob"),
+                    },
+                ]
+                return base
+
+            gid_int: Optional[int] = None
+            if group_id is not None and not isinstance(group_id, bool):
+                gid_text = str(group_id).strip()
+                if gid_text.isdigit() and int(gid_text) > 0:
+                    gid_int = int(gid_text)
+            if gid_int is None:
+                return {
+                    "ok": False,
+                    "demo_mode": True,
+                    "action": action,
+                    "http_status": None,
+                    "retcode": None,
+                    "latency_ms": 1.0,
+                    "reachability": reachability,
+                    "data": None,
+                    "detail": "invalid_group_id",
+                }
+            if action == "get_group_member_list":
+                base["data"] = [
+                    {
+                        "group_id": gid_int,
+                        "user_id": 30010001,
+                        "masked_user_id": "300***001",
+                        "nickname": self.tr("林晓", "Alice"),
+                        "card": self.tr("林晓", "Alice"),
+                        "role": "admin",
+                    },
+                    {
+                        "group_id": gid_int,
+                        "user_id": 30010002,
+                        "masked_user_id": "300***002",
+                        "nickname": self.tr("陈默", "Bob"),
+                        "card": self.tr("陈默", "Bob"),
+                        "role": "member",
+                    },
+                    {
+                        "group_id": gid_int,
+                        "user_id": 30010003,
+                        "masked_user_id": "300***003",
+                        "nickname": self.tr("苏晴", "Charlie"),
+                        "card": self.tr("苏晴", "Charlie"),
+                        "role": "member",
+                    },
+                ]
+                return base
+            base["data"] = {
+                "can_at_all": True,
+                "remain_at_all_count_for_group": 10,
+                "remain_at_all_count_for_uin": 10,
+            }
+            return base
 
 
 # ---------------------------------------------------------------------------
@@ -2904,6 +3777,35 @@ class _DeadmanRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(status, payload)
                 return
 
+            if path == "/api/discover/group-members":
+                if self.app.is_headless_auth_required() and self._get_session_from_cookie() is None:
+                    self._send_json(
+                        401, {"ok": False, "error": "auth_required", "auth_required": True}
+                    )
+                    return
+                platform_id = (qs.get("platform_id", [""])[0] or "").strip()
+                group_id = (qs.get("group_id", [""])[0] or "").strip()
+                src_path = (
+                    (qs.get("path", [""])[0] or "").strip()
+                    or (qs.get("data_dir", [""])[0] or "").strip()
+                    or None
+                )
+                raw_limit = (qs.get("limit", [""])[0] or "").strip()
+                limit = 50
+                if raw_limit:
+                    try:
+                        limit = max(1, min(200, int(raw_limit)))
+                    except ValueError:
+                        limit = 50
+                status, payload = self.app.handle_discover_group_members(
+                    platform_id=platform_id,
+                    group_id=group_id,
+                    path=src_path,
+                    limit=limit,
+                )
+                self._send_json(status, payload)
+                return
+
             if path.startswith("/api/jobs/"):
                 rest = path[len("/api/jobs/") :]
                 if rest.endswith("/stream"):
@@ -3188,19 +4090,7 @@ class DeadmanWebServer:
     def _reserved_non_webhook_secret_keys(
         self, cfg: Optional[DeadmanConfig] = None
     ) -> frozenset[str]:
-        target = cfg or self.cfg
-        return frozenset(
-            k
-            for k in (
-                target.github.token_secret_key,
-                target.notifications.email.password_secret_key,
-                target.archive.encryption_passphrase_key,
-                target.activity.webhook_keepalive_token_key,
-                target.notifications.astrbot_im.openapi_key_secret,
-                target.web.auth_token_secret_key,
-            )
-            if k
-        )
+        return _reserved_non_webhook_secret_keys_for_cfg(cfg or self.cfg)
 
     def ensure_headless_auth_token(self) -> Optional[str]:
         """Return configured headless auth token, preferring SecretStore over cached fallback."""
@@ -3403,15 +4293,27 @@ class DeadmanWebServer:
         with self._state_lock:
             cfg = self.cfg
             cfg_dict = cfg.to_dict()
+        reserved_im_keys = _reserved_non_im_secret_keys_for_cfg(cfg)
+        reserved_wh_keys = _reserved_non_webhook_secret_keys_for_cfg(cfg)
+        has_astrbot_key = bool(_resolve_astrbot_openapi_key(cfg, self.secret_store))
         notif_dict = cfg_dict.get("notifications")
         if isinstance(notif_dict, dict):
             notif_dict["webhooks"] = _serialize_webhook_targets(
                 notif_dict.get("webhooks") or (),
                 self.secret_store.get,
+                reserved_keys=reserved_wh_keys,
             )
             notif_dict["post_release_contacts"] = _serialize_webhook_targets(
                 notif_dict.get("post_release_contacts") or (),
                 self.secret_store.get,
+                reserved_keys=reserved_wh_keys,
+            )
+            notif_dict["post_release_im_targets"] = _serialize_im_targets(
+                notif_dict.get("post_release_im_targets") or (),
+                self.secret_store.get,
+                default_astrbot_api_url=cfg.notifications.astrbot_im.api_url,
+                default_astrbot_has_key=has_astrbot_key,
+                reserved_keys=reserved_im_keys,
             )
         detected_proxy = detect_system_proxy()
         try:
@@ -3646,6 +4548,9 @@ class DeadmanWebServer:
             "status": status_payload,
             "repo": repo_payload,
             "config": self._serialize_config_with_flags(),
+            "cloud_post_release_summary": _compute_cloud_post_release_summary(
+                self.cfg, self.secret_store.get
+            ),
             "message": self._read_message_state(refresh=refresh),
             "audit": self._read_audit_state(),
             "tasks": tasks,
@@ -3747,6 +4652,63 @@ class DeadmanWebServer:
                     self._discover_cache.pop(oldest_k, None)
                 self._discover_cache[cache_key] = (fetch_ts, 200, copy.deepcopy(payload))
         return 200, payload
+
+    def handle_discover_group_members(
+        self,
+        *,
+        platform_id: str,
+        group_id: str,
+        path: Optional[str] = None,
+        limit: int = 50,
+    ) -> Tuple[int, Dict[str, Any]]:
+        clean_pid = (platform_id or "").strip()
+        clean_gid = (group_id or "").strip()
+        if not clean_gid:
+            return 400, {
+                "ok": False,
+                "error": "missing_group_id",
+                "detail": "Query parameter 'group_id' is required.",
+            }
+        if not clean_pid and ":" not in clean_gid:
+            return 400, {
+                "ok": False,
+                "error": "missing_platform_id",
+                "detail": "Query parameter 'platform_id' is required when group_id is not a UMO.",
+            }
+
+        cap = max(1, min(200, int(limit)))
+        if self.demo is not None:
+            return 200, self.demo.discover_group_members_payload(
+                platform_id=clean_pid,
+                group_id=clean_gid,
+                limit=cap,
+            )
+
+        with self._state_lock:
+            cfg = self.cfg
+            raw_dir = (path or "").strip() or cfg.archive.astrbot.data_dir.strip()
+            resolved_dir = cfg.resolve_path(raw_dir) if raw_dir else None
+
+        if resolved_dir is None or not resolved_dir.is_dir():
+            return 200, {
+                "ok": True,
+                "platform_id": clean_pid,
+                "group_id": clean_gid,
+                "members": [],
+            }
+
+        members = discover_group_recent_members(
+            resolved_dir,
+            clean_pid,
+            clean_gid,
+            limit=cap,
+        )
+        return 200, {
+            "ok": True,
+            "platform_id": clean_pid,
+            "group_id": clean_gid,
+            "members": members,
+        }
 
     def handle_auth_login(
         self,
@@ -3883,6 +4845,10 @@ class DeadmanWebServer:
             return self._handle_post_test_github(body)
         if path in ("/api/webhook/test", "/api/webhooks/test"):
             return self._handle_post_webhook_test(body)
+        if path == "/api/im-target/test":
+            return self._handle_post_im_target_test(body)
+        if path == "/api/onebot/probe":
+            return self._handle_post_onebot_probe(body)
         if path == "/api/workflow/enable":
             return self._handle_post_workflow_enable(body)
         if path == "/api/action/backup-sync":
@@ -3949,21 +4915,40 @@ class DeadmanWebServer:
             with self._state_lock:
                 with self.demo._lock:
                     old_url_keys = _collect_existing_webhook_url_keys(self.demo.cfg)
+                    old_im_keys = _collect_existing_im_token_keys(self.demo.cfg)
+                    reserved_im_keys = _reserved_non_im_secret_keys_for_cfg(self.demo.cfg)
                     merged_dict = _deep_merge_dict(
                         self.demo.cfg.to_dict(),
                         clean_patch,
                         replace_paths=_CONFIG_REPLACE_PATHS,
                     )
-                    webhook_url_writes, active_url_keys = _prepare_webhook_targets_for_save(
-                        merged_dict,
-                        self.demo.cfg,
-                        self._reserved_non_webhook_secret_keys(self.demo.cfg),
-                    )
                     try:
+                        webhook_url_writes, active_url_keys = _prepare_webhook_targets_for_save(
+                            merged_dict,
+                            self.demo.cfg,
+                            self._reserved_non_webhook_secret_keys(self.demo.cfg),
+                        )
+                        im_token_writes, active_im_keys = _prepare_im_targets_for_save(
+                            merged_dict,
+                            self.demo.cfg,
+                            reserved_im_keys,
+                            raw_secrets_in=raw_secrets_in,
+                        )
                         new_cfg = DeadmanConfig.from_dict(
                             merged_dict, base_dir=self.demo.cfg.base_dir
                         )
                         new_cfg.validate()
+                        post_reserved_wh = _reserved_non_webhook_secret_keys_for_cfg(new_cfg)
+                        for wh_item in (
+                            *new_cfg.notifications.webhooks,
+                            *new_cfg.notifications.post_release_contacts,
+                        ):
+                            skey = (wh_item.secret_key or "").strip()
+                            if skey and not _is_valid_webhook_secret_key(skey, post_reserved_wh):
+                                raise ConfigValidationError(
+                                    f"Webhook secret_key {skey!r} conflicts with "
+                                    "a reserved secret key."
+                                )
                     except ConfigValidationError as exc:
                         return 400, {
                             "ok": False,
@@ -3976,11 +4961,23 @@ class DeadmanWebServer:
                     for orphan_key in old_url_keys - active_url_keys:
                         if orphan_key.startswith(WEBHOOK_URL_SECRET_PREFIX):
                             self.demo._webhook_urls.pop(orphan_key, None)
+                    for ik, iv in im_token_writes.items():
+                        self.demo._im_tokens[ik] = iv
+                    for orphan_im in old_im_keys - active_im_keys:
+                        if orphan_im.startswith(IM_TOKEN_SECRET_PREFIX):
+                            self.demo._im_tokens.pop(orphan_im, None)
+                    if (
+                        isinstance(clean_patch.get("notifications"), Mapping)
+                        and "post_release_im_targets" in clean_patch["notifications"]
+                    ):
+                        self.demo._demo_im_default_label_customized = True
                     new_cfg.profile.demo_mode = True
                     self.demo.cfg = new_cfg
                     self.demo.sync_language_defaults()
                     self.cfg = new_cfg
-                    demo_cfg_out = self.demo.bootstrap_payload("", None)["config"]
+                    demo_boot = self.demo.bootstrap_payload("", None)
+                    demo_cfg_out = demo_boot["config"]
+                    demo_pr_summary = demo_boot["cloud_post_release_summary"]
                     demo_detail = self.demo.tr(
                         "演示模式：配置仅在内存中更新（未写入磁盘）。",
                         "Demo mode: config updated in memory only.",
@@ -3989,6 +4986,7 @@ class DeadmanWebServer:
                 "ok": True,
                 "demo_mode": True,
                 "config": demo_cfg_out,
+                "cloud_post_release_summary": demo_pr_summary,
                 "cloud_synced": False,
                 "cloud_detail": demo_detail,
             }
@@ -4002,24 +5000,46 @@ class DeadmanWebServer:
             lock_ctx = ctrl._state_lock if ctrl is not None else self._state_lock
             with lock_ctx:
                 old_url_keys = _collect_existing_webhook_url_keys(self.cfg)
+                old_im_keys = _collect_existing_im_token_keys(self.cfg)
                 reserved_keys = self._reserved_non_webhook_secret_keys(self.cfg)
+                reserved_im_keys = _reserved_non_im_secret_keys_for_cfg(self.cfg)
                 merged_dict = _deep_merge_dict(
                     self.cfg.to_dict(),
                     clean_patch,
                     replace_paths=_CONFIG_REPLACE_PATHS,
                 )
-                webhook_url_writes, active_url_keys = _prepare_webhook_targets_for_save(
-                    merged_dict,
-                    self.cfg,
-                    reserved_keys,
-                )
                 try:
+                    webhook_url_writes, active_url_keys = _prepare_webhook_targets_for_save(
+                        merged_dict,
+                        self.cfg,
+                        reserved_keys,
+                    )
+                    im_token_writes, active_im_keys = _prepare_im_targets_for_save(
+                        merged_dict,
+                        self.cfg,
+                        reserved_im_keys,
+                        raw_secrets_in=raw_secrets_in,
+                    )
                     new_cfg = DeadmanConfig.from_dict(merged_dict, base_dir=self.cfg.base_dir)
                     new_cfg.validate()
+                    post_reserved_wh = _reserved_non_webhook_secret_keys_for_cfg(new_cfg)
+                    for wh_item in (
+                        *new_cfg.notifications.webhooks,
+                        *new_cfg.notifications.post_release_contacts,
+                    ):
+                        skey = (wh_item.secret_key or "").strip()
+                        if skey and not _is_valid_webhook_secret_key(skey, post_reserved_wh):
+                            raise ConfigValidationError(
+                                f"Webhook secret_key {skey!r} conflicts with a reserved secret key."
+                            )
                 except ConfigValidationError as exc:
                     return 400, {"ok": False, "error": "validation_error", "detail": str(exc)}
 
-                secret_updates: Dict[str, str] = dict(raw_secrets_in)
+                secret_updates: Dict[str, str] = {
+                    k: v
+                    for k, v in raw_secrets_in.items()
+                    if not k.startswith(IM_TOKEN_SECRET_PREFIX)
+                }
                 for top_key, cfg_secret_key in (
                     ("smtp_password", new_cfg.notifications.email.password_secret_key),
                     ("webhook_keepalive_token", new_cfg.activity.webhook_keepalive_token_key),
@@ -4045,6 +5065,14 @@ class DeadmanWebServer:
                     if orphan_key.startswith(WEBHOOK_URL_SECRET_PREFIX):
                         try:
                             self.secret_store.delete(orphan_key)
+                        except Exception:
+                            pass
+                for im_key, im_tok in im_token_writes.items():
+                    self.secret_store.set(im_key, im_tok)
+                for orphan_im in old_im_keys - active_im_keys:
+                    if orphan_im.startswith(IM_TOKEN_SECRET_PREFIX):
+                        try:
+                            self.secret_store.delete(orphan_im)
                         except Exception:
                             pass
 
@@ -4106,6 +5134,9 @@ class DeadmanWebServer:
         return 200, {
             "ok": True,
             "config": self._serialize_config_with_flags(),
+            "cloud_post_release_summary": _compute_cloud_post_release_summary(
+                self.cfg, self.secret_store.get
+            ),
             "cloud_synced": cloud_synced,
             "cloud_detail": cloud_detail,
         }
@@ -4179,24 +5210,81 @@ class DeadmanWebServer:
             if token:
                 self.demo.has_github_pat = True
             snap = self.demo.bootstrap_payload("", None)["repo"]
-            return 200, {
+            demo_synced: Dict[str, Any] = {}
+            demo_pr_meta: Dict[str, int] = {}
+            if sync_release:
+                demo_synced[SECRET_RELEASE_TOKEN] = {
+                    "ok": True,
+                    "detail": self.demo.tr(
+                        "演示模式模拟同步完成",
+                        "Demo mode simulated sync",
+                    ),
+                }
+            if sync_post_release:
+                c_wh = 0
+                s_wh = 0
+                reserved_demo_wh = _reserved_non_webhook_secret_keys_for_cfg(self.demo.cfg)
+                configured_demo_urls = _collect_existing_webhook_url_keys(self.demo.cfg)
+                for wh_t in self.demo.cfg.notifications.post_release_contacts:
+                    if not wh_t.enabled:
+                        continue
+                    r_url = wh_t.url.strip()
+                    uk = wh_t.url_secret_key.strip()
+                    if (
+                        not r_url
+                        and uk
+                        and _is_valid_webhook_url_secret_key(
+                            uk, reserved_demo_wh, configured_demo_urls
+                        )
+                    ):
+                        r_url = (self.demo._webhook_urls.get(uk) or "").strip()
+                    if not r_url:
+                        continue
+                    eff_u = _resolve_webhook_effective_url(wh_t.provider, r_url, "")
+                    if is_cloud_syncable_url(eff_u, require_https=True):
+                        c_wh += 1
+                    else:
+                        s_wh += 1
+                default_ab_url, _ = _strip_access_token_from_url(
+                    self.demo.cfg.notifications.astrbot_im.api_url
+                )
+                c_im = 0
+                s_im = 0
+                for im_t in self.demo.cfg.notifications.post_release_im_targets:
+                    if not im_t.enabled:
+                        continue
+                    c_ep, _ = _strip_access_token_from_url(im_t.endpoint_url)
+                    if not c_ep and im_t.engine == "astrbot_openapi":
+                        c_ep = default_ab_url
+                    if is_cloud_syncable_url(c_ep, require_https=True):
+                        c_im += 1
+                    else:
+                        s_im += 1
+                demo_pr_meta = {
+                    "cloud_syncable_im_targets": c_im,
+                    "skipped_local_only_im_targets": s_im,
+                    "cloud_syncable_webhooks": c_wh,
+                    "skipped_local_only_webhooks": s_wh,
+                }
+                demo_synced[SECRET_POST_RELEASE] = {
+                    "ok": True,
+                    "detail": self.demo.tr(
+                        "演示模式模拟同步完成",
+                        "Demo mode simulated sync",
+                    ),
+                    **demo_pr_meta,
+                }
+            resp_demo: Dict[str, Any] = {
                 "ok": True,
                 "demo_mode": True,
                 "stored": bool(token),
-                "synced_secrets": {
-                    SECRET_RELEASE_TOKEN: {
-                        "ok": True,
-                        "detail": self.demo.tr(
-                            "演示模式模拟同步完成",
-                            "Demo mode simulated sync",
-                        ),
-                    }
-                }
-                if sync_release
-                else {},
+                "synced_secrets": demo_synced,
                 "repo": snap,
                 "pat_expiry": snap["pat_expiry"],
             }
+            if demo_pr_meta:
+                resp_demo.update(demo_pr_meta)
+            return 200, resp_demo
 
         stored = False
         if token:
@@ -4216,6 +5304,7 @@ class DeadmanWebServer:
             }
 
         synced: Dict[str, Any] = {}
+        pr_sync_meta: Dict[str, int] = {}
         repo_dict: Optional[Dict[str, Any]] = None
         pat_expiry_dict: Optional[Dict[str, Any]] = None
 
@@ -4225,17 +5314,47 @@ class DeadmanWebServer:
                 res = gh.set_actions_secret(SECRET_RELEASE_TOKEN, active_token)
                 synced[SECRET_RELEASE_TOKEN] = res.to_dict()
             if sync_cloud_notify:
-                bundle = build_cloud_notify_bundle(self.cfg, self.secret_store, post_release=False)
+                try:
+                    bundle = build_cloud_notify_bundle(
+                        self.cfg, self.secret_store, post_release=False
+                    )
+                except CloudSecretBundleTooLargeError as exc:
+                    return 400, exc.to_dict()
                 res = gh.set_actions_secret(
                     SECRET_CLOUD_NOTIFY, json.dumps(bundle, ensure_ascii=False)
                 )
                 synced[SECRET_CLOUD_NOTIFY] = res.to_dict()
             if sync_post_release:
-                bundle = build_cloud_notify_bundle(self.cfg, self.secret_store, post_release=True)
+                try:
+                    bundle = build_cloud_notify_bundle(
+                        self.cfg, self.secret_store, post_release=True
+                    )
+                except CloudSecretBundleTooLargeError as exc:
+                    return 400, exc.to_dict()
+                bundle_meta = (
+                    bundle.get("meta") if isinstance(bundle.get("meta"), Mapping) else {}
+                )
+                pr_sync_meta = {
+                    "cloud_syncable_im_targets": int(
+                        bundle_meta.get("cloud_syncable_im_targets", 0)
+                    ),
+                    "skipped_local_only_im_targets": int(
+                        bundle_meta.get("skipped_local_only_im_targets", 0)
+                    ),
+                    "cloud_syncable_webhooks": int(
+                        bundle_meta.get("cloud_syncable_webhooks", 0)
+                    ),
+                    "skipped_local_only_webhooks": int(
+                        bundle_meta.get("skipped_local_only_webhooks", 0)
+                    ),
+                }
                 res = gh.set_actions_secret(
                     SECRET_POST_RELEASE, json.dumps(bundle, ensure_ascii=False)
                 )
-                synced[SECRET_POST_RELEASE] = res.to_dict()
+                synced[SECRET_POST_RELEASE] = {
+                    **res.to_dict(),
+                    **pr_sync_meta,
+                }
 
             self._invalidate_remote_cache()
             snap = self._get_remote_snapshot(refresh=True)
@@ -4248,7 +5367,7 @@ class DeadmanWebServer:
                 pat_expiry_dict = snap.pat_expiry.to_dict() if snap.pat_expiry else None
 
         all_sync_ok = all(item.get("ok", False) for item in synced.values()) if synced else True
-        return 200, {
+        resp_payload: Dict[str, Any] = {
             "ok": all_sync_ok,
             "stored": stored,
             "synced_secrets": synced,
@@ -4260,6 +5379,9 @@ class DeadmanWebServer:
                 else "Token saved, but one or more Actions secrets failed to sync."
             ),
         }
+        if pr_sync_meta:
+            resp_payload.update(pr_sync_meta)
+        return 200, resp_payload
 
     def _handle_post_crypto_passphrase(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         clear = bool(body.get("clear", False))
@@ -4572,6 +5694,66 @@ class DeadmanWebServer:
                 "detail": f"Unsupported webhook provider {provider!r}.",
             }
 
+        if "suppress_mentions" in body and body["suppress_mentions"] is not None:
+            suppress_mentions = bool(body["suppress_mentions"])
+        elif "suppress_mentions" in wh and wh["suppress_mentions"] is not None:
+            suppress_mentions = bool(wh["suppress_mentions"])
+        else:
+            suppress_mentions = True
+
+        mention_all = bool(
+            wh["mention_all"] if "mention_all" in wh else body.get("mention_all", False)
+        )
+        raw_mention_users = (
+            wh["mention_users"] if "mention_users" in wh else body.get("mention_users", ())
+        )
+        if isinstance(raw_mention_users, str):
+            mention_users = [u.strip() for u in raw_mention_users.split(",") if u.strip()]
+        elif isinstance(raw_mention_users, (list, tuple)):
+            mention_users = [str(u).strip() for u in raw_mention_users if str(u).strip()]
+        else:
+            mention_users = []
+        fallback_without_mention = bool(
+            wh["fallback_without_mention"]
+            if "fallback_without_mention" in wh
+            else body.get("fallback_without_mention", True)
+        )
+
+        raw_url = str(wh.get("url") or "").strip()
+        if _is_masked_webhook_url(raw_url):
+            raw_url = ""
+        raw_secret = str(wh.get("secret") or "").strip()
+        url_secret_key = str(wh.get("url_secret_key") or "").strip()
+        secret_key = str(wh.get("secret_key") or "").strip()
+
+        with self._state_lock:
+            cfg = self.demo.cfg if self.demo is not None else self.cfg
+            reserved_keys = self._reserved_non_webhook_secret_keys(cfg)
+            configured_url_keys = _collect_existing_webhook_url_keys(cfg)
+
+        if secret_key and not _is_valid_webhook_secret_key(secret_key, reserved_keys):
+            return 400, {
+                "ok": False,
+                "error": "reserved_secret_key",
+                "detail": (
+                    f"Reserved or cross-namespace webhook secret_key {secret_key!r} "
+                    "is not allowed."
+                ),
+            }
+        if url_secret_key and url_secret_key.startswith(IM_TOKEN_SECRET_PREFIX):
+            return 400, {
+                "ok": False,
+                "error": "reserved_secret_key",
+                "detail": (
+                    f"Cross-namespace webhook url_secret_key {url_secret_key!r} "
+                    "is not allowed."
+                ),
+            }
+        if url_secret_key and not _is_valid_webhook_url_secret_key(
+            url_secret_key, reserved_keys, configured_url_keys
+        ):
+            url_secret_key = ""
+
         if self.demo is not None:
             res = ChannelResult(
                 channel=str(wh.get("name") or f"webhook:{provider}"),
@@ -4582,38 +5764,13 @@ class DeadmanWebServer:
                 ),
                 http_status=200,
             )
-            return 200, {"ok": True, "demo_mode": True, "result": res.to_dict(), **res.to_dict()}
-
-        raw_url = str(wh.get("url") or "").strip()
-        if _is_masked_webhook_url(raw_url):
-            raw_url = ""
-        raw_secret = str(wh.get("secret") or "").strip()
-        url_secret_key = str(wh.get("url_secret_key") or "").strip()
-        secret_key = str(wh.get("secret_key") or "").strip()
-
-        with self._state_lock:
-            cfg = self.cfg
-            reserved_keys = self._reserved_non_webhook_secret_keys(cfg)
-            configured_url_keys = _collect_existing_webhook_url_keys(cfg)
-            configured_secret_keys = {
-                (t.secret_key or "").strip()
-                for t in (
-                    *cfg.notifications.webhooks,
-                    *cfg.notifications.post_release_contacts,
-                )
-                if (t.secret_key or "").strip()
+            return 200, {
+                "ok": True,
+                "demo_mode": True,
+                "suppressed_mentions": suppress_mentions,
+                "result": res.to_dict(),
+                **res.to_dict(),
             }
-
-        if url_secret_key and (
-            not _is_valid_secret_key(url_secret_key)
-            or (url_secret_key in reserved_keys and url_secret_key not in configured_url_keys)
-        ):
-            url_secret_key = ""
-        if secret_key and (
-            not _is_valid_secret_key(secret_key)
-            or (secret_key in reserved_keys and secret_key not in configured_secret_keys)
-        ):
-            secret_key = ""
 
         def _url_provider() -> Optional[str]:
             return self.secret_store.get(url_secret_key) if url_secret_key else None
@@ -4622,46 +5779,394 @@ class DeadmanWebServer:
             return self.secret_store.get(secret_key) if secret_key else None
 
         proxy_url: Optional[str] = None
-        if self.cfg.github.proxy_mode == "custom" and self.cfg.github.proxy_url.strip():
-            proxy_url = self.cfg.github.proxy_url.strip()
+        if cfg.github.proxy_mode == "custom" and cfg.github.proxy_url.strip():
+            proxy_url = cfg.github.proxy_url.strip()
 
+        raw_timeout = (
+            wh["timeout_seconds"] if "timeout_seconds" in wh else body.get("timeout_seconds")
+        )
+        timeout_seconds = _clamp_timeout_seconds(raw_timeout, default=20.0)
+
+        # NEVER pass real farewell custom_message during drill tests; always send mild drill copy.
         channel = UniversalWebhookChannel(
             provider=provider,
             url=raw_url,
             secret=raw_secret,
             chat_id=str(wh.get("chat_id") or "").strip(),
-            group=str(wh.get("group") or self.cfg.profile.brand_name or "astrbot-deadman"),
+            group=str(wh.get("group") or cfg.profile.brand_name or "astrbot-deadman"),
             name=str(wh.get("name") or f"webhook:{provider}"),
             enabled=True,
-            timeout_seconds=float(wh.get("timeout_seconds") or 20.0),
+            timeout_seconds=timeout_seconds,
             proxy_url=proxy_url,
+            mention_all=mention_all,
+            mention_users=mention_users,
+            custom_message="",
+            fallback_without_mention=fallback_without_mention,
+            suppress_mentions=suppress_mentions,
             url_provider=_url_provider if url_secret_key else None,
             secret_provider=_secret_provider if secret_key else None,
             transport=self._webhook_transport,
         )
-        lang = "en" if str(self.cfg.profile.language).lower().startswith("en") else "zh"
+        lang = "en" if str(cfg.profile.language).lower().startswith("en") else "zh"
+        repo_url = f"https://github.com/{cfg.github.repo}" if cfg.github.repo else ""
+        raw_test_text = body.get("test_text")
+        supplied_test_text = str(raw_test_text).strip() if isinstance(raw_test_text, str) else ""
+        if supplied_test_text:
+            drill_body = supplied_test_text
+        elif lang == "en":
+            drill_body = "Connection & delivery test (test)"
+        else:
+            drill_body = "连接与发送测试 (test)"
         event = NotifyEvent(
             kind="test",
             title=(
-                f"[{self.cfg.profile.brand_name}] Webhook Test ({provider})"
+                f"[{cfg.profile.brand_name}] Webhook Drill Test ({provider})"
                 if lang == "en"
-                else f"[{self.cfg.profile.brand_name}] Webhook 连通测试 ({provider})"
+                else f"[{cfg.profile.brand_name}] Webhook 连通测试 ({provider})"
             ),
-            body=(
-                "Live webhook verification from AstrBot Deadman."
-                if lang == "en"
-                else "来自 AstrBot Deadman 的实时 Webhook 测试消息。"
-            ),
+            body=drill_body,
             severity="info",
-            repo=self.cfg.github.repo,
-            repo_url=f"https://github.com/{self.cfg.github.repo}" if self.cfg.github.repo else "",
+            repo=cfg.github.repo,
+            repo_url=repo_url,
+            extra={
+                "is_drill": True,
+                "suppress_mentions": suppress_mentions,
+                "repo_url": repo_url,
+                "release_url": f"{repo_url}/releases" if repo_url else "",
+                "restore_guide_url": (
+                    f"{repo_url}/releases/latest/download/{cfg.archive.restore_guide_name}"
+                    if repo_url
+                    else ""
+                ),
+                "bot_name": cfg.profile.bot_name,
+                "sealed_note": "",
+                "released_at": format_utc_datetime(utc_now()) or "",
+            },
         )
         result = channel.send(event)
         return 200, {
             "ok": result.ok,
+            "suppressed_mentions": suppress_mentions,
             "result": result.to_dict(),
             **result.to_dict(),
         }
+
+    def _handle_post_im_target_test(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        target = body.get("target")
+        if not isinstance(target, Mapping):
+            return 400, {
+                "ok": False,
+                "error": "missing_target",
+                "detail": "Expected 'target' object in body.",
+            }
+
+        engine = str(target.get("engine") or "astrbot_openapi").strip().lower()
+        if engine not in IM_TARGET_ENGINES:
+            return 400, {
+                "ok": False,
+                "error": "unsupported_engine",
+                "detail": f"Unsupported IM engine {engine!r}; expected one of {IM_TARGET_ENGINES}.",
+            }
+        target_type = str(target.get("target_type") or "group").strip().lower()
+        if target_type not in IM_TARGET_TYPES:
+            return 400, {
+                "ok": False,
+                "error": "invalid_target_type",
+                "detail": (
+                    f"Invalid target_type {target_type!r}; expected one of {IM_TARGET_TYPES}."
+                ),
+            }
+
+        if "suppress_mentions" in body and body["suppress_mentions"] is not None:
+            suppress_mentions = bool(body["suppress_mentions"])
+        elif "suppress_mentions" in target and target["suppress_mentions"] is not None:
+            suppress_mentions = bool(target["suppress_mentions"])
+        else:
+            suppress_mentions = True
+
+        with self._state_lock:
+            cfg = self.demo.cfg if self.demo is not None else self.cfg
+            reserved_im_keys = _reserved_non_im_secret_keys_for_cfg(cfg)
+
+        token_secret_key = str(
+            target.get("token_secret_key") or body.get("token_secret_key") or ""
+        ).strip()
+        if token_secret_key and not _is_valid_im_token_secret_key(
+            token_secret_key, reserved_im_keys
+        ):
+            return 400, {
+                "ok": False,
+                "error": "reserved_secret_key",
+                "detail": (
+                    f"Reserved or invalid IM token_secret_key {token_secret_key!r}; "
+                    f"must be empty or start with '{IM_TOKEN_SECRET_PREFIX}'."
+                ),
+            }
+
+        raw_ep = str(target.get("endpoint_url") or "").strip()
+        if not raw_ep and engine == "astrbot_openapi":
+            raw_ep = (cfg.notifications.astrbot_im.api_url or "").strip()
+        clean_ep, query_tok = _strip_access_token_from_url(raw_ep)
+        reachability = classify_endpoint_reachability(clean_ep)
+
+        ch_name = (
+            str(target.get("label") or "").strip()
+            or str(target.get("id") or "").strip()
+            or f"im:{engine}"
+        )
+
+        if self.demo is not None:
+            detail_msg = self.demo.tr(
+                f"demo_im_target_sent ({engine}) 演练测试已模拟发送",
+                f"demo_im_target_sent ({engine})",
+            )
+            res = ChannelResult(channel=ch_name, ok=True, detail=detail_msg, http_status=200)
+            return 200, {
+                "ok": True,
+                "demo_mode": True,
+                "channel": ch_name,
+                "detail": detail_msg,
+                "http_status": 200,
+                "reachability": reachability,
+                "suppressed_mentions": suppress_mentions,
+                "result": res.to_dict(),
+            }
+
+        raw_tok = body.get("token") if body.get("token") is not None else target.get("token")
+        submitted_token = str(raw_tok or "").strip()
+        if _is_masked_secret_token(submitted_token):
+            submitted_token = ""
+        if not submitted_token and query_tok and not _is_masked_secret_token(query_tok):
+            submitted_token = query_tok
+
+        resolved_token = submitted_token
+        if not resolved_token and token_secret_key:
+            resolved_token = (self.secret_store.get(token_secret_key) or "").strip()
+        if not resolved_token and engine == "astrbot_openapi" and not token_secret_key:
+            resolved_token = _resolve_astrbot_openapi_key(cfg, self.secret_store)
+
+        secrets_to_scrub = [resolved_token, submitted_token, query_tok]
+
+        lang = "en" if str(cfg.profile.language).lower().startswith("en") else "zh"
+        raw_test_text = body.get("test_text")
+        supplied_test_text = str(raw_test_text).strip() if isinstance(raw_test_text, str) else ""
+        # Always send a mild safe drill message; NEVER send scary farewell text on drill tests.
+        if supplied_test_text:
+            drill_body = supplied_test_text
+        elif lang == "en":
+            drill_body = f"{DEFAULT_DRILL_BANNER} Connection & delivery test (test)"
+        else:
+            drill_body = f"{DEFAULT_DRILL_BANNER} 连接与发送测试 (test)"
+
+        repo_url = f"https://github.com/{cfg.github.repo}" if cfg.github.repo else ""
+        event = NotifyEvent(
+            kind="test",
+            title=(
+                f"[{cfg.profile.brand_name}] IM Drill Test"
+                if lang == "en"
+                else f"[{cfg.profile.brand_name}] IM 连通演练测试"
+            ),
+            body=drill_body,
+            severity="info",
+            repo=cfg.github.repo,
+            repo_url=repo_url,
+            extra={
+                "is_drill": True,
+                "suppress_mentions": suppress_mentions,
+                "repo_url": repo_url,
+                "release_url": f"{repo_url}/releases" if repo_url else "",
+                "restore_guide_url": (
+                    f"{repo_url}/releases/latest/download/{cfg.archive.restore_guide_name}"
+                    if repo_url
+                    else ""
+                ),
+                "bot_name": cfg.profile.bot_name,
+                "sealed_note": "",
+                "released_at": format_utc_datetime(utc_now()) or "",
+            },
+        )
+
+        proxy_url: Optional[str] = None
+        if cfg.github.proxy_mode == "custom" and cfg.github.proxy_url.strip():
+            proxy_url = cfg.github.proxy_url.strip()
+
+        raw_mention_users = target.get("mention_users")
+        if isinstance(raw_mention_users, str):
+            mention_users = [u.strip() for u in raw_mention_users.split(",") if u.strip()]
+        elif isinstance(raw_mention_users, (list, tuple)):
+            mention_users = [str(u).strip() for u in raw_mention_users if str(u).strip()]
+        else:
+            mention_users = []
+
+        raw_timeout = (
+            target["timeout_seconds"]
+            if "timeout_seconds" in target
+            else body.get("timeout_seconds")
+        )
+        timeout_seconds = _clamp_timeout_seconds(raw_timeout, default=20.0)
+
+        if engine == "onebot_v11":
+            channel: Any = OneBotV11Channel(
+                endpoint_url=clean_ep,
+                token=resolved_token,
+                target_type=target_type,
+                target_id=target.get("target_id", ""),
+                mention_all=bool(target.get("mention_all", False)),
+                mention_users=mention_users,
+                custom_message=drill_body,
+                fallback_without_mention=bool(target.get("fallback_without_mention", True)),
+                suppress_mentions=suppress_mentions,
+                enabled=True,
+                timeout_seconds=timeout_seconds,
+                bypass_proxy=bool(target.get("bypass_proxy", True)),
+                proxy_url=proxy_url,
+                name=ch_name,
+                transport=self._webhook_transport,
+            )
+        else:
+            channel = AstrBotOpenApiChannel(
+                api_url=clean_ep,
+                api_key=resolved_token,
+                target_umo=str(target.get("target_id") or "").strip(),
+                target_type=target_type,
+                platform_type=str(target.get("platform_type") or "").strip(),
+                mention_all=bool(target.get("mention_all", False)),
+                mention_users=mention_users,
+                custom_message=drill_body,
+                fallback_without_mention=bool(target.get("fallback_without_mention", True)),
+                suppress_mentions=suppress_mentions,
+                enabled=True,
+                timeout_seconds=timeout_seconds,
+                bypass_proxy=bool(target.get("bypass_proxy", True)),
+                proxy_url=proxy_url,
+                name=ch_name,
+                transport=self._webhook_transport,
+            )
+
+        result = channel.send(event)
+        safe_detail = scrub_notifier_secrets(result.detail, secrets_to_scrub)
+        safe_res = {**result.to_dict(), "detail": safe_detail}
+        return 200, {
+            "ok": result.ok,
+            "channel": result.channel,
+            "detail": safe_detail,
+            "http_status": result.http_status,
+            "reachability": reachability,
+            "suppressed_mentions": suppress_mentions,
+            "result": safe_res,
+        }
+
+    def _handle_post_onebot_probe(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        action = str(body.get("action") or "get_login_info").strip().lstrip("/")
+        if action not in SUPPORTED_ONEBOT_PROBE_ACTIONS:
+            return 400, {
+                "ok": False,
+                "error": "unsupported_action",
+                "detail": (
+                    f"Unsupported OneBot probe action {action!r}; "
+                    f"expected one of {SUPPORTED_ONEBOT_PROBE_ACTIONS}."
+                ),
+            }
+
+        with self._state_lock:
+            cfg = self.demo.cfg if self.demo is not None else self.cfg
+            reserved_im_keys = _reserved_non_im_secret_keys_for_cfg(cfg)
+
+        token_secret_key = str(body.get("token_secret_key") or "").strip()
+        if token_secret_key and not _is_valid_im_token_secret_key(
+            token_secret_key, reserved_im_keys
+        ):
+            return 400, {
+                "ok": False,
+                "error": "reserved_secret_key",
+                "detail": (
+                    f"Reserved or invalid IM token_secret_key {token_secret_key!r}; "
+                    f"must be empty or start with '{IM_TOKEN_SECRET_PREFIX}'."
+                ),
+            }
+
+        raw_ep = str(body.get("endpoint_url") or "").strip()
+        clean_ep, query_tok = _strip_access_token_from_url(raw_ep)
+        group_id = body.get("group_id")
+
+        if self.demo is not None:
+            return 200, self.demo.probe_onebot_payload(
+                action=action,
+                endpoint_url=clean_ep,
+                group_id=group_id,
+            )
+
+        if not clean_ep:
+            return 400, {
+                "ok": False,
+                "error": "missing_endpoint_url",
+                "detail": "Field 'endpoint_url' is required.",
+            }
+
+        submitted_token = str(body.get("token") or "").strip()
+        if _is_masked_secret_token(submitted_token):
+            submitted_token = ""
+        if not submitted_token and query_tok and not _is_masked_secret_token(query_tok):
+            submitted_token = query_tok
+
+        effective_token = submitted_token
+        if not effective_token and token_secret_key:
+            effective_token = (self.secret_store.get(token_secret_key) or "").strip()
+
+        bypass_proxy = bool(body.get("bypass_proxy", True))
+        proxy_url: Optional[str] = None
+        if not bypass_proxy and cfg.github.proxy_mode == "custom" and cfg.github.proxy_url.strip():
+            proxy_url = cfg.github.proxy_url.strip()
+
+        params: Optional[Dict[str, Any]] = {"group_id": group_id} if group_id is not None else None
+        reachability = classify_endpoint_reachability(clean_ep)
+        timeout_seconds = _clamp_timeout_seconds(body.get("timeout_seconds"), default=20.0)
+        t0 = time.perf_counter()
+        raw_res = probe_onebot_v11(
+            clean_ep,
+            effective_token,
+            action=action,
+            params=params,
+            timeout_seconds=timeout_seconds,
+            bypass_proxy=bypass_proxy,
+            proxy_url=proxy_url,
+            transport=self._webhook_transport,
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        secrets_to_scrub = [effective_token, submitted_token, query_tok]
+        resp: Dict[str, Any] = dict(raw_res)
+        resp["detail"] = scrub_notifier_secrets(str(resp.get("detail") or ""), secrets_to_scrub)
+        resp["latency_ms"] = latency_ms
+        resp["reachability"] = reachability
+
+        if action == "get_login_info":
+            raw_uid = resp.pop("user_id", None)
+            masked_uid = str(resp.get("masked_user_id") or "")
+            if not masked_uid and raw_uid is not None:
+                masked_uid = mask_numeric_id(raw_uid)
+            if masked_uid:
+                resp["masked_user_id"] = masked_uid
+            if isinstance(resp.get("data"), Mapping):
+                safe_data = {k: v for k, v in resp["data"].items() if k != "user_id"}
+                if masked_uid:
+                    safe_data["masked_user_id"] = masked_uid
+                resp["data"] = safe_data
+        elif action in ("get_friend_list", "get_group_member_list") and isinstance(
+            resp.get("data"), list
+        ):
+            masked_items: List[Any] = []
+            for item in resp["data"]:
+                if isinstance(item, Mapping):
+                    copy_item = dict(item)
+                    if "user_id" in copy_item and "masked_user_id" not in copy_item:
+                        copy_item["masked_user_id"] = mask_numeric_id(copy_item["user_id"])
+                    masked_items.append(copy_item)
+                else:
+                    masked_items.append(item)
+            resp["data"] = masked_items
+
+        return 200, resp
 
     def _handle_post_workflow_enable(self, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if self.demo is not None:
@@ -5250,10 +6755,13 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "ARM_CONFIRM_PHRASES",
     "BackgroundJob",
+    "CLOUD_SECRET_MAX_BYTES",
     "CONSOLE_SERVER_META_FILENAME",
     "CSP_HEADER_VALUE",
+    "CloudSecretBundleTooLargeError",
     "DeadmanWebServer",
     "DemoBackend",
+    "IM_TOKEN_SECRET_PREFIX",
     "JobManager",
     "SESSION_COOKIE_NAME",
     "STATIC_ALLOWED_SUBDIRS",
@@ -5263,6 +6771,8 @@ __all__ = [
     "SessionRecord",
     "SlidingWindowRateLimiter",
     "UNLOCK_CONFIRM_PHRASES",
+    "WEBHOOK_URL_MASK_TOKEN",
+    "WEBHOOK_URL_SECRET_PREFIX",
     "auto_detect_astrbot_candidates",
     "bootstrap_private_repository",
     "build_allowed_hosts",

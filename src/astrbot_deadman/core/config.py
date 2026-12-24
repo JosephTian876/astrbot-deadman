@@ -35,6 +35,8 @@ CLOUD_CHECK_INTERVALS: Tuple[int, ...] = (1, 3, 6, 12)
 PROXY_MODES: Tuple[str, ...] = ("system", "custom", "direct")
 ADAPTER_TYPES: Tuple[str, ...] = ("astrbot", "folder")
 PII_MODES: Tuple[str, ...] = ("scan_only", "scrub_and_audit")
+IM_TARGET_ENGINES: Tuple[str, ...] = ("astrbot_openapi", "onebot_v11")
+IM_TARGET_TYPES: Tuple[str, ...] = ("group", "private")
 WEBHOOK_PROVIDERS: Tuple[str, ...] = (
     "telegram",
     "discord",
@@ -210,6 +212,20 @@ def _as_str_list(value: Any, field_path: str) -> List[str]:
     if isinstance(value, (list, tuple)):
         return [str(item).strip() for item in value if item is not None and str(item).strip()]
     raise ConfigValidationError(f"Expected list of strings for '{field_path}'.")
+
+
+def _dedup_str_list(values: Sequence[str]) -> List[str]:
+    """Strip, drop blanks, and deduplicate string values while preserving order."""
+    seen: set[str] = set()
+    result: List[str] = []
+    for item in values:
+        if item is None:
+            continue
+        cleaned = str(item).strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
 
 
 def _as_mapping(value: Any, section: str) -> Mapping[str, Any]:
@@ -837,6 +853,123 @@ class EmailNotifyConfig:
 
 
 @dataclass
+class PostReleaseImTargetConfig:
+    """Single post-release IM farewell target (AstrBot OpenAPI or OneBot v11)."""
+
+    id: str = ""
+    label: str = ""
+    enabled: bool = True
+    engine: str = "astrbot_openapi"
+    target_type: str = "group"
+    target_id: str = ""
+    endpoint_url: str = ""
+    token_secret_key: str = ""
+    mention_all: bool = False
+    mention_users: List[str] = field(default_factory=list)
+    custom_message: str = ""
+    fallback_without_mention: bool = True
+    timeout_seconds: int = 20
+    bypass_proxy: bool = True
+
+    def __post_init__(self) -> None:
+        self.id = str(self.id or "").strip()
+        self.label = str(self.label or "").strip()
+        self.engine = str(self.engine or "astrbot_openapi").strip().lower()
+        self.target_type = str(self.target_type or "group").strip().lower()
+        self.target_id = str(self.target_id or "").strip()
+        self.endpoint_url = str(self.endpoint_url or "").strip()
+        self.token_secret_key = str(self.token_secret_key or "").strip()
+        self.mention_users = _dedup_str_list(self.mention_users)
+        self.custom_message = "" if self.custom_message is None else str(self.custom_message)
+
+    @property
+    def effective_mention_all(self) -> bool:
+        """Mentions apply only to group targets; private DMs ignore mention_all at send time."""
+        return bool(self.mention_all and self.target_type == "group")
+
+    @property
+    def effective_mention_users(self) -> List[str]:
+        """Mentions apply only to group targets; private DMs ignore mention_users at send time."""
+        return list(self.mention_users) if self.target_type == "group" else []
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label,
+            "enabled": self.enabled,
+            "engine": self.engine,
+            "target_type": self.target_type,
+            "target_id": self.target_id,
+            "endpoint_url": self.endpoint_url,
+            "token_secret_key": self.token_secret_key,
+            "mention_all": self.mention_all,
+            "mention_users": list(self.mention_users),
+            "custom_message": self.custom_message,
+            "fallback_without_mention": self.fallback_without_mention,
+            "timeout_seconds": self.timeout_seconds,
+            "bypass_proxy": self.bypass_proxy,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        section: str = "notifications.post_release_im_targets[]",
+    ) -> PostReleaseImTargetConfig:
+        mapping = _as_mapping(data, section)
+        _warn_unknown_keys(mapping, [f.name for f in fields(cls)], section)
+        defaults = cls()
+        return cls(
+            id=_as_str(mapping.get("id", defaults.id), f"{section}.id").strip(),
+            label=_as_str(mapping.get("label", defaults.label), f"{section}.label").strip(),
+            enabled=_as_bool(mapping.get("enabled", defaults.enabled), f"{section}.enabled"),
+            engine=_as_str(mapping.get("engine", defaults.engine), f"{section}.engine")
+            .strip()
+            .lower(),
+            target_type=_as_str(
+                mapping.get("target_type", defaults.target_type), f"{section}.target_type"
+            )
+            .strip()
+            .lower(),
+            target_id=_as_str(
+                mapping.get("target_id", defaults.target_id), f"{section}.target_id"
+            ).strip(),
+            endpoint_url=_as_str(
+                mapping.get("endpoint_url", defaults.endpoint_url), f"{section}.endpoint_url"
+            ).strip(),
+            token_secret_key=_as_str(
+                mapping.get("token_secret_key", defaults.token_secret_key),
+                f"{section}.token_secret_key",
+            ).strip(),
+            mention_all=_as_bool(
+                mapping.get("mention_all", defaults.mention_all), f"{section}.mention_all"
+            ),
+            mention_users=_dedup_str_list(
+                _as_str_list(
+                    mapping.get("mention_users", defaults.mention_users),
+                    f"{section}.mention_users",
+                )
+            ),
+            custom_message=_as_str(
+                mapping.get("custom_message", defaults.custom_message),
+                f"{section}.custom_message",
+            ),
+            fallback_without_mention=_as_bool(
+                mapping.get("fallback_without_mention", defaults.fallback_without_mention),
+                f"{section}.fallback_without_mention",
+            ),
+            timeout_seconds=_as_int(
+                mapping.get("timeout_seconds", defaults.timeout_seconds),
+                f"{section}.timeout_seconds",
+            ),
+            bypass_proxy=_as_bool(
+                mapping.get("bypass_proxy", defaults.bypass_proxy), f"{section}.bypass_proxy"
+            ),
+        )
+
+
+@dataclass
 class WebhookTargetConfig:
     """Single universal webhook notification target across 10 built-in providers."""
 
@@ -849,6 +982,14 @@ class WebhookTargetConfig:
     chat_id: str = ""
     events: List[str] = field(default_factory=list)
     timeout_seconds: int = 20
+    mention_all: bool = False
+    mention_users: List[str] = field(default_factory=list)
+    custom_message: str = ""
+    fallback_without_mention: bool = True
+
+    def __post_init__(self) -> None:
+        self.mention_users = _dedup_str_list(self.mention_users)
+        self.custom_message = "" if self.custom_message is None else str(self.custom_message)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -861,6 +1002,10 @@ class WebhookTargetConfig:
             "chat_id": self.chat_id,
             "events": list(self.events),
             "timeout_seconds": self.timeout_seconds,
+            "mention_all": self.mention_all,
+            "mention_users": list(self.mention_users),
+            "custom_message": self.custom_message,
+            "fallback_without_mention": self.fallback_without_mention,
         }
 
     @classmethod
@@ -893,6 +1038,23 @@ class WebhookTargetConfig:
                 mapping.get("timeout_seconds", defaults.timeout_seconds),
                 f"{section}.timeout_seconds",
             ),
+            mention_all=_as_bool(
+                mapping.get("mention_all", defaults.mention_all), f"{section}.mention_all"
+            ),
+            mention_users=_dedup_str_list(
+                _as_str_list(
+                    mapping.get("mention_users", defaults.mention_users),
+                    f"{section}.mention_users",
+                )
+            ),
+            custom_message=_as_str(
+                mapping.get("custom_message", defaults.custom_message),
+                f"{section}.custom_message",
+            ),
+            fallback_without_mention=_as_bool(
+                mapping.get("fallback_without_mention", defaults.fallback_without_mention),
+                f"{section}.fallback_without_mention",
+            ),
         )
 
 
@@ -905,6 +1067,7 @@ class NotificationsConfig:
     email: EmailNotifyConfig = field(default_factory=EmailNotifyConfig)
     webhooks: List[WebhookTargetConfig] = field(default_factory=list)
     post_release_contacts: List[WebhookTargetConfig] = field(default_factory=list)
+    post_release_im_targets: List[PostReleaseImTargetConfig] = field(default_factory=list)
     post_release_emails: List[str] = field(default_factory=list)
     cloud_prewarning_enabled: bool = True
 
@@ -915,6 +1078,7 @@ class NotificationsConfig:
             "email": self.email.to_dict(),
             "webhooks": [w.to_dict() for w in self.webhooks],
             "post_release_contacts": [c.to_dict() for c in self.post_release_contacts],
+            "post_release_im_targets": [t.to_dict() for t in self.post_release_im_targets],
             "post_release_emails": list(self.post_release_emails),
             "cloud_prewarning_enabled": self.cloud_prewarning_enabled,
         }
@@ -947,12 +1111,27 @@ class NotificationsConfig:
             for idx, item in enumerate(raw_contacts)
         ]
 
+        raw_im_targets = mapping.get("post_release_im_targets", [])
+        if raw_im_targets is None:
+            raw_im_targets = []
+        if not isinstance(raw_im_targets, list):
+            raise ConfigValidationError(
+                "Expected list for 'notifications.post_release_im_targets'."
+            )
+        im_targets = [
+            PostReleaseImTargetConfig.from_dict(
+                item, section=f"notifications.post_release_im_targets[{idx}]"
+            )
+            for idx, item in enumerate(raw_im_targets)
+        ]
+
         return cls(
             astrbot_im=AstrBotImNotifyConfig.from_dict(mapping.get("astrbot_im") or {}),
             desktop=DesktopNotifyConfig.from_dict(mapping.get("desktop") or {}),
             email=EmailNotifyConfig.from_dict(mapping.get("email") or {}),
             webhooks=webhooks,
             post_release_contacts=contacts,
+            post_release_im_targets=im_targets,
             post_release_emails=_as_str_list(
                 mapping.get("post_release_emails", defaults.post_release_emails),
                 "notifications.post_release_emails",
@@ -1029,6 +1208,7 @@ class DeadmanConfig:
     log_file: str = "state/deadman.log"
     secrets_dir: str = "state/secrets"
     base_dir: Optional[Path] = field(default=None, repr=False, compare=False)
+    config_path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1054,9 +1234,12 @@ class DeadmanConfig:
         data: Mapping[str, Any],
         *,
         base_dir: Optional[Union[str, Path]] = None,
+        config_path: Optional[Union[str, Path]] = None,
     ) -> DeadmanConfig:
         mapping = _as_mapping(data, "root")
-        valid_root_keys = [f.name for f in fields(cls) if f.name != "base_dir"]
+        valid_root_keys = [
+            f.name for f in fields(cls) if f.name not in ("base_dir", "config_path")
+        ]
         _warn_unknown_keys(mapping, valid_root_keys, "root")
         defaults = cls()
         return cls(
@@ -1078,6 +1261,9 @@ class DeadmanConfig:
             log_file=_as_str(mapping.get("log_file", defaults.log_file), "log_file"),
             secrets_dir=_as_str(mapping.get("secrets_dir", defaults.secrets_dir), "secrets_dir"),
             base_dir=Path(base_dir).resolve() if base_dir is not None else None,
+            config_path=Path(config_path).expanduser().resolve()
+            if config_path is not None
+            else None,
         )
 
     def validate(self) -> None:
@@ -1194,6 +1380,22 @@ class DeadmanConfig:
                 if target.timeout_seconds < 1:
                     errors.append(f"{list_name}[{idx}].timeout_seconds must be >= 1")
 
+        for idx, im_target in enumerate(self.notifications.post_release_im_targets):
+            if im_target.engine not in IM_TARGET_ENGINES:
+                errors.append(
+                    f"notifications.post_release_im_targets[{idx}].engine must be one of "
+                    f"{IM_TARGET_ENGINES}, got {im_target.engine!r}"
+                )
+            if im_target.target_type not in IM_TARGET_TYPES:
+                errors.append(
+                    f"notifications.post_release_im_targets[{idx}].target_type must be one of "
+                    f"{IM_TARGET_TYPES}, got {im_target.target_type!r}"
+                )
+            if im_target.timeout_seconds < 1:
+                errors.append(
+                    f"notifications.post_release_im_targets[{idx}].timeout_seconds must be >= 1"
+                )
+
         if not (1 <= self.web.port <= 65535):
             errors.append(f"web.port must be 1..65535, got {self.web.port}")
 
@@ -1276,7 +1478,9 @@ def _extract_env_overrides(env: Mapping[str, str]) -> Dict[str, Any]:
             # Top-level single-segment keys (e.g. ASTRBOT_DEADMAN_ARMED already in aliases,
             # or future unknown top-level env keys tolerated gracefully).
             candidate = suffix.lower()
-            valid_top = {f.name for f in fields(DeadmanConfig) if f.name != "base_dir"}
+            valid_top = {
+                f.name for f in fields(DeadmanConfig) if f.name not in ("base_dir", "config_path")
+            }
             if candidate in valid_top:
                 flat_overlay[candidate] = env_val
             else:
@@ -1320,9 +1524,11 @@ def load_config(
     """Load configuration with precedence: CLI > Env (ASTRBOT_DEADMAN_*) > JSON file > Defaults."""
     merged: Dict[str, Any] = DeadmanConfig().to_dict()
     resolved_base: Optional[Path] = Path(base_dir).resolve() if base_dir is not None else None
+    resolved_cfg_path: Optional[Path] = None
 
     if config_path is not None:
         cfg_file = Path(config_path).expanduser().resolve()
+        resolved_cfg_path = cfg_file
         if resolved_base is None:
             resolved_base = cfg_file.parent
         if cfg_file.is_file():
@@ -1357,7 +1563,11 @@ def load_config(
         if cli_overlay:
             merged = _deep_merge(merged, cli_overlay)
 
-    cfg = DeadmanConfig.from_dict(merged, base_dir=resolved_base)
+    cfg = DeadmanConfig.from_dict(
+        merged,
+        base_dir=resolved_base,
+        config_path=resolved_cfg_path,
+    )
     if validate:
         cfg.validate()
     return cfg
@@ -1429,10 +1639,13 @@ __all__ = [
     "FLAT_ENV_ALIASES",
     "FolderAdapterConfig",
     "GitHubConfig",
+    "IM_TARGET_ENGINES",
+    "IM_TARGET_TYPES",
     "LANGUAGES",
     "NotificationsConfig",
     "PII_MODES",
     "PROXY_MODES",
+    "PostReleaseImTargetConfig",
     "ProfileConfig",
     "TimingConfig",
     "WEBHOOK_PROVIDERS",

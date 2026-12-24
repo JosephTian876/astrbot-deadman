@@ -687,6 +687,353 @@
 }
 
 /* ==========================================================================
+   Post-Release IM Target Modal (`#modal-im-target`) & Webhook Mentions
+   Braun Ceramic Light + Obsidian Tungsten Dark · 100% var(--*) tokens!
+   ========================================================================== */
+#modal-im-target .modal-box,
+.modal-box-im {
+  max-width: 600px;
+}
+
+#modal-im-target .modal-body {
+  overscroll-behavior: contain;
+}
+
+.im-engine-box {
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.im-modal-drawer-pad {
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.im-inherited-strip {
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-inset);
+  background: var(--surface-inset);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.im-onebot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Zero-Typing Quick-Pick Selector */
+.im-quickpick {
+  padding: 10px 11px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border-inset);
+  border-radius: var(--radius-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.im-quickpick-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.im-quickpick-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.im-quickpick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 168px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.im-quickpick-empty {
+  padding: 6px 2px;
+  line-height: 1.45;
+}
+
+.im-quickpick-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  padding: 7px 10px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  color: var(--text-body);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  transition:
+    border-color var(--dur-fast) var(--ease-mechanical),
+    background-color var(--dur-fast) var(--ease-mechanical);
+}
+
+.im-quickpick-item:hover {
+  border-color: var(--border-hover);
+  background: var(--surface-panel-hover);
+}
+
+.im-quickpick-item:focus-visible {
+  outline: 2px solid var(--input-focus);
+  outline-offset: 1px;
+}
+
+.im-quickpick-item.is-selected {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+
+.im-quickpick-item.is-inactive {
+  opacity: 0.72;
+}
+
+.im-quickpick-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.im-quickpick-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.im-quickpick-name {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.im-quickpick-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Group Member Quick-Pick Suggestions */
+.im-member-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--surface-inset);
+  border: 1px solid var(--border-inset);
+  border-radius: var(--radius-xs);
+}
+
+.im-member-caption {
+  margin: 0;
+}
+
+.im-member-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 112px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.im-member-chip {
+  max-width: 100%;
+}
+
+.im-member-chip.is-selected {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+.im-member-id {
+  color: var(--text-muted);
+  font-size: var(--text-2xs);
+}
+
+/* Placeholder Insertion Chips & Farewell Counter Row */
+.im-msg-label-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.im-msg-counter {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.placeholder-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 7px;
+}
+
+.placeholder-chip {
+  gap: 5px;
+  padding: 3px 8px;
+}
+
+.placeholder-chip-var {
+  color: var(--info-text);
+}
+
+.placeholder-chip-lbl {
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+}
+
+/* Live Rendered Preview Box (Engraved Hardware Plaque Parity) */
+.im-preview-box {
+  margin-top: 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--plaque-grad);
+  box-shadow: var(--specular-top), var(--specular-inset);
+  overflow: hidden;
+}
+
+.im-preview-bar {
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--surface-panel);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.im-preview-content {
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.im-preview-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.im-mention-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  border: 1px solid var(--info-border);
+  background: var(--info-bg);
+  color: var(--info-text);
+}
+
+.im-mention-pill.is-all {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.im-preview-body {
+  padding: 9px 11px;
+  border-radius: var(--radius-xs);
+  border-left: 2px solid var(--plaque-accent);
+  background: var(--surface-panel);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.58;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.im-preview-foot {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.im-preview-foot .icon-svg {
+  margin-top: 2px;
+  color: var(--ok-text);
+}
+
+/* Cloud Webhook Modal Mention Extension (`#wh-mentions-wrap`) */
+.wh-mentions-wrap {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-inset);
+  background: var(--surface-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.hw-drawer-inner > .wh-mentions-wrap {
+  margin-top: 0;
+}
+
+.wh-mentions-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wh-mentions-head .icon-svg {
+  color: var(--info-text);
+}
+
+/* ==========================================================================
    Flagship Animated SVG Architecture Diagram (Dot-Matrix + Dual Conduits)
    ========================================================================== */
 .arch-stage {
@@ -1078,6 +1425,39 @@ body.has-dirty-bar .toast-stack {
   pointer-events: none;
 }
 
+/* Move toast stack to top-right whenever a modal is open so modal footer Save/Cancel/Test buttons are never blocked */
+html:has(.modal-backdrop.is-open) .toast-stack,
+body.is-modal-open .toast-stack,
+body.modal-open .toast-stack {
+  display: flex;
+  flex-direction: column;
+  top: 16px;
+  bottom: auto;
+}
+
+html:has(.modal-backdrop.is-open) .toast,
+body.is-modal-open .toast,
+body.modal-open .toast {
+  top: 0;
+  bottom: auto;
+  transform-origin: top center;
+  transform: translate3d(0, calc(var(--toast-y, 0px) * -1), 0) scale(var(--toast-scale, 1));
+}
+
+html:has(.modal-backdrop.is-open) .toast.is-entering,
+body.is-modal-open .toast.is-entering,
+body.modal-open .toast.is-entering {
+  opacity: 0;
+  transform: translate3d(0, -18px, 0) scale(0.95);
+}
+
+html:has(.modal-backdrop.is-open) .toast.is-leaving,
+body.is-modal-open .toast.is-leaving,
+body.modal-open .toast.is-leaving {
+  opacity: 0;
+  transform: translate3d(16px, calc(var(--toast-y, 0px) * -1), 0) scale(0.95);
+}
+
 .toast.toast-ok { border-left: 3px solid var(--led-ok); }
 .toast.toast-warn { border-left: 3px solid var(--led-warn); }
 .toast.toast-danger { border-left: 3px solid var(--led-danger); }
@@ -1254,5 +1634,53 @@ body.has-dirty-bar .toast-stack {
   .provider-tile:last-child:nth-child(3n + 1) {
     grid-column: auto;
     justify-content: flex-start;
+  }
+
+  #modal-im-target .modal-foot-split {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #modal-im-target .modal-foot-split .btn-group {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  #im-engine-seg .seg-control {
+    align-items: stretch;
+  }
+
+  #im-engine-seg .seg-option {
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    padding: 6px 6px;
+    line-height: 1.2;
+    text-align: center;
+  }
+
+  html:has(.modal-backdrop.is-open) .toast-stack,
+  body.is-modal-open .toast-stack,
+  body.modal-open .toast-stack {
+    top: 10px;
+    bottom: auto;
+  }
+
+  #modal-confirm .modal-foot {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  #modal-confirm .modal-foot .hw-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .im-onebot-actions .hw-btn {
+    flex: 1 1 auto;
+  }
+
+  .im-quickpick-list {
+    max-height: 152px;
   }
 }

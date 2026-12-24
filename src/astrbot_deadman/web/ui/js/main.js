@@ -80,34 +80,94 @@ const _app = {
   onboardingAutoOpened: false,
   topnavEnhancer: null,
   confirmResolve: null,
+  confirmTriState: false,
 };
 
 /* ==========================================================================
    Promise-Based Stackable Confirmation Modal
    ========================================================================== */
 
-function settleConfirm(result) {
+function settleConfirm(action) {
   const resolve = _app.confirmResolve;
+  const isTriState = _app.confirmTriState;
   _app.confirmResolve = null;
-  if (typeof resolve === 'function') resolve(Boolean(result));
+  _app.confirmTriState = false;
+  if (typeof resolve !== 'function') return;
+  if (isTriState) {
+    resolve(action === 'confirm' || action === 'alt' ? action : 'cancel');
+  } else {
+    resolve(action === 'confirm');
+  }
 }
 
-function confirmDialog({ title, desc, danger = false } = {}) {
+function confirmDialog({
+  title,
+  desc,
+  body,
+  danger = false,
+  confirmText,
+  confirmTone,
+  cancelText,
+  altText,
+  altTone = 'warn',
+} = {}) {
   return new Promise((resolve) => {
+    const hasAlt = Boolean(altText && String(altText).trim());
     _app.confirmResolve = resolve;
+    _app.confirmTriState = hasAlt;
+
     const titleEl = $('modal-confirm-title');
     const descEl = $('modal-confirm-desc');
     const okBtn = $('btn-confirm-ok');
+    const cancelBtn = $('btn-confirm-cancel');
+    const altBtn = $('btn-confirm-alt');
+
     if (titleEl) titleEl.textContent = title || t('common.confirm');
-    if (descEl) descEl.textContent = desc || '';
-    if (okBtn) {
-      okBtn.className = `hw-btn ${danger ? 'hw-btn-danger' : 'hw-btn-primary'} hw-btn-sm`;
+    if (descEl) {
+      descEl.textContent = (desc !== undefined && desc !== null && desc !== '')
+        ? String(desc)
+        : String(body || '');
     }
+
+    if (okBtn) {
+      const okToneClass = confirmTone === 'danger' || danger
+        ? 'hw-btn-danger'
+        : confirmTone === 'warn'
+          ? 'hw-btn-warn-outline'
+          : 'hw-btn-primary';
+      okBtn.className = `hw-btn ${okToneClass} hw-btn-sm`;
+      okBtn.textContent = confirmText || t('common.confirm');
+    }
+
+    if (cancelBtn) {
+      cancelBtn.textContent = cancelText || t('common.cancel');
+    }
+
+    if (altBtn) {
+      if (hasAlt) {
+        const altToneClass = altTone === 'danger'
+          ? 'hw-btn-danger-outline'
+          : altTone === 'warn'
+            ? 'hw-btn-warn-outline'
+            : altTone === 'primary'
+              ? 'hw-btn-primary'
+              : '';
+        altBtn.className = `hw-btn ${altToneClass ? `${altToneClass} ` : ''}hw-btn-sm`;
+        altBtn.textContent = String(altText);
+        altBtn.classList.remove('is-hidden');
+        altBtn.hidden = false;
+      } else {
+        altBtn.textContent = '';
+        altBtn.classList.add('is-hidden');
+        altBtn.hidden = true;
+      }
+    }
+
     openModal('modal-confirm', {
       dismissable: true,
       closeOnBackdrop: true,
       onClose() {
-        settleConfirm(false);
+        settleConfirm('cancel');
       },
     });
   });
@@ -115,16 +175,21 @@ function confirmDialog({ title, desc, danger = false } = {}) {
 
 function initConfirmModal() {
   const onCancel = () => {
-    settleConfirm(false);
+    settleConfirm('cancel');
     closeModal('modal-confirm', { force: true });
   };
   const onOk = () => {
-    settleConfirm(true);
+    settleConfirm('confirm');
+    closeModal('modal-confirm', { force: true });
+  };
+  const onAlt = () => {
+    settleConfirm('alt');
     closeModal('modal-confirm', { force: true });
   };
   if ($('btn-close-confirm-modal')) $('btn-close-confirm-modal').addEventListener('click', onCancel);
   if ($('btn-confirm-cancel')) $('btn-confirm-cancel').addEventListener('click', onCancel);
   if ($('btn-confirm-ok')) $('btn-confirm-ok').addEventListener('click', onOk);
+  if ($('btn-confirm-alt')) $('btn-confirm-alt').addEventListener('click', onAlt);
 }
 
 /* ==========================================================================

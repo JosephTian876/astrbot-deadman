@@ -172,8 +172,138 @@ export function postAction(action, body = {}) {
   return apiPost(`/api/action/${encodeURIComponent(action)}`, body);
 }
 
-export function testWebhook(webhook) {
-  return apiPost('/api/webhook/test', { webhook });
+/**
+ * Send a test notification via a single webhook channel.
+ * Supports `testWebhook(webhookObj, opts?)` or `testWebhook({ webhook, suppress_mentions? })`.
+ * Forwards mention_all, mention_users, custom_message, fallback_without_mention, and suppress_mentions.
+ * @param {Record<string, any>} payload
+ * @param {{ suppress_mentions?: boolean, suppressMentions?: boolean, test_text?: string }} [opts]
+ */
+export function testWebhook(payload, opts = {}) {
+  const isWrapped = Boolean(
+    payload && typeof payload === 'object' && payload.webhook && typeof payload.webhook === 'object'
+  );
+  const rawWh = isWrapped
+    ? payload.webhook
+    : (payload && typeof payload === 'object' ? payload : {});
+
+  let suppressVal;
+  if (opts.suppress_mentions !== undefined) {
+    suppressVal = Boolean(opts.suppress_mentions);
+  } else if (opts.suppressMentions !== undefined) {
+    suppressVal = Boolean(opts.suppressMentions);
+  } else if (isWrapped && payload.suppress_mentions !== undefined) {
+    suppressVal = Boolean(payload.suppress_mentions);
+  } else if (isWrapped && payload.suppressMentions !== undefined) {
+    suppressVal = Boolean(payload.suppressMentions);
+  } else if (rawWh.suppress_mentions !== undefined) {
+    suppressVal = Boolean(rawWh.suppress_mentions);
+  } else if (rawWh.suppressMentions !== undefined) {
+    suppressVal = Boolean(rawWh.suppressMentions);
+  }
+
+  const webhook = {
+    ...rawWh,
+    mention_all: Boolean(rawWh.mention_all),
+    mention_users: Array.isArray(rawWh.mention_users) ? [...rawWh.mention_users] : [],
+    custom_message: typeof rawWh.custom_message === 'string' ? rawWh.custom_message : '',
+    fallback_without_mention: rawWh.fallback_without_mention !== false,
+  };
+  delete webhook.suppressMentions;
+  if (suppressVal !== undefined) {
+    webhook.suppress_mentions = suppressVal;
+  }
+
+  const body = { webhook };
+  if (suppressVal !== undefined) {
+    body.suppress_mentions = suppressVal;
+  }
+  const testText = opts.test_text ?? (isWrapped ? payload.test_text : undefined);
+  if (typeof testText === 'string' && testText) {
+    body.test_text = testText;
+  }
+  return apiPost('/api/webhook/test', body);
+}
+
+export const apiTestWebhook = testWebhook;
+
+/**
+ * Send a drill test message to a single post-release IM target.
+ * Accepts `{ target, token?, suppress_mentions?, test_text? }` or `(targetObj, opts)`.
+ * @param {Record<string, any>} payload
+ * @param {{ token?: string, suppress_mentions?: boolean, suppressMentions?: boolean, test_text?: string }} [opts]
+ */
+export function apiTestImTarget(payload = {}, opts = {}) {
+  const isWrapped = Boolean(
+    payload && typeof payload === 'object' && payload.target && typeof payload.target === 'object'
+  );
+  const rawTarget = isWrapped
+    ? payload.target
+    : (payload && typeof payload === 'object' ? payload : {});
+  const target = { ...rawTarget };
+
+  const rawToken = opts.token !== undefined
+    ? opts.token
+    : (isWrapped ? payload.token : target.token);
+  delete target.token;
+
+  let suppressVal;
+  if (opts.suppress_mentions !== undefined) {
+    suppressVal = Boolean(opts.suppress_mentions);
+  } else if (opts.suppressMentions !== undefined) {
+    suppressVal = Boolean(opts.suppressMentions);
+  } else if (isWrapped && payload.suppress_mentions !== undefined) {
+    suppressVal = Boolean(payload.suppress_mentions);
+  } else if (isWrapped && payload.suppressMentions !== undefined) {
+    suppressVal = Boolean(payload.suppressMentions);
+  } else if (target.suppress_mentions !== undefined) {
+    suppressVal = Boolean(target.suppress_mentions);
+  } else if (target.suppressMentions !== undefined) {
+    suppressVal = Boolean(target.suppressMentions);
+  }
+  delete target.suppress_mentions;
+  delete target.suppressMentions;
+
+  const body = { target };
+  if (typeof rawToken === 'string' && rawToken.trim()) {
+    body.token = rawToken.trim();
+  }
+  if (suppressVal !== undefined) {
+    body.suppress_mentions = suppressVal;
+  }
+  const testText = opts.test_text ?? (isWrapped ? payload.test_text : undefined);
+  if (typeof testText === 'string' && testText) {
+    body.test_text = testText;
+  }
+  return apiPost('/api/im-target/test', body);
+}
+
+export const testImTarget = apiTestImTarget;
+
+/**
+ * Probe a OneBot v11 HTTP endpoint (get_login_info / get_group_list / get_friend_list /
+ * get_group_member_list / get_group_at_all_remain).
+ * @param {Record<string, any>} payload
+ */
+export function apiProbeOneBot(payload = {}) {
+  return apiPost('/api/onebot/probe', payload && typeof payload === 'object' ? payload : {});
+}
+
+/**
+ * On-demand local discovery of recent members in an AstrBot group chat.
+ * @param {string} platformId
+ * @param {string} groupId
+ * @param {{ signal?: AbortSignal }} [options]
+ */
+export function apiDiscoverGroupMembers(platformId, groupId, options = {}) {
+  const qs = new URLSearchParams();
+  if (platformId !== undefined && platformId !== null) {
+    qs.set('platform_id', String(platformId).trim());
+  }
+  if (groupId !== undefined && groupId !== null) {
+    qs.set('group_id', String(groupId).trim());
+  }
+  return apiGet(`/api/discover/group-members?${qs.toString()}`, options);
 }
 
 export function enableWorkflow() {

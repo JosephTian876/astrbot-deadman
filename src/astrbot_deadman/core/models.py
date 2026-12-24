@@ -263,6 +263,7 @@ class CloudState:
     post_release_sent_utc: Optional[str] = None
     watchdog_keepalive_utc: Optional[str] = None
     last_check_utc: Optional[str] = None
+    post_release_sent_for_trigger_utc: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -271,6 +272,7 @@ class CloudState:
             "pat_alert_stage": self.pat_alert_stage,
             "pat_expires_at_utc": self.pat_expires_at_utc,
             "post_release_sent_utc": self.post_release_sent_utc,
+            "post_release_sent_for_trigger_utc": self.post_release_sent_for_trigger_utc,
             "watchdog_keepalive_utc": self.watchdog_keepalive_utc,
             "last_check_utc": self.last_check_utc,
         }
@@ -288,6 +290,9 @@ class CloudState:
             post_release_sent_utc=_coerce_utc_str(data.get("post_release_sent_utc")),
             watchdog_keepalive_utc=_coerce_utc_str(data.get("watchdog_keepalive_utc")),
             last_check_utc=_coerce_utc_str(data.get("last_check_utc")),
+            post_release_sent_for_trigger_utc=_coerce_utc_str(
+                data.get("post_release_sent_for_trigger_utc")
+            ),
         )
 
 
@@ -689,6 +694,8 @@ class DiscoveredGroup:
     whitelisted: bool = False
     platform_enabled: bool = True
     is_inactive: bool = False
+    umo: str = ""
+    platform_type: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -699,6 +706,8 @@ class DiscoveredGroup:
             "whitelisted": self.whitelisted,
             "platform_enabled": self.platform_enabled,
             "is_inactive": self.is_inactive,
+            "umo": self.umo,
+            "platform_type": self.platform_type,
         }
 
     @classmethod
@@ -711,6 +720,8 @@ class DiscoveredGroup:
             whitelisted=bool(data.get("whitelisted", False)),
             platform_enabled=bool(data.get("platform_enabled", True)),
             is_inactive=bool(data.get("is_inactive", False)),
+            umo=str(data.get("umo", "")),
+            platform_type=str(data.get("platform_type", "")),
         )
 
 

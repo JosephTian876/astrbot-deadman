@@ -892,11 +892,60 @@
                 <div id="webhook-list" class="channel-list"></div>
               </div>
 
+              <!-- Post-Release IM Group / DM Farewell Notices -->
+              <div id="im-farewell-block" class="sub-block">
+                <div class="sub-block-head">
+                  <div>
+                    <div class="sub-block-title">
+                      <span data-i18n="im_farewell.section_title">触发后 IM 群聊 / 私聊告别通知</span>
+                      <span
+                        class="term-help"
+                        data-icon="info"
+                        data-icon-size="13"
+                        tabindex="0"
+                        data-i18n-tooltip-title="tip.im_farewell.title"
+                        data-i18n-tooltip-body="tip.im_farewell.body"
+                      ></span>
+                    </div>
+                    <p class="field-help" data-i18n="im_farewell.section_desc">仅在私有仓库正式转为公开后触发一次，向指定群聊或私聊发送告别通知与恢复指引。</p>
+                  </div>
+                  <button type="button" id="btn-add-im-target" class="hw-btn hw-btn-xs">
+                    <span data-icon="plus" data-icon-size="13"></span>
+                    <span data-i18n="im_farewell.btn_add">新增 IM 通知目标</span>
+                  </button>
+                </div>
+
+                <!-- Conditional Cloud Failover Pairing Nudge -->
+                <div id="im-cloud-nudge" class="aead-callout is-plaintext is-hidden" role="note">
+                  <div class="aead-callout-copy">
+                    <span data-icon="alert-triangle" data-icon-size="15"></span>
+                    <span data-i18n="im_farewell.nudge_text">当前 IM 告别目标均为本机地址，电脑关机时无法发送；建议补充 1 个云端 Webhook 或亲友邮箱作为关机兜底。</span>
+                  </div>
+                  <button type="button" id="btn-im-add-cloud-contact" class="hw-btn hw-btn-xs">
+                    <span data-icon="plus" data-icon-size="12"></span>
+                    <span data-i18n="im_farewell.nudge_cta">新增联络 Webhook</span>
+                  </button>
+                </div>
+
+                <div id="im-targets-list" class="channel-list"></div>
+              </div>
+
               <!-- Post-Release Trusted Contacts -->
               <div class="sub-block">
                 <div class="sub-block-head">
                   <div>
-                    <div class="sub-block-title" data-i18n="rules.contacts_title">公开后亲友通知名单</div>
+                    <div class="sub-block-title">
+                      <span data-i18n="rules.contacts_title">公开后亲友通知名单</span>
+                      <span
+                        class="tag tag-ok mono reach-pill is-cloud"
+                        tabindex="0"
+                        data-i18n-tooltip-title="tip.reachability_cloud.title"
+                        data-i18n-tooltip-body="tip.reachability_cloud.body"
+                      >
+                        <span data-icon="cloud" data-icon-size="11"></span>
+                        <span data-i18n="im_farewell.reach_cloud">本机 + 关机云端双生效</span>
+                      </span>
+                    </div>
                     <p class="field-help" data-i18n="rules.contacts_desc">仅在私有仓库正式转为公开后触发发送，告知亲友如何访问归档与寄语。</p>
                   </div>
                   <button type="button" id="btn-add-contact" class="hw-btn hw-btn-xs">
@@ -906,7 +955,19 @@
                 </div>
                 <div id="contacts-list" class="channel-list"></div>
                 <div class="field-group mt-10">
-                  <label class="field-label" for="cfg-post-release-emails" data-i18n="rules.contacts_emails">公开后通知邮箱（逗号分隔，复用上方 SMTP）</label>
+                  <label class="field-label" for="cfg-post-release-emails">
+                    <span data-i18n="rules.contacts_emails">公开后通知邮箱（逗号分隔，复用上方 SMTP）</span>
+                    <span
+                      id="post-release-emails-reach-badge"
+                      class="tag tag-ok mono reach-pill is-cloud"
+                      tabindex="0"
+                      data-i18n-tooltip-title="tip.reachability_cloud.title"
+                      data-i18n-tooltip-body="tip.reachability_cloud.body"
+                    >
+                      <span data-icon="cloud" data-icon-size="11"></span>
+                      <span data-i18n="im_farewell.reach_cloud">本机 + 关机云端双生效</span>
+                    </span>
+                  </label>
                   <input type="text" id="cfg-post-release-emails" class="hw-input mono" data-i18n-placeholder="rules.contacts_emails_placeholder">
                 </div>
               </div>
@@ -1169,6 +1230,7 @@
                 <input type="checkbox" id="chk-sync-post-release">
                 <span data-i18n="seal.sync_post_release">同步公开后亲友通知 Secret（DEADMAN_POST_RELEASE_JSON）</span>
               </label>
+              <div id="seal-post-release-breakdown" class="seal-sync-breakdown mono is-hidden" role="status" aria-live="polite"></div>
             </div>
           </form>
         </article>
@@ -1746,6 +1808,54 @@
           </div>
         </div>
 
+        <div id="wh-mentions-wrap" class="wh-mentions-wrap field-group is-hidden">
+          <div class="wh-mentions-head">
+            <span data-icon="at-sign" data-icon-size="13"></span>
+            <span data-i18n="wh_mentions.title">群聊 @ 提醒设置（选填）</span>
+            <span
+              class="term-help"
+              data-icon="info"
+              data-icon-size="12"
+              tabindex="0"
+              data-i18n-tooltip-title="tip.mention_all_fallback.title"
+              data-i18n-tooltip-body="tip.mention_all_fallback.body"
+            ></span>
+          </div>
+
+          <div id="wh-mention-all-wrap">
+            <label class="hw-check" for="wh-mention-all">
+              <input type="checkbox" id="wh-mention-all">
+              <span data-i18n="wh_mentions.mention_all">发送时 @所有人</span>
+            </label>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="wh-mention-users-input" data-i18n="wh_mentions.mention_users_label">@指定成员（回车或逗号添加）</label>
+            <div class="inline-add-row">
+              <input
+                type="text"
+                id="wh-mention-users-input"
+                class="hw-input mono"
+                autocomplete="off"
+                spellcheck="false"
+                data-i18n-placeholder="wh_mentions.mention_users_placeholder"
+              >
+              <button type="button" id="btn-wh-add-mention" class="hw-btn hw-btn-xs">
+                <span data-icon="plus" data-icon-size="12"></span>
+                <span data-i18n="wh_mentions.btn_add">添加</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="wh-mention-chips" class="chip-rack"></div>
+          <p id="wh-mention-hint" class="field-help"></p>
+
+          <label class="hw-check" for="wh-fallback-no-mention">
+            <input type="checkbox" id="wh-fallback-no-mention" checked>
+            <span data-i18n="wh_mentions.fallback_label">@ 权限不足或被拒时自动降级为不带 @ 的普通消息重试</span>
+          </label>
+        </div>
+
         <label class="hw-check mt-12" for="wh-enabled">
           <input type="checkbox" id="wh-enabled" checked>
           <span data-i18n="modal.webhook_enabled">启用该通道</span>
@@ -1758,6 +1868,291 @@
         <div class="btn-group">
           <button type="button" id="btn-webhook-modal-cancel" class="hw-btn hw-btn-sm" data-i18n="common.cancel">取消</button>
           <button type="button" id="btn-webhook-modal-save" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="modal.webhook_save">保存通道</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Modal 5B: Post-Release IM Target Editor ==================== -->
+  <div id="modal-im-target" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="im-modal-title" aria-hidden="true">
+    <div class="panel corner-ticks modal-box">
+      <div class="modal-head">
+        <div>
+          <div class="mono modal-code modal-code-neutral" data-i18n="im_farewell.modal_code">POST-RELEASE IM // TARGET EDITOR</div>
+          <h3 id="im-modal-title" class="modal-title" data-i18n="im_farewell.modal_title_add">新增 IM 告别通知目标</h3>
+        </div>
+        <button type="button" id="btn-close-im-modal" class="hw-btn hw-btn-icon hw-btn-micro" data-i18n-aria-label="common.close">
+          <span data-icon="x" data-icon-size="14"></span>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Target Kind & Delivery Engine Segmented Selectors (Full-Width Rows) -->
+        <div class="field-group">
+          <div class="field-label" data-i18n="im_farewell.field_kind">通知类型</div>
+          <div id="im-kind-seg"></div>
+        </div>
+        <div class="field-group mt-10">
+          <div class="field-label">
+            <span data-i18n="im_farewell.field_engine">发送引擎</span>
+            <span
+              class="term-help"
+              data-icon="info"
+              data-icon-size="12"
+              tabindex="0"
+              data-i18n-tooltip-title="tip.onebot_http.title"
+              data-i18n-tooltip-body="tip.onebot_http.body"
+            ></span>
+          </div>
+          <div id="im-engine-seg"></div>
+        </div>
+
+        <!-- Engine Drawer A: AstrBot OpenAPI -->
+        <div id="im-astrbot-drawer" class="hw-drawer is-open" aria-hidden="false">
+          <div class="hw-drawer-inner">
+            <div class="im-modal-drawer-pad">
+              <div class="im-inherited-strip">
+                <span id="im-astrbot-inherited" class="mono"></span>
+                <span id="im-astrbot-reach-pill" class="tag tag-warn mono reach-pill" tabindex="0"></span>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="im-astrbot-override-url" data-i18n="im_farewell.astrbot_override_label">自定义 AstrBot API 地址（可选，留空复用上方地址）</label>
+                <input
+                  type="text"
+                  id="im-astrbot-override-url"
+                  class="hw-input mono"
+                  spellcheck="false"
+                  autocomplete="off"
+                  data-i18n-placeholder="im_farewell.astrbot_override_placeholder"
+                >
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Engine Drawer B: Universal OneBot v11 HTTP -->
+        <div id="im-onebot-drawer" class="hw-drawer is-collapsed" aria-hidden="true" inert>
+          <div class="hw-drawer-inner" inert>
+            <div class="im-modal-drawer-pad">
+              <div class="field-group">
+                <div class="label-with-link">
+                  <label class="field-label" for="im-onebot-url" data-i18n="im_farewell.onebot_url_label">OneBot v11 HTTP 地址</label>
+                  <span id="im-onebot-reach-pill" class="tag tag-warn mono reach-pill" tabindex="0"></span>
+                </div>
+                <input
+                  type="text"
+                  id="im-onebot-url"
+                  class="hw-input mono"
+                  spellcheck="false"
+                  autocomplete="off"
+                  data-i18n-placeholder="im_farewell.onebot_url_placeholder"
+                >
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="im-onebot-token" data-i18n="im_farewell.onebot_token_label">Access Token（选填）</label>
+                <div class="hw-input-wrap">
+                  <input
+                    type="password"
+                    id="im-onebot-token"
+                    class="hw-input mono"
+                    autocomplete="new-password"
+                    data-i18n-placeholder="im_farewell.onebot_token_placeholder"
+                  >
+                  <button type="button" id="btn-toggle-im-onebot-token-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
+                </div>
+                <p id="im-onebot-token-saved" class="field-help mono is-hidden"></p>
+              </div>
+
+              <div class="im-onebot-actions">
+                <button type="button" id="btn-onebot-test" class="hw-btn hw-btn-xs">
+                  <span data-icon="activity" data-icon-size="12"></span>
+                  <span data-i18n="im_farewell.onebot_btn_test">测试连接</span>
+                </button>
+                <button type="button" id="btn-onebot-fetch" class="hw-btn hw-btn-xs">
+                  <span data-icon="refresh" data-icon-size="12"></span>
+                  <span data-i18n="im_farewell.onebot_btn_fetch_groups">拉取群列表</span>
+                </button>
+              </div>
+
+              <div id="im-onebot-probe-result" class="proxy-test-result mono is-hidden" role="status" aria-live="polite"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick-Pick Selector (Discovered Groups / Private Chats / OneBot Lists) -->
+        <div id="im-quickpick-wrap" class="im-quickpick mt-12">
+          <div class="im-quickpick-head">
+            <span class="im-quickpick-title" data-i18n="im_farewell.quickpick_title_group">快速选择群聊</span>
+            <button type="button" id="btn-im-mask-toggle" class="hw-btn hw-btn-icon hw-btn-micro is-hidden" data-i18n-aria-label="private.reveal_id">
+              <span data-icon="eye" data-icon-size="13"></span>
+            </button>
+          </div>
+          <input
+            type="text"
+            id="im-quickpick-search"
+            class="hw-input"
+            autocomplete="off"
+            spellcheck="false"
+            data-i18n-placeholder="im_farewell.quickpick_search_group"
+          >
+          <div id="im-quickpick-list" class="im-quickpick-list" role="radiogroup"></div>
+        </div>
+
+        <!-- Target Identity Fields -->
+        <div class="form-grid-2 mt-12">
+          <div class="field-group">
+            <label class="field-label" for="im-label" data-i18n="im_farewell.field_label">显示名称</label>
+            <input
+              type="text"
+              id="im-label"
+              class="hw-input"
+              maxlength="64"
+              data-i18n-placeholder="im_farewell.field_label_placeholder"
+            >
+          </div>
+
+          <div id="im-target-umo-wrap" class="field-group">
+            <label class="field-label" for="im-target-umo">
+              <span data-i18n="im_farewell.field_umo">目标会话标识（UMO）</span>
+              <span
+                class="term-help"
+                data-icon="info"
+                data-icon-size="12"
+                tabindex="0"
+                data-i18n-tooltip-title="tip.umo.title"
+                data-i18n-tooltip-body="tip.umo.body"
+              ></span>
+            </label>
+            <input
+              type="text"
+              id="im-target-umo"
+              class="hw-input mono"
+              spellcheck="false"
+              autocomplete="off"
+              data-i18n-placeholder="im_farewell.field_umo_placeholder_group"
+            >
+          </div>
+
+          <div id="im-target-id-wrap" class="field-group is-hidden">
+            <label class="field-label" for="im-target-id">
+              <span data-i18n="im_farewell.field_target_id_group">QQ 群号</span>
+            </label>
+            <input
+              type="text"
+              id="im-target-id"
+              class="hw-input mono"
+              spellcheck="false"
+              autocomplete="off"
+              data-i18n-placeholder="im_farewell.field_target_id_placeholder_group"
+            >
+          </div>
+        </div>
+
+        <!-- Group Mentions Drawer (Collapsed when target_type === 'private') -->
+        <div id="im-mentions-drawer" class="hw-drawer is-open" aria-hidden="false">
+          <div class="hw-drawer-inner">
+            <div class="im-modal-drawer-pad">
+              <div class="wh-mentions-wrap">
+                <div class="wh-mentions-head">
+                  <span data-icon="at-sign" data-icon-size="13"></span>
+                  <span data-i18n="im_farewell.mentions_title">群聊 @ 提醒设置</span>
+                  <span
+                    class="term-help"
+                    data-icon="info"
+                    data-icon-size="12"
+                    tabindex="0"
+                    data-i18n-tooltip-title="tip.mention_all_fallback.title"
+                    data-i18n-tooltip-body="tip.mention_all_fallback.body"
+                  ></span>
+                </div>
+
+                <!-- Honest AstrBot QQ @ Note + 1-Click Switch to OneBot v11 -->
+                <div id="im-mentions-astrbot-note" class="aead-callout">
+                  <div class="aead-callout-copy">
+                    <span data-icon="info" data-icon-size="14"></span>
+                    <span class="im-mentions-note-text" data-i18n="im_farewell.mentions_astrbot_note">AstrBot OpenAPI 当前以纯文本发送，暂不支持 QQ 群原生 @全体成员 / @某人。消息仍可正常送达；如需 QQ 原生 @ 提醒，请切换为「OneBot v11 HTTP」。</span>
+                  </div>
+                  <button type="button" id="btn-switch-to-onebot" class="hw-btn hw-btn-xs" data-i18n="im_farewell.btn_switch_onebot">切换为 OneBot v11</button>
+                </div>
+
+                <!-- OneBot / Native-Text Platform Mention Controls -->
+                <div id="im-mentions-onebot-controls" class="is-hidden">
+                  <label class="hw-check" for="im-mention-all">
+                    <input type="checkbox" id="im-mention-all">
+                    <span data-i18n="im_farewell.mention_all_title">触发时 @全体成员</span>
+                  </label>
+                  <p class="field-help" data-i18n="im_farewell.mention_all_desc">需机器人为群管理员且未全员禁言；若无权限或发送失败，将自动降级为不带 @ 的普通消息重试，确保告别消息必达。</p>
+
+                  <label class="hw-check mt-8" for="im-fallback-no-mention">
+                    <input type="checkbox" id="im-fallback-no-mention" checked>
+                    <span data-i18n="im_farewell.fallback_label">@ 权限不足或失败时自动降级为普通消息重试（强烈推荐）</span>
+                  </label>
+
+                  <div class="field-group mt-10">
+                    <label class="field-label" for="im-mention-user-input" data-i18n="im_farewell.mention_users_label">@指定成员（输入 QQ 号，回车或逗号添加）</label>
+                    <div class="inline-add-row">
+                      <input
+                        type="text"
+                        id="im-mention-user-input"
+                        class="hw-input mono"
+                        autocomplete="off"
+                        spellcheck="false"
+                        data-i18n-placeholder="im_farewell.mention_users_placeholder"
+                      >
+                      <button type="button" id="btn-im-add-mention" class="hw-btn hw-btn-xs">
+                        <span data-icon="plus" data-icon-size="12"></span>
+                        <span data-i18n="im_farewell.btn_add_mention">添加</span>
+                      </button>
+                      <button type="button" id="btn-im-fetch-members" class="hw-btn hw-btn-xs">
+                        <span data-icon="users" data-icon-size="12"></span>
+                        <span data-i18n="im_farewell.btn_fetch_members">拉取群成员</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="im-mention-chips" class="chip-rack mt-8"></div>
+                  <div id="im-member-suggestions" class="im-member-suggestions mt-8 is-hidden"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Custom Farewell Template + Clickable Placeholder Chips + Live Preview -->
+        <div class="field-group mt-12">
+          <div class="label-with-link">
+            <label class="field-label" for="im-custom-message" data-i18n="im_farewell.msg_label">自定义告别文案（留空使用系统默认模板）</label>
+            <div class="im-msg-label-tools">
+              <span id="im-msg-counter" class="im-msg-counter mono">0 / 1000</span>
+              <button type="button" id="btn-im-reset-msg" class="hw-btn hw-btn-micro" data-i18n="im_farewell.msg_reset">恢复默认</button>
+            </div>
+          </div>
+          <div id="im-placeholder-chips" class="placeholder-chips"></div>
+          <textarea
+            id="im-custom-message"
+            class="hw-textarea hw-textarea-sm"
+            rows="4"
+            maxlength="1000"
+            data-i18n-placeholder="im_farewell.msg_placeholder"
+          ></textarea>
+          <div id="im-live-preview" class="im-preview-box" aria-live="polite"></div>
+        </div>
+
+        <label class="hw-check mt-12" for="im-enabled">
+          <input type="checkbox" id="im-enabled" checked>
+          <span data-i18n="im_farewell.enabled_label">启用该 IM 告别通知目标</span>
+        </label>
+      </div>
+
+      <div class="modal-foot modal-foot-split">
+        <button type="button" id="btn-im-modal-test" class="hw-btn hw-btn-sm">
+          <span data-icon="send" data-icon-size="12"></span>
+          <span data-i18n="im_farewell.btn_drill_test">发送演练测试</span>
+        </button>
+        <div class="btn-group">
+          <button type="button" id="btn-im-modal-cancel" class="hw-btn hw-btn-sm" data-i18n="common.cancel">取消</button>
+          <button type="button" id="btn-im-modal-save" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="im_farewell.btn_save_target">保存目标</button>
         </div>
       </div>
     </div>
@@ -1777,6 +2172,7 @@
       </div>
       <div class="modal-foot">
         <button type="button" id="btn-confirm-cancel" class="hw-btn hw-btn-sm" data-i18n="common.cancel">取消</button>
+        <button type="button" id="btn-confirm-alt" class="hw-btn hw-btn-sm is-hidden" hidden></button>
         <button type="button" id="btn-confirm-ok" class="hw-btn hw-btn-primary hw-btn-sm" data-i18n="common.confirm">确认</button>
       </div>
     </div>
