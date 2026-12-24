@@ -18,7 +18,7 @@ PKG_DIR = SRC_DIR / "astrbot_deadman"
 # Read version cleanly from __init__.py so embedded Windows metadata never drifts.
 _init_text = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
 _ver_match = re.search(r'__version__\s*=\s*"([^"]+)"', _init_text)
-APP_VERSION = _ver_match.group(1) if _ver_match else "1.1.0"
+APP_VERSION = _ver_match.group(1) if _ver_match else "1.1.1"
 _ver_parts = [int(p) for p in re.findall(r"\d+", APP_VERSION)[:4]]
 while len(_ver_parts) < 4:
     _ver_parts.append(0)

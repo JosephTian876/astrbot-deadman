@@ -44,7 +44,7 @@ from astrbot_deadman.core.models import (
 
 
 def test_package_metadata() -> None:
-    assert astrbot_deadman.__version__ == "1.1.0"
+    assert astrbot_deadman.__version__ == "1.1.1"
     assert astrbot_deadman.APP_NAME == "astrbot-deadman"
 
 
