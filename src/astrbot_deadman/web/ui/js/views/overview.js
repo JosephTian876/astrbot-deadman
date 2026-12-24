@@ -12,7 +12,7 @@ import * as store from '../store.js';
 import { t, getLang } from '../i18n.js';
 import { mountIcon } from '../icons.js';
 import { setDrawerOpen } from '../ui/drawer.js';
-import { hideTooltip } from '../ui/tooltip.js';
+import { hideTooltip, setTooltip } from '../ui/tooltip.js';
 import { showToast } from '../ui/toast.js';
 import {
   clearEl,
@@ -28,6 +28,7 @@ import {
   formatPopupShort,
   mapAliveSource,
   setTag,
+  flashCopyButton,
 } from '../format.js';
 
 const $ = (id) => document.getElementById(id);
@@ -38,6 +39,7 @@ const _ctx = {
   onRefresh: null,
   onOpenArmModal: null,
   onRequestDisarm: null,
+  onSwitchView: null,
   logStatus: 'idle',
   currentJobId: null,
   jobStream: null,
@@ -48,6 +50,7 @@ const _ctx = {
   rulerGeometryKey: '',
   rulerContainerWidth: 0,
   rulerResizeObserver: null,
+  heartbeatTimer: null,
 };
 
 function inferPipelineStage(stageRaw, msgRaw) {
@@ -214,12 +217,12 @@ export function attachJobStream(jobId, target = 'main', handlers = {}) {
   }
 
   const syncButtonsDisabled = (dis) => {
-    const b1 = $('btn-backup-sync');
-    const b2 = $('wiz-btn-dryrun');
-    const b3 = $('btn-rerun-audit');
-    if (b1) b1.disabled = dis;
-    if (b2) b2.disabled = dis;
-    if (b3) b3.disabled = dis;
+    ['btn-backup-sync', 'wiz-btn-dryrun', 'btn-rerun-audit'].forEach((id) => {
+      const btn = $(id);
+      if (!btn) return;
+      btn.disabled = dis;
+      btn.classList.toggle('is-loading', dis);
+    });
   };
   syncButtonsDisabled(true);
 
@@ -301,12 +304,16 @@ export async function triggerBackupSync(target = 'main', handlers = {}) {
   const wizTerm = $('wiz-log-output');
   if (target === 'wizard' && wizTerm) clearEl(wizTerm);
 
-  const b1 = $('btn-backup-sync');
-  const b2 = $('wiz-btn-dryrun');
-  const b3 = $('btn-rerun-audit');
-  if (b1) b1.disabled = true;
-  if (b2) b2.disabled = true;
-  if (b3) b3.disabled = true;
+  const syncIds = ['btn-backup-sync', 'wiz-btn-dryrun', 'btn-rerun-audit'];
+  const setBusy = (busy) => {
+    syncIds.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.disabled = busy;
+      el.classList.toggle('is-loading', busy);
+    });
+  };
+  setBusy(true);
 
   const res = await api.postAction('backup-sync', { force: true });
   if (res.ok && res.data && res.data.job_id) {
@@ -317,9 +324,7 @@ export async function triggerBackupSync(target = 'main', handlers = {}) {
     attachJobStream(res.data.active_job.job_id, target, handlers);
     return;
   }
-  if (b1) b1.disabled = false;
-  if (b2) b2.disabled = false;
-  if (b3) b3.disabled = false;
+  setBusy(false);
   showToast((res.data && res.data.detail) || t('log.failed'), 'danger');
 }
 
@@ -333,12 +338,26 @@ async function handleKeepalive() {
   const res = await api.postAction('keepalive', {});
   if (btn) btn.disabled = false;
   if (res.ok) {
-    const bay = $('clock-bay');
-    if (bay) {
-      bay.classList.remove('flash-ring');
-      void bay.offsetWidth;
-      bay.classList.add('flash-ring');
+    const well = $('clock-well');
+    if (_ctx.heartbeatTimer !== null) {
+      window.clearTimeout(_ctx.heartbeatTimer);
+      _ctx.heartbeatTimer = null;
     }
+    if (well) {
+      well.classList.remove('is-heartbeat');
+      void well.offsetWidth;
+      well.classList.add('is-heartbeat');
+    }
+    if (btn) {
+      btn.classList.remove('is-resetting');
+      void btn.offsetWidth;
+      btn.classList.add('is-resetting');
+    }
+    _ctx.heartbeatTimer = window.setTimeout(() => {
+      _ctx.heartbeatTimer = null;
+      if (well) well.classList.remove('is-heartbeat');
+      if (btn) btn.classList.remove('is-resetting');
+    }, 720);
     showToast(t('toast.keepalive_ok'), 'ok');
     if (typeof _ctx.onRefresh === 'function') await _ctx.onRefresh(false, true);
   } else {
@@ -369,14 +388,24 @@ export async function handlePreviewPopup() {
 }
 
 export async function handleTestNotify() {
-  const btn = $('btn-test-notify');
-  if (btn) btn.disabled = true;
-  const res = await api.postAction('test-notify', {});
-  if (btn) btn.disabled = false;
-  if (res.ok) {
+  const btns = [$('btn-test-notify'), $('wiz-btn-test-notify')].filter(Boolean);
+  btns.forEach((b) => {
+    b.disabled = true;
+    b.classList.add('is-loading');
+  });
+  let res;
+  try {
+    res = await api.postAction('test-notify', {});
+  } finally {
+    btns.forEach((b) => {
+      b.disabled = false;
+      b.classList.remove('is-loading');
+    });
+  }
+  if (res && res.ok) {
     showToast((res.data && res.data.detail) || t('toast.notify_ok'), 'ok');
   } else {
-    showToast((res.data && res.data.detail) || t('log.failed'), 'warn');
+    showToast((res && res.data && res.data.detail) || t('log.failed'), 'warn');
   }
 }
 
@@ -963,14 +992,26 @@ function renderArchiveBay(b) {
     if (!audit.available) {
       leakEl.textContent = '--';
       leakEl.className = 'mono';
+      leakEl.removeAttribute('data-goto');
+      leakEl.removeAttribute('role');
+      leakEl.removeAttribute('tabindex');
+      setTooltip(leakEl, {});
     } else if (audit.passed) {
       const gates = Array.isArray(audit.gates) ? audit.gates : [];
       const passed = gates.filter((g) => g.passed).length;
-      leakEl.textContent = t('archive.leaks_clean', { passed, total: gates.length || 7 });
-      leakEl.className = 'mono is-ok';
+      leakEl.textContent = `${t('archive.leaks_clean', { passed, total: gates.length || 7 })} →`;
+      leakEl.className = 'mono is-ok is-clickable leak-summary-link';
+      leakEl.setAttribute('data-goto', 'audit');
+      leakEl.setAttribute('role', 'button');
+      leakEl.setAttribute('tabindex', '0');
+      setTooltip(leakEl, { body: t('archive.leaks_goto_tip') });
     } else {
-      leakEl.textContent = t('archive.leaks_hits', { hits: audit.total_hits || 0 });
-      leakEl.className = 'mono is-danger';
+      leakEl.textContent = `${t('archive.leaks_hits', { hits: audit.total_hits || 0 })} →`;
+      leakEl.className = 'mono is-danger is-clickable leak-summary-link';
+      leakEl.setAttribute('data-goto', 'audit');
+      leakEl.setAttribute('role', 'button');
+      leakEl.setAttribute('tabindex', '0');
+      setTooltip(leakEl, { body: t('archive.leaks_goto_tip') });
     }
   }
 
@@ -1031,7 +1072,10 @@ export function renderOverview() {
   const btnKa = $('btn-keepalive');
   const btnPause = $('btn-pause-resume');
   if (btnKa) btnKa.disabled = Boolean(status.trigger_locked);
-  if (btnPause) btnPause.disabled = Boolean(status.trigger_locked);
+  if (btnPause) {
+    btnPause.disabled = Boolean(status.trigger_locked);
+    btnPause.classList.toggle('is-resume-needed', Boolean(status.paused && !status.trigger_locked));
+  }
 
   renderLivenessSignals(status.activity_signals || [], actCfg);
   renderInterlock(b);
@@ -1050,6 +1094,7 @@ export function initOverview(callbacks = {}) {
   _ctx.onRefresh = callbacks.onRefresh || null;
   _ctx.onOpenArmModal = callbacks.onOpenArmModal || null;
   _ctx.onRequestDisarm = callbacks.onRequestDisarm || null;
+  _ctx.onSwitchView = callbacks.onSwitchView || null;
 
   const bind = (id, fn) => {
     const el = $(id);
@@ -1064,8 +1109,27 @@ export function initOverview(callbacks = {}) {
   bind('btn-copy-sha-mini', async () => {
     const btn = $('btn-copy-sha-mini');
     const ok = await api.copyText(btn && btn.dataset.sha);
+    flashCopyButton(btn, ok);
     showToast(t(ok ? 'toast.copy_ok' : 'toast.copy_fail'), ok ? 'ok' : 'warn', 2200);
   });
+
+  const leakEl = $('val-leak-summary');
+  if (leakEl) {
+    const jumpAudit = () => {
+      if (leakEl.getAttribute('data-goto') === 'audit' && typeof _ctx.onSwitchView === 'function') {
+        _ctx.onSwitchView('audit');
+      }
+    };
+    leakEl.addEventListener('click', jumpAudit);
+    leakEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        if (leakEl.getAttribute('data-goto') === 'audit') {
+          ev.preventDefault();
+          jumpAudit();
+        }
+      }
+    });
+  }
 
   // 3D Safety Cover Interlock
   bind('safety-cover', () => {

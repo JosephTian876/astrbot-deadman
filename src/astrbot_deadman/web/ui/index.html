@@ -22,7 +22,13 @@
             <h1 id="brand-title" class="brand-title mono">ASTRBOT DEADMAN</h1>
             <span id="top-mode-badge" class="mode-badge badge-neutral mono" data-i18n="common.loading">连接中…</span>
             <span id="top-demo-badge" class="mode-badge badge-warn mono is-hidden" data-i18n="top.mode_demo">演示模式 · DEMO</span>
-            <button type="button" id="btn-pat-expiry-pill" class="pat-pill mono is-hidden" data-i18n-title="top.pat_title">
+            <button
+              type="button"
+              id="btn-pat-expiry-pill"
+              class="pat-pill mono is-hidden"
+              data-i18n-tooltip-title="tip.pat.title"
+              data-i18n-tooltip-body="top.pat_title"
+            >
               <span id="pat-pill-led" class="led led-ok" aria-hidden="true"></span>
               <span id="pat-pill-text">PAT</span>
             </button>
@@ -292,10 +298,20 @@
                 <dd id="val-leak-summary" class="mono">--</dd>
               </div>
               <div class="kv-row">
-                <dt data-i18n="archive.sha256">SHA-256</dt>
+                <dt>
+                  <span data-i18n="archive.sha256">防篡改指纹</span>
+                  <span
+                    class="term-help"
+                    data-icon="info"
+                    data-icon-size="12"
+                    tabindex="0"
+                    data-i18n-tooltip-title="tip.sha256.title"
+                    data-i18n-tooltip-body="tip.sha256.body"
+                  ></span>
+                </dt>
                 <dd class="sha-inline">
                   <span id="val-backup-sha" class="mono sha-short">--</span>
-                  <button type="button" id="btn-copy-sha-mini" class="hw-btn hw-btn-micro mono" disabled>
+                  <button type="button" id="btn-copy-sha-mini" class="hw-btn hw-btn-micro hw-btn-copy-fixed mono" disabled>
                     <span data-icon="copy" data-icon-size="11"></span>
                     <span data-i18n="common.copy">复制</span>
                   </button>
@@ -319,12 +335,26 @@
                 <span data-i18n="archive.link_repo">私有仓库</span>
                 <span data-icon="external-link" data-icon-size="11"></span>
               </a>
-              <a id="link-releases" class="ext-link" target="_blank" rel="noopener noreferrer">
-                <span data-i18n="archive.link_releases">Releases</span>
+              <a
+                id="link-releases"
+                class="ext-link"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-i18n-tooltip-title="tip.releases.title"
+                data-i18n-tooltip-body="tip.releases.body"
+              >
+                <span data-i18n="archive.link_releases">云端归档页</span>
                 <span data-icon="external-link" data-icon-size="11"></span>
               </a>
-              <a id="link-actions" class="ext-link" target="_blank" rel="noopener noreferrer">
-                <span data-i18n="archive.link_actions">远程重置 Actions</span>
+              <a
+                id="link-actions"
+                class="ext-link"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-i18n-tooltip-title="tip.actions.title"
+                data-i18n-tooltip-body="tip.actions.body"
+              >
+                <span data-i18n="archive.link_actions">手机重置入口</span>
                 <span data-icon="external-link" data-icon-size="11"></span>
               </a>
             </div>
@@ -346,7 +376,7 @@
             <button type="button" id="btn-clear-log" class="hw-btn hw-btn-micro" data-i18n="common.clear">清空</button>
           </div>
         </div>
-        <div id="log-body" class="log-body is-collapsed" aria-hidden="true">
+        <div id="log-body" class="log-body is-collapsed" aria-hidden="true" inert>
           <div class="log-body-inner">
             <div id="log-pipeline" class="log-pipeline mono" aria-label="Sync Pipeline Stages">
               <span class="pipeline-step" data-stage="scan" data-i18n="log.stage.scan">1. 扫描发现</span>
@@ -477,7 +507,7 @@
                       <span class="hw-switch-track"></span>
                     </span>
                   </label>
-                  <div id="astrbot-chat-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                  <div id="astrbot-chat-drawer" class="nested-drawer is-collapsed" aria-hidden="true" inert>
                     <div class="hw-drawer-inner">
                       <div class="nested-drawer-pad">
                         <div class="field-group">
@@ -493,9 +523,17 @@
                   <label class="switch-row is-flat" for="cfg-webhook-keepalive">
                     <div class="switch-copy">
                       <span class="switch-title">
-                        <span data-i18n="rules.wh_keepalive_title">外部 Webhook 保活接口</span>
+                        <span data-i18n="rules.wh_keepalive_title">远程自动续命接口（Webhook）</span>
+                        <span
+                          class="term-help"
+                          data-icon="info"
+                          data-icon-size="13"
+                          tabindex="0"
+                          data-i18n-tooltip-title="tip.webhook_keepalive.title"
+                          data-i18n-tooltip-body="tip.webhook_keepalive.body"
+                        ></span>
                         <span id="badge-webhook-keepalive-token" class="tag tag-neutral mono">--</span>
-                        <button type="button" id="btn-copy-keepalive-endpoint" class="hw-btn hw-btn-micro mono">
+                        <button type="button" id="btn-copy-keepalive-endpoint" class="hw-btn hw-btn-micro hw-btn-copy-fixed mono">
                           <span data-icon="copy" data-icon-size="11"></span>
                           <span data-i18n="common.copy">复制</span>
                         </button>
@@ -507,7 +545,7 @@
                       <span class="hw-switch-track"></span>
                     </span>
                   </label>
-                  <div id="webhook-keepalive-hint-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                  <div id="webhook-keepalive-hint-drawer" class="nested-drawer is-collapsed" aria-hidden="true" inert>
                     <div class="hw-drawer-inner">
                       <div class="nested-drawer-pad">
                         <div class="autostart-pairing-hint" role="note">
@@ -600,7 +638,17 @@
               <div class="panel-inset cycle-highlight">
                 <div class="cycle-top">
                   <div>
-                    <div class="field-label-lg" data-i18n="rules.cloud_interval">云端 Actions 巡检间隔</div>
+                    <div class="field-label-lg">
+                      <span data-i18n="rules.cloud_interval">关机后云端巡检频率</span>
+                      <span
+                        class="term-help"
+                        data-icon="info"
+                        data-icon-size="13"
+                        tabindex="0"
+                        data-i18n-tooltip-title="tip.cloud_interval.title"
+                        data-i18n-tooltip-body="tip.cloud_interval.body"
+                      ></span>
+                    </div>
                     <p class="field-help" data-i18n="rules.cloud_interval_help">间隔越短关机响应越快，同时消耗更多 GitHub Actions 月度免费额度。</p>
                   </div>
                   <span id="cloud-minutes-readout" class="tag tag-ok mono">240 min/mo</span>
@@ -634,7 +682,7 @@
                     <span class="sec-head-icon" data-icon="lock" data-icon-size="15"></span>
                     <h2 class="sec-title" data-i18n="rules.crypto_title">可选端到端加密归档（AEAD）</h2>
                     <span
-                      class="sec-head-icon"
+                      class="sec-head-icon term-help"
                       data-icon="info"
                       data-icon-size="14"
                       data-i18n-tooltip-title="tip.aead.title"
@@ -661,7 +709,7 @@
                     </span>
                   </label>
 
-                  <div id="crypto-passphrase-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                  <div id="crypto-passphrase-drawer" class="nested-drawer is-collapsed" aria-hidden="true" inert>
                     <div class="hw-drawer-inner">
                       <div class="nested-drawer-pad">
                         <div class="field-group">
@@ -713,7 +761,7 @@
                       <span class="hw-switch-track"></span>
                     </span>
                   </label>
-                  <div id="im-config-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                  <div id="im-config-drawer" class="nested-drawer is-collapsed" aria-hidden="true" inert>
                     <div class="hw-drawer-inner">
                       <div class="nested-drawer-pad">
                         <div class="form-grid-2">
@@ -722,7 +770,17 @@
                             <input type="text" id="cfg-im-api-url" class="hw-input mono" placeholder="http://127.0.0.1:6185">
                           </div>
                           <div class="field-group">
-                            <label class="field-label" for="cfg-im-target-umo" data-i18n="rules.im_umo">目标会话 UMO</label>
+                            <label class="field-label" for="cfg-im-target-umo">
+                              <span data-i18n="rules.im_umo">目标会话标识（UMO）</span>
+                              <span
+                                class="term-help"
+                                data-icon="info"
+                                data-icon-size="12"
+                                tabindex="0"
+                                data-i18n-tooltip-title="tip.umo.title"
+                                data-i18n-tooltip-body="tip.umo.body"
+                              ></span>
+                            </label>
                             <input type="text" id="cfg-im-target-umo" class="hw-input mono" placeholder="platform:FriendMessage:owner_id">
                           </div>
                         </div>
@@ -758,7 +816,7 @@
                       <span class="hw-switch-track"></span>
                     </span>
                   </label>
-                  <div id="email-config-drawer" class="nested-drawer is-collapsed" aria-hidden="true">
+                  <div id="email-config-drawer" class="nested-drawer is-collapsed" aria-hidden="true" inert>
                     <div class="hw-drawer-inner">
                       <div class="nested-drawer-pad">
                         <div class="form-grid-2">
@@ -815,7 +873,17 @@
               <!-- 10-Platform Webhook Manager -->
               <div class="sub-block">
                 <div class="sub-block-head">
-                  <div class="sub-block-title" data-i18n="rules.webhooks_title">10 平台通用 Webhook 通道</div>
+                  <div class="sub-block-title">
+                    <span data-i18n="rules.webhooks_title">手机与群聊推送（10 平台 Webhook）</span>
+                    <span
+                      class="term-help"
+                      data-icon="info"
+                      data-icon-size="13"
+                      tabindex="0"
+                      data-i18n-tooltip-title="tip.webhooks.title"
+                      data-i18n-tooltip-body="tip.webhooks.body"
+                    ></span>
+                  </div>
                   <button type="button" id="btn-add-webhook" class="hw-btn hw-btn-xs">
                     <span data-icon="plus" data-icon-size="13"></span>
                     <span data-i18n="rules.webhooks_add">新增 Webhook</span>
@@ -964,7 +1032,7 @@
                   <span id="tasks-details-count" class="tag tag-neutral mono">--</span>
                 </button>
               </div>
-              <div id="tasks-details-drawer" class="hw-drawer is-collapsed" aria-hidden="true">
+              <div id="tasks-details-drawer" class="hw-drawer is-collapsed" aria-hidden="true" inert>
                 <div class="hw-drawer-inner">
                   <div class="autostart-details-inner">
                     <div class="autostart-details-meta">
@@ -1039,7 +1107,15 @@
             <div>
               <div class="sec-head-title">
                 <span class="sec-head-icon" data-icon="key" data-icon-size="15"></span>
-                <h2 class="sec-title" data-i18n="seal.pat_title">窄权限 GitHub 访问令牌（Fine-Grained PAT）</h2>
+                <h2 class="sec-title" data-i18n="seal.pat_title">GitHub 单仓访问令牌（PAT）</h2>
+                <span
+                  class="term-help"
+                  data-icon="info"
+                  data-icon-size="14"
+                  tabindex="0"
+                  data-i18n-tooltip-title="tip.pat.title"
+                  data-i18n-tooltip-body="tip.pat.body"
+                ></span>
               </div>
               <p class="sec-desc" data-i18n="seal.pat_desc">仅需单仓最小权限；令牌加密存本机凭据库，提交后立即清空输入框。</p>
             </div>
@@ -1061,7 +1137,7 @@
               <span data-icon="chevron-right" data-icon-size="13" data-icon-class="chevron-svg"></span>
               <span data-i18n="seal.pat_guide_summary">展开 3 步创建窄权限 PAT 指引</span>
             </button>
-            <div id="pat-guide-drawer" class="hw-drawer is-collapsed" aria-hidden="true">
+            <div id="pat-guide-drawer" class="hw-drawer is-collapsed" aria-hidden="true" inert>
               <div class="hw-drawer-inner">
                 <ol class="guide-list">
                   <li data-i18n="seal.pat_step1">打开 GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token。</li>
@@ -1122,7 +1198,7 @@
                   <p id="step-1-desc" class="check-desc">--</p>
                 </div>
               </div>
-              <button type="button" class="hw-btn hw-btn-micro" data-goto="audit" data-i18n="seal.step1_btn">查看核验</button>
+              <button type="button" id="btn-step1-action" class="hw-btn hw-btn-micro" data-goto="audit" data-i18n="seal.step1_btn">查看核验</button>
             </li>
 
             <li id="step-2" class="check-item">
@@ -1195,10 +1271,13 @@
         <article id="audit-hero-card" class="panel corner-ticks audit-hero">
           <div class="audit-hero-left">
             <div class="audit-hero-head">
-              <span id="audit-hero-led" class="led led-idle" aria-hidden="true"></span>
+              <span id="audit-hero-led" class="audit-verdict-seal" aria-hidden="true">
+                <span data-icon="shield" data-icon-size="18"></span>
+              </span>
               <h2 id="audit-hero-title" class="sec-title" data-i18n="audit.wait_title">等待加载隐私核验报告…</h2>
             </div>
             <p id="audit-hero-sub" class="sec-desc" data-i18n="audit.wait_sub">尚未检测到归档核验记录，请在主控台点击「立即更新快照」生成。</p>
+            <div id="audit-verdict-summary" class="audit-verdict-summary is-hidden"></div>
             <div id="audit-generated-at" class="mono audit-time">--</div>
           </div>
           <div class="audit-hero-badges">
@@ -1297,11 +1376,24 @@
         </button>
       </div>
 
-      <div class="wizard-stepper mono" role="tablist" aria-label="Wizard Steps">
-        <button type="button" class="wiz-step-tab is-active" data-step="1" data-i18n="wizard.step1">1. 数据源与范围</button>
-        <button type="button" class="wiz-step-tab" data-step="2" data-i18n="wizard.step2">2. 私有仓与令牌</button>
-        <button type="button" class="wiz-step-tab" data-step="3" data-i18n="wizard.step3">3. 首包演练与核验</button>
-        <button type="button" class="wiz-step-tab" data-step="4" data-i18n="wizard.step4">4. 弹窗演练与完成</button>
+      <div class="wizard-stepper mono" role="tablist" aria-label="Wizard Steps" data-step="1">
+        <button type="button" class="wiz-step-tab is-active" data-step="1" role="tab" aria-selected="true">
+          <span class="wiz-step-badge" aria-hidden="true">1</span>
+          <span class="wiz-step-label" data-i18n="wizard.step1_label">数据源与范围</span>
+        </button>
+        <button type="button" class="wiz-step-tab" data-step="2" role="tab" aria-selected="false">
+          <span class="wiz-step-badge" aria-hidden="true">2</span>
+          <span class="wiz-step-label" data-i18n="wizard.step2_label">私有仓与令牌</span>
+        </button>
+        <button type="button" class="wiz-step-tab" data-step="3" role="tab" aria-selected="false">
+          <span class="wiz-step-badge" aria-hidden="true">3</span>
+          <span class="wiz-step-label" data-i18n="wizard.step3_label">首包演练与核验</span>
+        </button>
+        <button type="button" class="wiz-step-tab" data-step="4" role="tab" aria-selected="false">
+          <span class="wiz-step-badge" aria-hidden="true">4</span>
+          <span class="wiz-step-label" data-i18n="wizard.step4_label">弹窗演练与完成</span>
+        </button>
+        <div id="wiz-progress-fill" class="wizard-progress-fill" aria-hidden="true"></div>
       </div>
 
       <div class="modal-body wizard-body">
@@ -1325,11 +1417,18 @@
             <input type="text" id="wiz-repo-slug" class="hw-input mono" placeholder="your-username/your-private-vault" spellcheck="false">
           </div>
           <div class="field-group mt-12">
-            <label class="field-label" for="wiz-pat-input" data-i18n="wizard.s2_pat_label">Fine-Grained PAT（单仓权限）</label>
+            <div class="label-with-link">
+              <label class="field-label" for="wiz-pat-input" data-i18n="wizard.s2_pat_label">Fine-Grained PAT（单仓权限）</label>
+              <a class="ext-link mono" href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">
+                <span data-i18n="wizard.s2_new_pat">去 GitHub 创建令牌</span>
+                <span data-icon="external-link" data-icon-size="11"></span>
+              </a>
+            </div>
             <div class="hw-input-wrap">
               <input type="password" id="wiz-pat-input" class="hw-input mono" autocomplete="off" spellcheck="false" data-i18n-placeholder="seal.pat_placeholder">
               <button type="button" id="btn-toggle-wiz-pat-eye" class="hw-pw-toggle" aria-label="Show secret"></button>
             </div>
+            <p class="field-help" data-i18n="wizard.s2_pat_help">选 Only select repositories 仅勾上方私有仓，开启 Administration / Contents / Actions 三项读写权限。</p>
           </div>
           <div class="field-group mt-12">
             <div class="label-with-link">
@@ -1370,15 +1469,22 @@
 
         <!-- Step 4: Popup Rehearsal & Complete -->
         <div id="wiz-pane-4" class="wiz-pane is-hidden">
-          <p class="modal-lead" data-i18n="wizard.s4_lead">演练到期弹窗与提醒通道。向导完成后系统仍默认保持「演练模式（DRILL）」，直到你手动掀盖上膛。</p>
+          <div id="wiz-summary-card" class="panel-inset wiz-summary-card"></div>
+          <p class="modal-lead mt-12" data-i18n="wizard.s4_lead">演练到期弹窗与提醒通道。向导完成后系统仍默认保持「演练模式（DRILL）」，直到你手动掀盖上膛。</p>
           <div class="wiz-rehearse-grid mt-14">
-            <button type="button" id="wiz-btn-preview-popup" class="hw-btn hw-btn-sm">
-              <span data-icon="bell" data-icon-size="14"></span>
-              <span data-i18n="overview.btn_popup">预览确认窗</span>
+            <button type="button" id="wiz-btn-preview-popup" class="hw-btn wiz-rehearse-card">
+              <span class="wiz-rehearse-title">
+                <span data-icon="bell" data-icon-size="14"></span>
+                <span data-i18n="overview.btn_popup">预览确认窗</span>
+              </span>
+              <span class="wiz-rehearse-sub" data-i18n="wizard.s4_popup_sub">看看倒计时到期时会弹出什么确认窗口</span>
             </button>
-            <button type="button" id="wiz-btn-test-notify" class="hw-btn hw-btn-sm">
-              <span data-icon="send" data-icon-size="14"></span>
-              <span data-i18n="archive.btn_test_notify">发测试提醒</span>
+            <button type="button" id="wiz-btn-test-notify" class="hw-btn wiz-rehearse-card">
+              <span class="wiz-rehearse-title">
+                <span data-icon="send" data-icon-size="14"></span>
+                <span data-i18n="archive.btn_test_notify">发测试提醒</span>
+              </span>
+              <span class="wiz-rehearse-sub" data-i18n="wizard.s4_notify_sub">确认手机或桌面能够正常收到预警消息</span>
             </button>
           </div>
           <div class="panel-inset modal-safe-box mt-14">
@@ -1437,51 +1543,75 @@
               </marker>
             </defs>
 
-            <!-- Signal-Flow Edges -->
-            <path id="arch-path-local-vault" class="arch-edge" d="M 252 88 L 293 88" marker-end="url(#arch-arrow-idle)"/>
-            <path id="arch-path-vault-release" class="arch-edge" d="M 527 88 L 568 88" marker-end="url(#arch-arrow-idle)"/>
-            <path id="arch-path-local-mobile" class="arch-edge" d="M 135 146 L 135 224 L 293 224" marker-end="url(#arch-arrow-idle)"/>
-            <path id="arch-path-mobile-vault" class="arch-edge" d="M 392 182 L 392 146" marker-end="url(#arch-arrow-idle)"/>
-            <path id="arch-path-vault-mobile" class="arch-edge" d="M 428 146 L 428 182" marker-end="url(#arch-arrow-idle)"/>
-            <path id="arch-path-release-mobile" class="arch-edge" d="M 685 146 L 685 244 L 527 244" marker-end="url(#arch-arrow-idle)"/>
+            <!-- Dual-Layer Signal-Flow Conduits (Static Rail + Animated Flow) -->
+            <path id="arch-rail-local-vault" class="arch-edge-rail" d="M 252 88 L 293 88" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-local-vault" class="arch-edge arch-edge-flow" d="M 252 88 L 293 88"/>
+            <path id="arch-rail-vault-release" class="arch-edge-rail" d="M 527 88 L 568 88" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-vault-release" class="arch-edge arch-edge-flow" d="M 527 88 L 568 88"/>
+            <path id="arch-rail-local-mobile" class="arch-edge-rail" d="M 135 146 L 135 224 L 293 224" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-local-mobile" class="arch-edge arch-edge-flow" d="M 135 146 L 135 224 L 293 224"/>
+            <path id="arch-rail-mobile-vault" class="arch-edge-rail" d="M 392 182 L 392 146" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-mobile-vault" class="arch-edge arch-edge-flow" d="M 392 182 L 392 146"/>
+            <path id="arch-rail-vault-mobile" class="arch-edge-rail" d="M 428 146 L 428 182" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-vault-mobile" class="arch-edge arch-edge-flow" d="M 428 146 L 428 182"/>
+            <path id="arch-rail-release-mobile" class="arch-edge-rail" d="M 685 146 L 685 244 L 527 244" marker-end="url(#arch-arrow-idle)"/>
+            <path id="arch-path-release-mobile" class="arch-edge arch-edge-flow" d="M 685 146 L 685 244 L 527 244"/>
 
             <!-- Node 1: Local -->
             <g id="arch-node-local" class="arch-node">
-              <rect x="20" y="32" width="230" height="112" rx="3"/>
-              <text x="34" y="54" class="arch-node-code mono">01 // LOCAL HOST</text>
-              <text id="arch-svg-local" x="34" y="78" class="arch-node-title">本机 / 服务器</text>
-              <text id="arch-svg-local-sub" x="34" y="102" class="arch-node-sub"></text>
+              <rect class="arch-card-bg" x="20" y="32" width="230" height="112" rx="5"/>
+              <rect class="arch-card-header" x="21" y="33" width="228" height="25" rx="4"/>
+              <line class="arch-card-divider" x1="20" y1="58" x2="250" y2="58"/>
+              <circle class="arch-led-halo" cx="234" cy="45" r="6"/>
+              <circle class="arch-led-dot" cx="234" cy="45" r="3"/>
+              <text x="34" y="49" class="arch-node-code mono">01 // LOCAL HOST</text>
+              <text id="arch-svg-local" x="34" y="82" class="arch-node-title">本机 / 服务器</text>
+              <text id="arch-svg-local-sub" x="34" y="104" class="arch-node-sub"></text>
             </g>
 
             <!-- Node 2: Private Vault -->
             <g id="arch-node-vault" class="arch-node">
-              <rect x="295" y="32" width="230" height="112" rx="3"/>
-              <text x="309" y="54" class="arch-node-code mono">02 // PRIVATE VAULT</text>
-              <text id="arch-svg-vault" x="309" y="78" class="arch-node-title">GitHub 私有保险库</text>
-              <text id="arch-svg-vault-sub" x="309" y="102" class="arch-node-sub"></text>
+              <rect class="arch-card-bg" x="295" y="32" width="230" height="112" rx="5"/>
+              <rect class="arch-card-header" x="296" y="33" width="228" height="25" rx="4"/>
+              <line class="arch-card-divider" x1="295" y1="58" x2="525" y2="58"/>
+              <circle class="arch-led-halo" cx="509" cy="45" r="6"/>
+              <circle class="arch-led-dot" cx="509" cy="45" r="3"/>
+              <text x="309" y="49" class="arch-node-code mono">02 // PRIVATE VAULT</text>
+              <text id="arch-svg-vault" x="309" y="82" class="arch-node-title">GitHub 私有保险库</text>
+              <text id="arch-svg-vault-sub" x="309" y="104" class="arch-node-sub"></text>
             </g>
 
             <!-- Node 3: Public Release -->
             <g id="arch-node-release" class="arch-node">
-              <rect x="570" y="32" width="230" height="112" rx="3"/>
-              <text x="584" y="54" class="arch-node-code mono">03 // PUBLIC RELEASE</text>
-              <text id="arch-svg-release" x="584" y="78" class="arch-node-title">最终公开与通知</text>
-              <text id="arch-svg-release-sub" x="584" y="102" class="arch-node-sub"></text>
+              <rect class="arch-card-bg" x="570" y="32" width="230" height="112" rx="5"/>
+              <rect class="arch-card-header" x="571" y="33" width="228" height="25" rx="4"/>
+              <line class="arch-card-divider" x1="570" y1="58" x2="800" y2="58"/>
+              <circle class="arch-led-halo" cx="784" cy="45" r="6"/>
+              <circle class="arch-led-dot" cx="784" cy="45" r="3"/>
+              <text x="584" y="49" class="arch-node-code mono">03 // PUBLIC RELEASE</text>
+              <text id="arch-svg-release" x="584" y="82" class="arch-node-title">最终公开与通知</text>
+              <text id="arch-svg-release-sub" x="584" y="104" class="arch-node-sub"></text>
             </g>
 
             <!-- Node 4: Mobile Remote -->
             <g id="arch-node-mobile" class="arch-node">
-              <rect x="295" y="184" width="230" height="102" rx="3"/>
-              <text x="309" y="206" class="arch-node-code mono">04 // REMOTE MOBILE</text>
-              <text id="arch-svg-mobile" x="309" y="228" class="arch-node-title">手机远程控场</text>
-              <text id="arch-svg-mobile-sub" x="309" y="250" class="arch-node-sub"></text>
+              <rect class="arch-card-bg" x="295" y="184" width="230" height="102" rx="5"/>
+              <rect class="arch-card-header" x="296" y="185" width="228" height="25" rx="4"/>
+              <line class="arch-card-divider" x1="295" y1="210" x2="525" y2="210"/>
+              <circle class="arch-led-halo" cx="509" cy="197" r="6"/>
+              <circle class="arch-led-dot" cx="509" cy="197" r="3"/>
+              <text x="309" y="201" class="arch-node-code mono">04 // REMOTE MOBILE</text>
+              <text id="arch-svg-mobile" x="309" y="232" class="arch-node-title">手机远程控场</text>
+              <text id="arch-svg-mobile-sub" x="309" y="253" class="arch-node-sub"></text>
             </g>
           </svg>
         </div>
 
-        <div class="panel-inset arch-explain mt-12">
-          <strong id="arch-sc-title"></strong>
-          <p id="arch-sc-desc"></p>
+        <div id="arch-explain" class="panel-inset arch-explain mt-12" data-tone="ok">
+          <div id="arch-explain-inner" class="arch-explain-inner">
+            <strong id="arch-sc-title"></strong>
+            <p id="arch-sc-desc"></p>
+          </div>
         </div>
       </div>
 

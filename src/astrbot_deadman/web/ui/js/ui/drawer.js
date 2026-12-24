@@ -51,12 +51,13 @@ export function setDrawerOpen(drawerEl, open, triggerEl = null) {
   drawerEl.classList.toggle('is-collapsed', !isOpen);
   drawerEl.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
 
-  // Prevent keyboard Tab from landing inside collapsed fields
+  // Prevent keyboard Tab / hit-testing inside collapsed fields
+  if ('inert' in drawerEl) {
+    drawerEl.inert = !isOpen;
+  }
   const inner = drawerEl.firstElementChild;
   if (inner instanceof HTMLElement && 'inert' in inner) {
     inner.inert = !isOpen;
-  } else if ('inert' in drawerEl) {
-    drawerEl.inert = !isOpen;
   }
 
   if (triggerEl) {
@@ -87,6 +88,8 @@ export function toggleDrawer(drawerEl, triggerEl = null) {
  */
 export function bindDrawerToggle(triggerEl, drawerEl, options = {}) {
   if (!triggerEl || !drawerEl) return () => {};
+  const initialOpen = drawerEl.classList.contains('is-open') && !drawerEl.classList.contains('is-collapsed');
+  setDrawerOpen(drawerEl, initialOpen, triggerEl);
   const handler = () => {
     const next = toggleDrawer(drawerEl, triggerEl);
     if (typeof options.onChange === 'function') {

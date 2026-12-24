@@ -4,7 +4,7 @@
  */
 
 import { t, getLang } from './i18n.js';
-import { mountIcon } from './icons.js';
+import { createIcon, mountIcon } from './icons.js';
 import { setTooltip } from './ui/tooltip.js';
 
 export function isFiniteNum(v) {
@@ -230,6 +230,95 @@ export function refreshPasswordToggles(root = document) {
   root.querySelectorAll('.hw-pw-toggle').forEach((btn) => {
     if (typeof btn._syncPwLabel === 'function') btn._syncPwLabel();
   });
+}
+
+/**
+ * Inline morphing copy feedback (`copy` -> emerald `check` + `common.copied`)
+ * with exact subpixel float `width` lock (0.00px horizontal layout jitter)
+ * and deterministic restore.
+ *
+ * @param {HTMLElement | null} btnEl
+ * @param {boolean} ok
+ * @param {{ durationMs?: number }} [options]
+ */
+export function flashCopyButton(btnEl, ok, { durationMs = 1600 } = {}) {
+  if (!ok || !btnEl) return;
+
+  if (btnEl._copyTimer) {
+    window.clearTimeout(btnEl._copyTimer);
+    btnEl._copyTimer = null;
+  }
+
+  if (!btnEl._copyOrig) {
+    const rect = btnEl.getBoundingClientRect();
+    const origW = rect.width > 0 ? rect.width : 0;
+    const origInlineWidth = btnEl.style.width;
+    const iconSlot = btnEl.querySelector('[data-icon]');
+    const directSvg = !iconSlot ? btnEl.querySelector('svg') : null;
+    const iconName = (iconSlot && iconSlot.getAttribute('data-icon')) || 'copy';
+    const iconSize = Number(
+      (iconSlot && iconSlot.getAttribute('data-icon-size'))
+        || (directSvg && directSvg.getAttribute('width'))
+        || 12
+    );
+    const labelEl = btnEl.querySelector('[data-i18n]')
+      || Array.from(btnEl.children).find((c) => c.tagName === 'SPAN' && !c.hasAttribute('data-icon'))
+      || null;
+    const labelKey = labelEl ? labelEl.getAttribute('data-i18n') : null;
+    const labelText = labelEl ? labelEl.textContent : '';
+
+    btnEl._copyOrig = {
+      origInlineWidth,
+      iconSlot,
+      directSvg,
+      iconName,
+      iconSize,
+      labelEl,
+      labelKey,
+      labelText,
+    };
+    if (origW > 0) {
+      btnEl.style.width = `${origW.toFixed(2)}px`;
+    }
+  }
+
+  const orig = btnEl._copyOrig;
+  const checkSvg = createIcon('check', {
+    size: orig.iconSize,
+    className: 'icon-svg copy-check-pop',
+  });
+  if (orig.iconSlot) {
+    clearEl(orig.iconSlot);
+    orig.iconSlot.appendChild(checkSvg);
+  } else if (orig.directSvg) {
+    const curSvg = btnEl.querySelector('svg');
+    if (curSvg) curSvg.replaceWith(checkSvg);
+  }
+  if (orig.labelEl) {
+    orig.labelEl.textContent = t('common.copied');
+  }
+  btnEl.classList.add('is-copied');
+
+  btnEl._copyTimer = window.setTimeout(() => {
+    btnEl._copyTimer = null;
+    const saved = btnEl._copyOrig;
+    btnEl._copyOrig = null;
+    btnEl.classList.remove('is-copied');
+    btnEl.style.width = saved ? saved.origInlineWidth : '';
+    if (!saved) return;
+
+    if (saved.iconSlot) {
+      clearEl(saved.iconSlot);
+      saved.iconSlot.appendChild(createIcon(saved.iconName, { size: saved.iconSize }));
+    } else if (saved.directSvg) {
+      const curSvg = btnEl.querySelector('svg');
+      if (curSvg) curSvg.replaceWith(saved.directSvg);
+    }
+    if (saved.labelEl) {
+      const dynKey = saved.labelEl.getAttribute('data-i18n') || saved.labelKey;
+      saved.labelEl.textContent = dynKey ? t(dynKey) : saved.labelText;
+    }
+  }, durationMs);
 }
 
 /**

@@ -30,14 +30,15 @@
 
   /* Machined Geometry Radii */
   --radius-xs: 2px;
-  --radius-sm: 3px;
-  --radius-md: 5px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
   --radius-lg: 8px;
   --radius-pill: 999px;
 
   /* Open-Props Calibrated Motion Easing & Durations */
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-spring: cubic-bezier(0.22, 1.15, 0.36, 1);
+  --ease-switch-spring: cubic-bezier(0.34, 1.45, 0.64, 1);
   --ease-mechanical: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-standard: cubic-bezier(0.25, 0.1, 0.25, 1);
 
@@ -97,7 +98,8 @@
   --bg-radial: rgba(154, 178, 224, 0.065);
   --bg-radial-2: rgba(52, 199, 123, 0.03);
 
-  --surface-panel: #10131a;
+  --surface-panel-top: #141822;
+  --surface-panel: #0f1219;
   --surface-panel-elevated: #141822;
   --surface-panel-hover: #171c27;
   --surface-active: #191f2d;
@@ -119,7 +121,7 @@
   --border-hover: #4e5972;
   --tick-color: #4b556b;
 
-  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.072);
   --specular-top-strong: inset 0 1px 0 rgba(255, 255, 255, 0.12);
   --specular-inset: inset 0 1px 3px rgba(0, 0, 0, 0.52);
 
@@ -156,6 +158,24 @@
   --btn-danger-text: #fff5f5;
   --btn-danger-ready-ring: rgba(255, 136, 136, 0.36);
   --btn-danger-ready-glow: rgba(224, 69, 69, 0.38);
+  --btn-shimmer-hl: rgba(255, 255, 255, 0.11);
+
+  /* Hero Primary Reset Keycap */
+  --ctrl-hero-top: #23303d;
+  --ctrl-hero-bot: #161f29;
+  --ctrl-hero-top-hover: #2a3a49;
+  --ctrl-hero-bot-hover: #1b2733;
+  --ctrl-hero-border: rgba(52, 208, 127, 0.42);
+  --ctrl-hero-border-hover: rgba(52, 208, 127, 0.72);
+  --ctrl-hero-accent: #34d07f;
+  --ctrl-hero-glow: rgba(52, 208, 127, 0.22);
+  --ctrl-hero-tag-bg: rgba(52, 208, 127, 0.14);
+  --ctrl-hero-tag-border: rgba(52, 208, 127, 0.44);
+  --ctrl-hero-tag-text: #56e29a;
+
+  /* Wizard Completed Step Badge */
+  --badge-done-bg: #34d07f;
+  --badge-done-ink: #07140d;
 
   /* Inputs */
   --input-bg: #090b10;
@@ -257,6 +277,11 @@
   --clock-glow-warn: rgba(240, 178, 60, 0.14);
   --clock-glow-danger: rgba(238, 76, 76, 0.18);
   --clock-bezel-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.65), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+  --clock-grid-dot: rgba(255, 255, 255, 0.055);
+  --clock-inner-rim: rgba(255, 255, 255, 0.045);
+  --clock-numeral-glow: rgba(164, 196, 255, 0.16);
+  --clock-numeral-shadow: 0 0 24px var(--clock-numeral-glow);
+  --clock-sub-divider: rgba(255, 255, 255, 0.06);
 
   --ruler-tick: rgba(255, 255, 255, 0.14);
   --ruler-tick-major: rgba(255, 255, 255, 0.3);
@@ -292,6 +317,9 @@
   --lifeline-needle-shadow: 0 0 8px rgba(244, 246, 250, 0.82), 0 0 2px rgba(244, 246, 250, 0.95);
 
   /* 3D Polycarbonate Safety Cover & Toggle Bat */
+  --guard-screw: rgba(0, 0, 0, 0.56);
+  --guard-screw-rim: rgba(255, 255, 255, 0.1);
+  --guard-trough-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.72);
   --guard-stripe-red: rgba(232, 68, 68, 0.36);
   --guard-stripe-dark: rgba(14, 17, 24, 0.66);
   --guard-base-tint: rgba(16, 18, 25, 0.24);
@@ -305,21 +333,34 @@
   --guard-shadow-open: 0 -4px 12px rgba(238, 76, 76, 0.26);
   --guard-hinge-top: rgba(255, 255, 255, 0.28);
   --guard-hinge-bot: rgba(0, 0, 0, 0.48);
+  --guard-hinge-grad: linear-gradient(180deg, #68738a 0%, #99a5bd 28%, #475063 62%, #242936 100%);
+  --guard-hinge-cap: #2d3444;
+  --guard-sheen-streak: rgba(255, 255, 255, 0.34);
   --guard-sheen-hi: rgba(255, 255, 255, 0.22);
   --guard-sheen-mid: rgba(255, 255, 255, 0.04);
   --guard-grip-hi: rgba(255, 232, 232, 0.46);
   --guard-grip-lo: rgba(0, 0, 0, 0.5);
 
   --toggle-slot-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.88);
+  --toggle-flange: #1b202c;
+  --toggle-flange-rim: #343d52;
+  --toggle-rail: rgba(255, 255, 255, 0.08);
   --toggle-bat-top: #656f84;
   --toggle-bat-bot: #313746;
   --toggle-bat-border: #7d89a3;
   --toggle-bat-knurl: rgba(255, 255, 255, 0.12);
-  --toggle-bat-shadow: 0 3px 6px rgba(0, 0, 0, 0.75);
+  --toggle-bat-ridge: rgba(255, 255, 255, 0.24);
+  --toggle-bat-shadow: 0 5px 8px rgba(0, 0, 0, 0.78), 0 1px 2px rgba(0, 0, 0, 0.9);
   --toggle-bat-armed-top: #e84848;
   --toggle-bat-armed-bot: #9a2222;
   --toggle-bat-armed-border: #ff8c8c;
   --toggle-bat-armed-glow: rgba(238, 76, 76, 0.52);
+  --toggle-bat-armed-shadow: 0 -4px 8px rgba(0, 0, 0, 0.65), 0 0 16px rgba(238, 76, 76, 0.52);
+
+  /* Engraved Brushed-Metal Plaque */
+  --plaque-grad: linear-gradient(135deg, #151923 0%, #0e1118 46%, #131720 100%);
+  --plaque-accent: #8fa3c9;
+  --plaque-rivet: rgba(255, 255, 255, 0.14);
 
   /* Terminal & Code */
   --terminal-bg: #06070a;
@@ -331,7 +372,7 @@
   --code-bg: #161b26;
 
   /* Elevation Shadows & Backdrop */
-  --shadow-panel: 0 2px 10px rgba(0, 0, 0, 0.34);
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.48), 0 10px 26px -8px rgba(0, 0, 0, 0.54);
   --shadow-elevated: 0 10px 30px rgba(0, 0, 0, 0.5);
   --shadow-btn: 0 2px 6px rgba(0, 0, 0, 0.44);
   --shadow-pill: 0 1px 4px rgba(0, 0, 0, 0.42);
@@ -343,127 +384,151 @@
   --arch-glow-ok: rgba(52, 208, 127, 0.24);
   --arch-glow-warn: rgba(240, 178, 60, 0.24);
   --arch-glow-danger: rgba(238, 76, 76, 0.28);
+  --arch-grid-dot: rgba(255, 255, 255, 0.06);
+  --arch-fill-ok: rgba(52, 208, 127, 0.065);
+  --arch-fill-warn: rgba(240, 178, 60, 0.065);
+  --arch-fill-danger: rgba(238, 76, 76, 0.075);
+  --arch-rail-stroke: rgba(160, 174, 200, 0.22);
 }
 
 /* ==========================================================================
-   LIGHT BRAUN CERAMIC / ANODIZED ALUMINUM (Dieter Rams Functionalism)
-   Pure ceramic white plates (#FFFFFF) on anodized aluminum chassis (#E7E9EE)
+   LIGHT BRAUN ALABASTER CERAMIC / BEAD-BLASTED ALUMINUM (Dieter Rams Atelier)
+   Warm porcelain ceramic plates (#F8F7F3) on stone-aluminum chassis (#ECEAE4)
    ========================================================================== */
 [data-theme="light"] {
   color-scheme: light;
 
-  /* 12-Step Anodized Aluminum / Ceramic Scale */
-  --slate-1: #ffffff;
-  --slate-2: #f7f8fb;
-  --slate-3: #eff1f6;
-  --slate-4: #e7e9ee;
-  --slate-5: #dde1ea;
-  --slate-6: #d0d5e0;
-  --slate-7: #bcc3d2;
-  --slate-8: #96a0b5;
-  --slate-9: #687388;
-  --slate-10: #556075;
-  --slate-11: #3b4457;
-  --slate-12: #12161f;
+  /* 12-Step Warm Braun Alabaster & Stone-Aluminum Scale */
+  --slate-1: #fdfcfa;
+  --slate-2: #f8f7f3;
+  --slate-3: #f0eee8;
+  --slate-4: #eceae4;
+  --slate-5: #e2dfd7;
+  --slate-6: #d5d0c6;
+  --slate-7: #beb8ac;
+  --slate-8: #8a8377;
+  --slate-9: #6a655d;
+  --slate-10: #5d5952;
+  --slate-11: #4a4741;
+  --slate-12: #171614;
 
   /* Chassis & Surfaces */
-  --bg-chassis-top: #eaecf1;
-  --bg-chassis-bot: #e1e4eb;
-  --bg-radial: rgba(255, 255, 255, 0.85);
-  --bg-radial-2: rgba(20, 154, 86, 0.03);
+  --bg-chassis-top: #eceae4;
+  --bg-chassis-bot: #e2dfd7;
+  --bg-radial: rgba(255, 253, 248, 0.9);
+  --bg-radial-2: rgba(18, 153, 84, 0.03);
 
-  --surface-panel: #ffffff;
-  --surface-panel-elevated: #ffffff;
-  --surface-panel-hover: #f8f9fc;
-  --surface-active: #eef1f7;
-  --surface-inset: #eef0f5;
-  --accent-solid: #232b3a;
-  --surface-well: #e9ecf3;
-  --surface-housing-top: #e2e6ee;
-  --surface-housing-bot: #d2d7e2;
-  --surface-slot: #181c25;
-  --surface-popover: #ffffff;
-  --surface-savebar: rgba(255, 255, 255, 0.95);
-  --surface-dock: #eff1f6;
+  --surface-panel-top: #fdfcfa;
+  --surface-panel: #f8f7f3;
+  --surface-panel-elevated: #fcfbf8;
+  --surface-panel-hover: #f3f1ec;
+  --surface-active: #ebe8e0;
+  --surface-inset: #f0eee8;
+  --accent-solid: #2b2926;
+  --surface-well: #eae7df;
+  --surface-housing-top: #e8e5dd;
+  --surface-housing-bot: #d8d3c9;
+  --surface-slot: #191816;
+  --surface-popover: #fdfcfa;
+  --surface-savebar: rgba(252, 251, 248, 0.95);
+  --surface-dock: #edeae3;
 
   /* Borders & Specular Highlights */
-  --border-panel: #d2d7e2;
-  --border-inset: #c5ccd9;
-  --border-hairline: #dce0ea;
-  --border-strong: #b6bfcf;
-  --border-hover: #7c879d;
-  --tick-color: #7c869b;
+  --border-panel: #d5d0c6;
+  --border-inset: #cac4b9;
+  --border-hairline: #e2ddd4;
+  --border-strong: #beb8ac;
+  --border-hover: #8a8377;
+  --tick-color: #8f887b;
 
   --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.92);
   --specular-top-strong: inset 0 1px 0 rgba(255, 255, 255, 1);
-  --specular-inset: inset 0 1px 2px rgba(18, 22, 34, 0.08);
+  --specular-inset: inset 0 1px 2px rgba(28, 24, 18, 0.08);
 
-  /* Ink Hierarchy (WCAG AA+ >= 4.5:1) */
-  --text-primary: #12161f;
-  --text-body: #232936;
-  --text-secondary: #434d61;
-  --text-muted: #525d73;
-  --text-dim: #606b82;
+  /* Warm Carbon-Graphite Ink Hierarchy (WCAG AA+ >= 4.7:1) */
+  --text-primary: #171614;
+  --text-body: #2b2926;
+  --text-secondary: #4a4741;
+  --text-muted: #5d5952;
+  --text-dim: #6a655d;
   --text-on-solid: #ffffff;
 
   /* Interactive Controls */
-  --btn-bg: #ffffff;
-  --btn-bg-hover: #f3f5f9;
-  --btn-bg-active: #eaedf4;
-  --btn-border: #c2c9d7;
-  --btn-border-hover: #818ca3;
-  --btn-primary-top: #262d3b;
-  --btn-primary-bot: #161b24;
-  --btn-primary-top-hover: #323b4d;
-  --btn-primary-bot-hover: #1e2431;
-  --btn-primary-border: #161b24;
-  --btn-primary-border-hover: #3c465c;
-  --btn-primary-text: #f9fafc;
-  --btn-primary-sub: #bec7d8;
-  --btn-primary-tag-border: #5a667d;
-  --btn-primary-tag-text: #f0f3f8;
-  --btn-danger-top: #d43737;
-  --btn-danger-bot: #a62222;
-  --btn-danger-top-hover: #e04141;
-  --btn-danger-bot-hover: #b82929;
-  --btn-danger-border: #a62222;
-  --btn-danger-border-hover: #d43737;
+  --btn-bg: #fdfcfa;
+  --btn-bg-hover: #f3f1ec;
+  --btn-bg-active: #ebe7de;
+  --btn-border: #c7c1b6;
+  --btn-border-hover: #8a8377;
+  --btn-primary-top: #262523;
+  --btn-primary-bot: #171614;
+  --btn-primary-top-hover: #33312e;
+  --btn-primary-bot-hover: #21201d;
+  --btn-primary-border: #171614;
+  --btn-primary-border-hover: #423f3b;
+  --btn-primary-text: #faf9f6;
+  --btn-primary-sub: #c6c1b8;
+  --btn-primary-tag-border: #5e5a53;
+  --btn-primary-tag-text: #f3f1ec;
+  --btn-danger-top: #d1342c;
+  --btn-danger-bot: #a6201a;
+  --btn-danger-top-hover: #de3d35;
+  --btn-danger-bot-hover: #b82620;
+  --btn-danger-border: #a6201a;
+  --btn-danger-border-hover: #d1342c;
   --btn-danger-text: #ffffff;
-  --btn-danger-ready-ring: rgba(207, 46, 46, 0.3);
-  --btn-danger-ready-glow: rgba(207, 46, 46, 0.25);
+  --btn-danger-ready-ring: rgba(201, 43, 36, 0.3);
+  --btn-danger-ready-glow: rgba(201, 43, 36, 0.25);
+  --btn-shimmer-hl: rgba(37, 107, 214, 0.11);
+
+  /* Hero Primary Reset Keycap (Braun Matte Carbon + Emerald Bar) */
+  --ctrl-hero-top: #262523;
+  --ctrl-hero-bot: #171614;
+  --ctrl-hero-top-hover: #33312e;
+  --ctrl-hero-bot-hover: #21201d;
+  --ctrl-hero-border: #171614;
+  --ctrl-hero-border-hover: #3f3c37;
+  --ctrl-hero-accent: #129954;
+  --ctrl-hero-glow: rgba(18, 153, 84, 0.18);
+  --ctrl-hero-tag-bg: rgba(52, 208, 127, 0.16);
+  --ctrl-hero-tag-border: rgba(68, 216, 140, 0.48);
+  --ctrl-hero-tag-text: #74e8ad;
+
+  /* Wizard Completed Step Badge */
+  --badge-done-bg: #108448;
+  --badge-done-ink: #ffffff;
 
   /* Inputs */
-  --input-bg: #ffffff;
-  --input-border: #c0c7d6;
-  --input-focus: #344159;
-  --input-focus-ring: rgba(52, 65, 89, 0.16);
+  --input-bg: #fdfcfa;
+  --input-border: #c6c0b4;
+  --input-focus: #383530;
+  --input-focus-ring: rgba(56, 53, 48, 0.16);
 
   /* Navigation & Sliding Segmented Controls */
-  --seg-track-bg: #e7eaf0;
-  --seg-track-border: #cfd5e2;
-  --seg-pill-bg: #ffffff;
-  --seg-pill-border: #bec6d6;
-  --seg-text: #556075;
-  --seg-hover: #181d27;
-  --seg-active: #12161f;
-  --tab-text: #556075;
-  --tab-hover: #181d27;
-  --tab-active: #12161f;
-  --tab-bar: #1d2330;
+  --seg-track-bg: #e7e4dc;
+  --seg-track-border: #d0cabf;
+  --seg-pill-bg: #fcfbf8;
+  --seg-pill-border: #c2bbb0;
+  --seg-text: #5d5952;
+  --seg-hover: #1f1d1a;
+  --seg-active: #171614;
+  --tab-text: #5d5952;
+  --tab-hover: #1f1d1a;
+  --tab-active: #171614;
+  --tab-bar: #1f1d1a;
 
   /* Hardware Status LEDs */
-  --led-idle: #9ca5b8;
-  --led-idle-inset: rgba(18, 22, 34, 0.25);
+  --led-idle: #a19b90;
+  --led-idle-inset: rgba(23, 22, 20, 0.24);
   --led-ok: #129954;
   --led-ok-glow: rgba(18, 153, 84, 0.42);
   --led-warn: #c77d0e;
   --led-warn-glow: rgba(199, 125, 14, 0.44);
-  --led-danger: #cf2e2e;
-  --led-danger-glow: rgba(207, 46, 46, 0.46);
+  --led-danger: #cf2f27;
+  --led-danger-glow: rgba(207, 47, 39, 0.44);
   --led-info: #256bd6;
   --led-info-glow: rgba(37, 107, 214, 0.42);
 
-  /* Semantic Status Surfaces (High-contrast AA text on crisp light plates) */
+  /* Semantic Status Surfaces (High-contrast AA text on warm ceramic plates) */
   --ok-text: #0d743f;
   --ok-solid: #129954;
   --ok-bg: rgba(18, 153, 84, 0.1);
@@ -476,22 +541,22 @@
   --warn-bg-strong: rgba(199, 125, 14, 0.2);
   --warn-border: rgba(199, 125, 14, 0.38);
 
-  --danger-text: #b52121;
-  --danger-solid: #cf2e2e;
-  --danger-bg: rgba(207, 46, 46, 0.1);
-  --danger-bg-strong: rgba(207, 46, 46, 0.18);
-  --danger-border: rgba(207, 46, 46, 0.42);
+  --danger-text: #b2221c;
+  --danger-solid: #c92b24;
+  --danger-bg: rgba(201, 43, 36, 0.095);
+  --danger-bg-strong: rgba(201, 43, 36, 0.17);
+  --danger-border: rgba(201, 43, 36, 0.42);
 
   --info-text: #1c57b5;
   --info-bg: rgba(37, 107, 214, 0.1);
   --info-bg-strong: rgba(37, 107, 214, 0.18);
   --info-border: rgba(37, 107, 214, 0.36);
 
-  --neutral-text: #454f63;
-  --neutral-bg: #eef0f5;
-  --neutral-border: #c5ccd9;
+  --neutral-text: #4a4741;
+  --neutral-bg: #eeebe4;
+  --neutral-border: #cac4b9;
 
-  --coral-text: #b92d2d;
+  --coral-text: #b82923;
 
   /* 4-Tier Plugin Policy Accents */
   --policy-rule-text: #0d743f;
@@ -509,10 +574,10 @@
   --policy-scrub-border: rgba(199, 125, 14, 0.42);
   --policy-scrub-solid: #c77d0e;
 
-  --policy-exclude-text: #b52121;
-  --policy-exclude-bg: rgba(207, 46, 46, 0.1);
-  --policy-exclude-border: rgba(207, 46, 46, 0.42);
-  --policy-exclude-solid: #cf2e2e;
+  --policy-exclude-text: #b2221c;
+  --policy-exclude-bg: rgba(201, 43, 36, 0.095);
+  --policy-exclude-border: rgba(201, 43, 36, 0.42);
+  --policy-exclude-solid: #c92b24;
 
   /* 3-Mode Private Chat Policy Accents */
   --priv-strip-text: #0d743f;
@@ -528,94 +593,120 @@
   --priv-keep-border: rgba(199, 125, 14, 0.42);
 
   /* Cockpit Clock Well, Vernier Ruler & Interlock Hardware Tokens */
-  --clock-glow-normal: rgba(37, 107, 214, 0.06);
+  --clock-glow-normal: rgba(140, 123, 98, 0.065);
   --clock-glow-warn: rgba(199, 125, 14, 0.1);
-  --clock-glow-danger: rgba(207, 46, 46, 0.12);
-  --clock-bezel-shadow: inset 0 2px 6px rgba(18, 22, 34, 0.09), inset 0 -1px 0 rgba(255, 255, 255, 0.9);
+  --clock-glow-danger: rgba(201, 43, 36, 0.12);
+  --clock-bezel-shadow: inset 0 2px 7px rgba(28, 24, 18, 0.11), inset 0 -1px 0 rgba(255, 255, 255, 0.88);
+  --clock-grid-dot: rgba(23, 22, 20, 0.06);
+  --clock-inner-rim: rgba(255, 255, 255, 0.78);
+  --clock-numeral-glow: rgba(255, 255, 255, 0.85);
+  --clock-numeral-shadow: 0 1px 0 var(--clock-numeral-glow);
+  --clock-sub-divider: rgba(23, 22, 20, 0.08);
 
-  --ruler-tick: rgba(18, 22, 34, 0.16);
-  --ruler-tick-major: rgba(18, 22, 34, 0.36);
+  --ruler-tick: rgba(23, 22, 20, 0.16);
+  --ruler-tick-major: rgba(23, 22, 20, 0.36);
   --ruler-warn-zone-bg: rgba(199, 125, 14, 0.14);
   --ruler-warn-zone-line: rgba(199, 125, 14, 0.72);
-  --ruler-final-zone-bg: rgba(207, 46, 46, 0.2);
-  --ruler-final-zone-line: rgba(207, 46, 46, 0.85);
-  --needle-color: #161a24;
-  --needle-glow: rgba(22, 26, 36, 0.28);
-  --fill-normal: rgba(45, 66, 104, 0.16);
+  --ruler-final-zone-bg: rgba(201, 43, 36, 0.2);
+  --ruler-final-zone-line: rgba(201, 43, 36, 0.85);
+  --needle-color: #171614;
+  --needle-glow: rgba(23, 22, 20, 0.28);
+  --fill-normal: rgba(74, 71, 65, 0.16);
   --fill-warn: rgba(199, 125, 14, 0.24);
-  --fill-danger: rgba(207, 46, 46, 0.26);
+  --fill-danger: rgba(201, 43, 36, 0.26);
 
   /* Swiss/Braun Precision Lifeline Gauge Tokens */
-  --lifeline-well-bg: #ebeff5;
-  --lifeline-well-border: #c5ccd9;
-  --lifeline-well-shadow: inset 0 1px 2px rgba(18, 22, 34, 0.11), inset 0 -1px 0 rgba(255, 255, 255, 0.88);
+  --lifeline-well-bg: #e7e4dc;
+  --lifeline-well-border: #c8c2b7;
+  --lifeline-well-shadow: inset 0 1px 2px rgba(28, 24, 18, 0.11), inset 0 -1px 0 rgba(255, 255, 255, 0.86);
   --lifeline-safe-rail: rgba(18, 153, 84, 0.5);
   --lifeline-safe-wash: rgba(18, 153, 84, 0.035);
   --lifeline-warn-rail: #d08510;
   --lifeline-warn-wash: rgba(199, 125, 14, 0.065);
   --lifeline-warn-pin: rgba(199, 125, 14, 0.84);
-  --lifeline-grace-rail: #cf2e2e;
-  --lifeline-grace-wash: rgba(207, 46, 46, 0.08);
-  --lifeline-grace-hatch: rgba(207, 46, 46, 0.2);
-  --lifeline-grace-pin: rgba(207, 46, 46, 0.88);
-  --lifeline-elapsed-normal: linear-gradient(90deg, rgba(37, 107, 214, 0.08) 0%, rgba(37, 107, 214, 0.28) 100%);
+  --lifeline-grace-rail: #cf2f27;
+  --lifeline-grace-wash: rgba(201, 43, 36, 0.08);
+  --lifeline-grace-hatch: rgba(201, 43, 36, 0.2);
+  --lifeline-grace-pin: rgba(207, 47, 39, 0.88);
+  --lifeline-elapsed-normal: linear-gradient(90deg, rgba(37, 107, 214, 0.08) 0%, rgba(37, 107, 214, 0.26) 100%);
   --lifeline-elapsed-warn: linear-gradient(90deg, rgba(199, 125, 14, 0.1) 0%, rgba(199, 125, 14, 0.32) 100%);
-  --lifeline-elapsed-danger: linear-gradient(90deg, rgba(207, 46, 46, 0.12) 0%, rgba(207, 46, 46, 0.36) 100%);
-  --lifeline-tick-minor: rgba(18, 22, 34, 0.18);
-  --lifeline-tick-major: rgba(18, 22, 34, 0.44);
-  --lifeline-leader: rgba(18, 22, 34, 0.24);
-  --lifeline-needle-shadow: 0 0 5px rgba(22, 26, 36, 0.32);
+  --lifeline-elapsed-danger: linear-gradient(90deg, rgba(201, 43, 36, 0.12) 0%, rgba(201, 43, 36, 0.36) 100%);
+  --lifeline-tick-minor: rgba(23, 22, 20, 0.18);
+  --lifeline-tick-major: rgba(23, 22, 20, 0.44);
+  --lifeline-leader: rgba(23, 22, 20, 0.24);
+  --lifeline-needle-shadow: 0 0 5px rgba(23, 22, 20, 0.3);
 
-  /* 3D Polycarbonate Safety Cover & Toggle Bat */
-  --guard-stripe-red: rgba(216, 36, 36, 0.48);
-  --guard-stripe-dark: rgba(24, 29, 40, 0.52);
-  --guard-base-tint: rgba(216, 36, 36, 0.09);
-  --guard-border: rgba(196, 30, 30, 0.88);
-  --guard-border-hover: rgba(220, 36, 36, 0.98);
+  /* 3D Translucent Braun Signal-Red Polycarbonate Safety Cover & Toggle Bat */
+  --guard-screw: rgba(28, 24, 18, 0.26);
+  --guard-screw-rim: rgba(255, 255, 255, 0.72);
+  --guard-trough-shadow: inset 0 1px 2px rgba(23, 20, 16, 0.52);
+  --guard-stripe-red: rgba(208, 42, 34, 0.34);
+  --guard-stripe-dark: rgba(255, 250, 246, 0.32);
+  --guard-base-tint: rgba(208, 42, 34, 0.22);
+  --guard-border: rgba(196, 30, 30, 0.84);
+  --guard-border-hover: rgba(220, 36, 36, 0.96);
   --guard-highlight: rgba(255, 255, 255, 0.78);
   --guard-rim: rgba(255, 255, 255, 0.48);
   --guard-rim-bot: rgba(180, 24, 24, 0.44);
-  --guard-shadow: 0 5px 14px rgba(18, 22, 34, 0.28), 0 1px 2px rgba(180, 24, 24, 0.22);
-  --guard-shadow-hover: 0 10px 22px rgba(18, 22, 34, 0.34), 0 2px 6px rgba(196, 30, 30, 0.24);
-  --guard-shadow-open: 0 -3px 10px rgba(207, 46, 46, 0.24);
+  --guard-shadow: 0 5px 14px rgba(28, 24, 18, 0.24), 0 1px 2px rgba(180, 24, 24, 0.22);
+  --guard-shadow-hover: 0 10px 22px rgba(28, 24, 18, 0.3), 0 2px 6px rgba(196, 30, 30, 0.24);
+  --guard-shadow-open: 0 -3px 10px rgba(201, 43, 36, 0.24);
   --guard-hinge-top: rgba(255, 255, 255, 0.82);
-  --guard-hinge-bot: rgba(20, 24, 34, 0.32);
-  --guard-sheen-hi: rgba(255, 255, 255, 0.48);
+  --guard-hinge-bot: rgba(23, 22, 20, 0.32);
+  --guard-hinge-grad: linear-gradient(180deg, #a7a196 0%, #f5f3ee 32%, #b5afa4 66%, #7d776d 100%);
+  --guard-hinge-cap: #8e887d;
+  --guard-sheen-streak: rgba(255, 255, 255, 0.62);
+  --guard-sheen-hi: rgba(255, 255, 255, 0.44);
   --guard-sheen-mid: rgba(255, 255, 255, 0.14);
-  --guard-grip-hi: rgba(255, 240, 240, 0.72);
-  --guard-grip-lo: rgba(24, 28, 38, 0.42);
+  --guard-grip-hi: rgba(255, 248, 244, 0.78);
+  --guard-grip-lo: rgba(130, 22, 18, 0.36);
 
   --toggle-slot-shadow: inset 0 2px 7px rgba(0, 0, 0, 0.78);
-  --toggle-bat-top: #646e82;
-  --toggle-bat-bot: #323847;
-  --toggle-bat-border: #7d879c;
+  --toggle-flange: #d2cdc2;
+  --toggle-flange-rim: #f4f1ea;
+  --toggle-rail: rgba(255, 255, 255, 0.12);
+  --toggle-bat-top: #6d6961;
+  --toggle-bat-bot: #37342f;
+  --toggle-bat-border: #878278;
   --toggle-bat-knurl: rgba(255, 255, 255, 0.16);
-  --toggle-bat-shadow: 0 3px 6px rgba(0, 0, 0, 0.56);
-  --toggle-bat-armed-top: #dc3a3a;
-  --toggle-bat-armed-bot: #9b1f1f;
-  --toggle-bat-armed-border: #ff8282;
-  --toggle-bat-armed-glow: rgba(207, 46, 46, 0.44);
+  --toggle-bat-ridge: rgba(255, 255, 255, 0.32);
+  --toggle-bat-shadow: 0 5px 8px rgba(0, 0, 0, 0.58), 0 1px 2px rgba(0, 0, 0, 0.72);
+  --toggle-bat-armed-top: #d8362e;
+  --toggle-bat-armed-bot: #991e18;
+  --toggle-bat-armed-border: #ff827c;
+  --toggle-bat-armed-glow: rgba(201, 43, 36, 0.44);
+  --toggle-bat-armed-shadow: 0 -4px 8px rgba(0, 0, 0, 0.48), 0 0 14px rgba(201, 43, 36, 0.44);
+
+  /* Engraved Brushed Champagne-Bronze & Alabaster Plaque */
+  --plaque-grad: linear-gradient(135deg, #f7f5f0 0%, #ece8df 52%, #f4f1ea 100%);
+  --plaque-accent: #8c7b62;
+  --plaque-rivet: rgba(23, 22, 20, 0.18);
 
   /* Terminal & Code (Dark charcoal bezel terminal even in Braun light mode) */
-  --terminal-bg: #151922;
-  --terminal-text: #d7deeb;
-  --terminal-empty: #8d97ad;
+  --terminal-bg: #171614;
+  --terminal-text: #dfdcd5;
+  --terminal-empty: #948f85;
   --terminal-ok: #4bd88e;
   --terminal-warn: #f4be55;
   --terminal-error: #ff8585;
-  --code-bg: #eceff5;
+  --code-bg: #ece9e1;
 
   /* Elevation Shadows & Backdrop */
-  --shadow-panel: 0 1px 3px rgba(18, 22, 34, 0.07), 0 1px 1px rgba(18, 22, 34, 0.04);
-  --shadow-elevated: 0 8px 24px rgba(18, 22, 34, 0.12);
-  --shadow-btn: 0 1px 2px rgba(18, 22, 34, 0.08);
-  --shadow-pill: 0 1px 3px rgba(18, 22, 34, 0.12);
-  --shadow-modal: 0 20px 56px rgba(16, 20, 30, 0.24);
-  --shadow-popover: 0 10px 28px rgba(16, 20, 30, 0.16);
-  --shadow-savebar: 0 12px 32px rgba(16, 20, 30, 0.18);
-  --backdrop-bg: rgba(16, 20, 28, 0.48);
+  --shadow-panel: 0 1px 2px rgba(28, 24, 18, 0.08), 0 6px 18px -6px rgba(28, 24, 18, 0.09);
+  --shadow-elevated: 0 8px 24px rgba(28, 24, 18, 0.12);
+  --shadow-btn: 0 1px 2px rgba(28, 24, 18, 0.08);
+  --shadow-pill: 0 1px 3px rgba(28, 24, 18, 0.12);
+  --shadow-modal: 0 20px 56px rgba(23, 20, 16, 0.24);
+  --shadow-popover: 0 10px 28px rgba(23, 20, 16, 0.16);
+  --shadow-savebar: 0 12px 32px rgba(23, 20, 16, 0.18);
+  --backdrop-bg: rgba(23, 21, 18, 0.46);
   --flash-ok-glow: rgba(18, 153, 84, 0.22);
   --arch-glow-ok: rgba(18, 153, 84, 0.18);
   --arch-glow-warn: rgba(199, 125, 14, 0.2);
-  --arch-glow-danger: rgba(207, 46, 46, 0.22);
+  --arch-glow-danger: rgba(201, 43, 36, 0.22);
+  --arch-grid-dot: rgba(23, 22, 20, 0.08);
+  --arch-fill-ok: rgba(18, 153, 84, 0.048);
+  --arch-fill-warn: rgba(199, 125, 14, 0.052);
+  --arch-fill-danger: rgba(201, 43, 36, 0.055);
+  --arch-rail-stroke: rgba(23, 22, 20, 0.16);
 }

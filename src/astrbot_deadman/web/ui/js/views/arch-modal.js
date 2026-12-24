@@ -22,18 +22,22 @@ const SCENARIO_ALIASES = {
 
 const ARCH_SCENARIOS = {
   daily: {
+    tone: 'ok',
     nodes: { local: 'is-active', vault: 'is-active' },
     edges: { 'local-vault': 'is-active' },
   },
   idle: {
-    nodes: { local: 'is-warn', mobile: 'is-warn', release: 'is-danger' },
+    tone: 'warn',
+    nodes: { local: 'is-warn', vault: 'is-warn', mobile: 'is-warn', release: 'is-danger' },
     edges: { 'local-mobile': 'is-warn', 'local-vault': 'is-warn', 'vault-release': 'is-danger' },
   },
   offline: {
+    tone: 'danger',
     nodes: { vault: 'is-warn', mobile: 'is-warn', release: 'is-danger' },
     edges: { 'vault-mobile': 'is-warn', 'vault-release': 'is-danger', 'release-mobile': 'is-danger' },
   },
   mobile: {
+    tone: 'ok',
     nodes: { mobile: 'is-active', vault: 'is-active' },
     edges: { 'mobile-vault': 'is-active' },
   },
@@ -45,8 +49,18 @@ const EDGE_MARKER_MAP = {
   'is-danger': 'url(#arch-arrow-danger)',
 };
 
+const ARCH_EDGES = [
+  'local-vault',
+  'vault-release',
+  'local-mobile',
+  'mobile-vault',
+  'vault-mobile',
+  'release-mobile',
+];
+
 let _currentScenario = 'daily';
 let _segWidget = null;
+let _explainAnimTimer = null;
 
 function setSvgMultilineText(textEl, str) {
   if (!textEl) return;
@@ -90,9 +104,10 @@ function mountScenarioTabs() {
   mount.appendChild(_segWidget.element);
 }
 
-export function selectArchScenario(scenario) {
+export function selectArchScenario(scenario, { animate = true } = {}) {
   const mapped = SCENARIO_ALIASES[scenario] || scenario;
   const key = ARCH_SCENARIOS[mapped] ? mapped : 'daily';
+  const changed = key !== _currentScenario;
   _currentScenario = key;
   const cfg = ARCH_SCENARIOS[key];
 
@@ -105,19 +120,58 @@ export function selectArchScenario(scenario) {
     if (cfg.nodes[n]) el.classList.add(cfg.nodes[n]);
   });
 
-  ['local-vault', 'vault-release', 'local-mobile', 'mobile-vault', 'vault-mobile', 'release-mobile'].forEach((e) => {
-    const el = $(`arch-path-${e}`);
-    if (!el) return;
-    el.classList.remove('is-active', 'is-warn', 'is-danger');
+  ARCH_EDGES.forEach((e) => {
+    const flowEl = $(`arch-path-${e}`);
+    const railEl = $(`arch-rail-${e}`);
     const stateCls = cfg.edges[e];
-    if (stateCls) el.classList.add(stateCls);
-    el.setAttribute('marker-end', EDGE_MARKER_MAP[stateCls] || 'url(#arch-arrow-idle)');
+
+    if (railEl) {
+      railEl.classList.remove('is-active', 'is-warn', 'is-danger');
+      if (stateCls) {
+        railEl.classList.add(stateCls);
+        railEl.removeAttribute('marker-end');
+      } else {
+        railEl.setAttribute('marker-end', 'url(#arch-arrow-idle)');
+      }
+    }
+
+    if (flowEl) {
+      flowEl.classList.remove('is-active', 'is-warn', 'is-danger');
+      if (stateCls) {
+        flowEl.classList.add(stateCls);
+        flowEl.setAttribute('marker-end', EDGE_MARKER_MAP[stateCls] || 'url(#arch-arrow-idle)');
+      } else if (railEl) {
+        flowEl.removeAttribute('marker-end');
+      } else {
+        flowEl.setAttribute('marker-end', 'url(#arch-arrow-idle)');
+      }
+    }
   });
+
+  const explainEl = $('arch-explain') || document.querySelector('.arch-explain');
+  if (explainEl) {
+    explainEl.dataset.tone = cfg.tone || 'ok';
+  }
 
   const titleEl = $('arch-sc-title');
   const descEl = $('arch-sc-desc');
   if (titleEl) titleEl.textContent = t(`arch.sc_${key}_title`);
   if (descEl) descEl.textContent = t(`arch.sc_${key}_desc`);
+
+  const innerEl = $('arch-explain-inner');
+  if (innerEl && animate && changed) {
+    if (_explainAnimTimer !== null) {
+      window.clearTimeout(_explainAnimTimer);
+      _explainAnimTimer = null;
+    }
+    innerEl.classList.remove('is-entering', 'is-swapping');
+    void innerEl.offsetWidth;
+    innerEl.classList.add('is-entering');
+    _explainAnimTimer = window.setTimeout(() => {
+      _explainAnimTimer = null;
+      innerEl.classList.remove('is-entering');
+    }, 220);
+  }
 }
 
 export function renderArchModal() {
@@ -136,7 +190,7 @@ export function renderArchModal() {
   setText('arch-svg-mobile', 'arch.svg_mobile');
   setSvgMultilineText($('arch-svg-mobile-sub'), t('arch.svg_mobile_sub'));
 
-  selectArchScenario(_currentScenario);
+  selectArchScenario(_currentScenario, { animate: false });
 }
 
 export function openArchModal() {

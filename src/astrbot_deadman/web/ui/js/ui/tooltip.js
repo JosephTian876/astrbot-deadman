@@ -93,44 +93,47 @@ function positionPortal(targetEl, preferredPlacement = 'top') {
   const rect = targetEl.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return;
 
-  // Reset position to measure true natural dimensions
+  // Reset position & read unscaled layout box (unaffected by CSS scale(0.97)!)
   _portalEl.style.left = '0px';
   _portalEl.style.top = '0px';
-  const tipRect = _portalEl.getBoundingClientRect();
+  const tipW = _portalEl.offsetWidth;
+  const tipH = _portalEl.offsetHeight;
   const vw = window.innerWidth;
   const vh = window.innerHeight;
 
   let placement = preferredPlacement;
-  if (placement === 'top' && rect.top - tipRect.height - TRIGGER_GAP < VIEWPORT_MARGIN) {
+  if (placement === 'top' && rect.top - tipH - TRIGGER_GAP < VIEWPORT_MARGIN) {
     placement = 'bottom';
-  } else if (placement === 'bottom' && rect.bottom + tipRect.height + TRIGGER_GAP > vh - VIEWPORT_MARGIN) {
+  } else if (placement === 'bottom' && rect.bottom + tipH + TRIGGER_GAP > vh - VIEWPORT_MARGIN) {
     placement = 'top';
-  } else if (placement === 'left' && rect.left - tipRect.width - TRIGGER_GAP < VIEWPORT_MARGIN) {
+  } else if (placement === 'left' && rect.left - tipW - TRIGGER_GAP < VIEWPORT_MARGIN) {
     placement = 'right';
-  } else if (placement === 'right' && rect.right + tipRect.width + TRIGGER_GAP > vw - VIEWPORT_MARGIN) {
+  } else if (placement === 'right' && rect.right + tipW + TRIGGER_GAP > vw - VIEWPORT_MARGIN) {
     placement = 'left';
   }
+
+  _portalEl.dataset.placement = placement;
 
   let left = 0;
   let top = 0;
 
   if (placement === 'top') {
-    left = rect.left + rect.width / 2 - tipRect.width / 2;
-    top = rect.top - tipRect.height - TRIGGER_GAP;
+    left = rect.left + rect.width / 2 - tipW / 2;
+    top = rect.top - tipH - TRIGGER_GAP;
   } else if (placement === 'bottom') {
-    left = rect.left + rect.width / 2 - tipRect.width / 2;
+    left = rect.left + rect.width / 2 - tipW / 2;
     top = rect.bottom + TRIGGER_GAP;
   } else if (placement === 'left') {
-    left = rect.left - tipRect.width - TRIGGER_GAP;
-    top = rect.top + rect.height / 2 - tipRect.height / 2;
+    left = rect.left - tipW - TRIGGER_GAP;
+    top = rect.top + rect.height / 2 - tipH / 2;
   } else {
     left = rect.right + TRIGGER_GAP;
-    top = rect.top + rect.height / 2 - tipRect.height / 2;
+    top = rect.top + rect.height / 2 - tipH / 2;
   }
 
   // Clamp strictly inside viewport bounds so tooltip NEVER clips off-screen
-  left = Math.max(VIEWPORT_MARGIN, Math.min(left, vw - tipRect.width - VIEWPORT_MARGIN));
-  top = Math.max(VIEWPORT_MARGIN, Math.min(top, vh - tipRect.height - VIEWPORT_MARGIN));
+  left = Math.max(VIEWPORT_MARGIN, Math.min(left, vw - tipW - VIEWPORT_MARGIN));
+  top = Math.max(VIEWPORT_MARGIN, Math.min(top, vh - tipH - VIEWPORT_MARGIN));
 
   _portalEl.style.left = `${Math.round(left)}px`;
   _portalEl.style.top = `${Math.round(top)}px`;

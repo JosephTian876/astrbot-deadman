@@ -28,6 +28,7 @@ import {
   evaluatePassphraseStrength,
   wirePasswordToggle,
   refreshPasswordToggles,
+  flashCopyButton,
 } from '../format.js';
 
 const $ = (id) => document.getElementById(id);
@@ -781,16 +782,26 @@ async function handleClearPassphrase() {
 
 async function handleTestGithub() {
   const btn = $('btn-test-github');
-  if (btn) btn.disabled = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add('is-loading');
+  }
   const gh = store.getState().draft.github;
-  const res = await api.postAction('test-github', {
-    proxy_mode: gh.proxy_mode,
-    proxy_url: gh.proxy_mode === 'custom' ? gh.proxy_url.trim() : '',
-  });
-  if (btn) btn.disabled = false;
+  let res;
+  try {
+    res = await api.postAction('test-github', {
+      proxy_mode: gh.proxy_mode,
+      proxy_url: gh.proxy_mode === 'custom' ? gh.proxy_url.trim() : '',
+    });
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove('is-loading');
+    }
+  }
 
   const box = $('proxy-test-result');
-  if (box) {
+  if (box && res) {
     const d = res.data || {};
     const ok = Boolean(res.ok && d.ok !== false);
     box.className = `proxy-test-result mono ${ok ? 'is-ok' : 'is-danger'}`;
@@ -1360,7 +1371,18 @@ export function initRules({ onRefresh, confirmDialog } = {}) {
       ev.stopPropagation();
       const endpoint = `${window.location.origin}/api/webhooks/keepalive`;
       const ok = await api.copyText(endpoint);
+      flashCopyButton(copyKaBtn, ok);
       showToast(t(ok ? 'toast.copy_ok' : 'toast.copy_fail'), ok ? 'ok' : 'warn', 2200);
+    });
+  }
+
+  const rulesView = $('view-rules');
+  if (rulesView) {
+    rulesView.addEventListener('click', (ev) => {
+      if (ev.target instanceof Element && ev.target.closest('.term-help')) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
     });
   }
 

@@ -36,8 +36,13 @@
   border-color: var(--border-strong);
 }
 
+.gate-card.is-passed {
+  border-left: 3px solid var(--ok-solid);
+}
+
 .gate-card.is-failed {
   border-color: var(--danger-border);
+  border-left: 3px solid var(--danger-solid);
 }
 
 .gate-top {
@@ -368,15 +373,36 @@
 }
 
 /* ==========================================================================
-   2-Zone Wizard Stepper & Body
+   2-Zone Wizard Stepper, GPU Progress Track, Step Glide & Step 4 Summary
    ========================================================================== */
 .wizard-stepper {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border-bottom: 1px solid var(--border-hairline);
   background: var(--surface-inset);
   flex-shrink: 0;
 }
+
+.wizard-progress-fill {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 2px;
+  background: var(--led-ok);
+  transform-origin: left center;
+  transform: scaleX(0.25);
+  transition: transform var(--dur-base) var(--ease-out-expo);
+  pointer-events: none;
+  z-index: 2;
+  will-change: transform;
+}
+
+.wizard-stepper[data-step="1"] .wizard-progress-fill { transform: scaleX(0.25); }
+.wizard-stepper[data-step="2"] .wizard-progress-fill { transform: scaleX(0.5); }
+.wizard-stepper[data-step="3"] .wizard-progress-fill { transform: scaleX(0.75); }
+.wizard-stepper[data-step="4"] .wizard-progress-fill { transform: scaleX(1); }
 
 .wiz-step-tab {
   appearance: none;
@@ -412,8 +438,75 @@
 
 .wiz-step-tab.is-done { color: var(--ok-text); }
 
+.wiz-step-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-panel);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background-color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    color var(--dur-fast) ease;
+}
+
+.wiz-step-tab.is-active .wiz-step-badge {
+  background: var(--text-primary);
+  border-color: var(--text-primary);
+  color: var(--surface-panel);
+}
+
+.wiz-step-tab.is-done .wiz-step-badge {
+  background: var(--badge-done-bg);
+  border-color: var(--badge-done-bg);
+  color: var(--badge-done-ink);
+}
+
+.wiz-step-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .wizard-body {
   min-height: 320px;
+}
+
+@keyframes wizStepFwd {
+  from {
+    opacity: 0;
+    transform: translate3d(8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes wizStepBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.wizard-body[data-dir="fwd"] .wiz-pane:not(.is-hidden) {
+  animation: wizStepFwd 160ms var(--ease-out-expo) both;
+}
+
+.wizard-body[data-dir="back"] .wiz-pane:not(.is-hidden) {
+  animation: wizStepBack 160ms var(--ease-out-expo) both;
 }
 
 .wiz-action-row {
@@ -433,10 +526,113 @@
   gap: 8px;
 }
 
+/* Step 4 Configuration Readiness Summary Card */
+.wiz-summary-card {
+  padding: 14px 16px;
+  background: linear-gradient(105deg, var(--ok-bg) 0%, var(--surface-inset) 54%);
+  border: 1px solid var(--ok-border);
+  border-left: 3px solid var(--led-ok);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.wiz-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.wiz-summary-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wiz-summary-title-row .icon-svg {
+  color: var(--ok-text);
+}
+
+.wiz-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.wiz-summary-item {
+  padding: 9px 11px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.wiz-summary-item.is-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.wiz-summary-label,
+.wiz-summary-k {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wiz-summary-val,
+.wiz-summary-v {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.wiz-summary-item.is-warn .wiz-summary-val,
+.wiz-summary-item.is-warn .wiz-summary-v {
+  color: var(--warn-text);
+}
+
 .wiz-rehearse-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+
+.wiz-rehearse-card {
+  padding: 12px 14px;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  text-align: left;
+  gap: 4px;
+}
+
+.wiz-rehearse-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.wiz-rehearse-sub {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 /* Custom Accessible Webhook Provider Grid (Replaces Ugly Native <select>) */
@@ -464,7 +660,8 @@
   transition:
     border-color var(--dur-fast) ease,
     background-color var(--dur-fast) ease,
-    color var(--dur-fast) ease;
+    color var(--dur-fast) ease,
+    transform var(--dur-instant) var(--ease-mechanical);
 }
 
 /* Balance 10-tile grid flush on 3-col desktop (zero orphan gap) */
@@ -478,6 +675,10 @@
   color: var(--text-primary);
 }
 
+.provider-tile:active {
+  transform: scale(0.98);
+}
+
 .provider-tile.is-selected {
   border-color: var(--info-border);
   background: var(--info-bg);
@@ -486,12 +687,15 @@
 }
 
 /* ==========================================================================
-   Animated SVG Architecture Diagram (Signal-Flow Stroke Pulse)
+   Flagship Animated SVG Architecture Diagram (Dot-Matrix + Dual Conduits)
    ========================================================================== */
 .arch-stage {
   padding: 12px;
   overflow-x: auto;
-  background: var(--surface-well);
+  background:
+    radial-gradient(circle, var(--arch-grid-dot) 1px, transparent 1px),
+    var(--surface-well);
+  background-size: 16px 16px, 100% 100%;
 }
 
 .arch-svg {
@@ -501,29 +705,115 @@
   display: block;
 }
 
-.arch-node rect {
+.arch-node {
+  opacity: 0.56;
+  transition: opacity 220ms var(--ease-out-expo);
+}
+
+.arch-node.is-active,
+.arch-node.is-warn,
+.arch-node.is-danger {
+  opacity: 1;
+}
+
+.arch-node .arch-card-bg,
+.arch-node > rect:first-of-type {
   fill: var(--surface-panel);
   stroke: var(--border-strong);
   stroke-width: 1.5;
   transition: stroke var(--dur-base) ease, fill var(--dur-base) ease, filter var(--dur-base) ease;
 }
 
-.arch-node.is-active rect {
+.arch-node.is-active .arch-card-bg,
+.arch-node.is-active > rect:first-of-type {
+  fill: var(--arch-fill-ok);
   stroke: var(--led-ok);
-  stroke-width: 2.2;
+  stroke-width: 2;
   filter: drop-shadow(0 0 8px var(--arch-glow-ok));
 }
 
-.arch-node.is-warn rect {
+.arch-node.is-warn .arch-card-bg,
+.arch-node.is-warn > rect:first-of-type {
+  fill: var(--arch-fill-warn);
   stroke: var(--led-warn);
-  stroke-width: 2.2;
+  stroke-width: 2;
   filter: drop-shadow(0 0 8px var(--arch-glow-warn));
 }
 
-.arch-node.is-danger rect {
+.arch-node.is-danger .arch-card-bg,
+.arch-node.is-danger > rect:first-of-type {
+  fill: var(--arch-fill-danger);
   stroke: var(--led-danger);
-  stroke-width: 2.2;
+  stroke-width: 2;
   filter: drop-shadow(0 0 10px var(--arch-glow-danger));
+}
+
+.arch-card-header {
+  fill: var(--surface-inset);
+  stroke: none;
+  pointer-events: none;
+}
+
+.arch-card-divider {
+  stroke: var(--border-hairline);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.arch-led-halo {
+  fill: transparent;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: fill var(--dur-base) ease, opacity var(--dur-base) ease;
+}
+
+.arch-led-dot {
+  fill: var(--led-idle);
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: fill var(--dur-base) ease;
+}
+
+.arch-node.is-active .arch-led-dot {
+  fill: var(--led-ok);
+}
+
+.arch-node.is-active .arch-led-halo {
+  fill: var(--arch-glow-ok);
+  opacity: 0.9;
+  animation: archLedPulse 2.2s ease-in-out infinite;
+}
+
+.arch-node.is-warn .arch-led-dot {
+  fill: var(--led-warn);
+}
+
+.arch-node.is-warn .arch-led-halo {
+  fill: var(--arch-glow-warn);
+  opacity: 0.95;
+  animation: archLedPulse 1.7s ease-in-out infinite;
+}
+
+.arch-node.is-danger .arch-led-dot {
+  fill: var(--led-danger);
+}
+
+.arch-node.is-danger .arch-led-halo {
+  fill: var(--arch-glow-danger);
+  opacity: 1;
+  animation: archLedPulse 1.25s ease-in-out infinite;
+}
+
+@keyframes archLedPulse {
+  0%, 100% {
+    opacity: 0.92;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.28;
+    transform: scale(1.38);
+  }
 }
 
 .arch-node-code {
@@ -543,7 +833,61 @@
   font-size: 10px;
 }
 
-.arch-edge {
+/* Dual-Layer Directional Energy Conduits */
+.arch-edge-rail {
+  fill: none;
+  stroke: var(--arch-rail-stroke);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  transition: stroke var(--dur-base) ease, opacity var(--dur-base) ease;
+}
+
+.arch-edge-rail.is-active {
+  stroke: var(--ok-border);
+}
+
+.arch-edge-rail.is-warn {
+  stroke: var(--warn-border);
+}
+
+.arch-edge-rail.is-danger {
+  stroke: var(--danger-border);
+}
+
+.arch-edge-flow {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 2.4;
+  stroke-dasharray: 12 22;
+  stroke-linecap: round;
+  opacity: 0;
+  transition: stroke var(--dur-base) ease, opacity var(--dur-base) ease;
+}
+
+.arch-edge-flow.is-active,
+.arch-edge-flow.is-warn,
+.arch-edge-flow.is-danger {
+  opacity: 1;
+  animation: archSignalFlow 0.95s linear infinite;
+}
+
+.arch-edge-flow.is-active {
+  stroke: var(--led-ok);
+  filter: drop-shadow(0 0 4px var(--arch-glow-ok));
+}
+
+.arch-edge-flow.is-warn {
+  stroke: var(--led-warn);
+  filter: drop-shadow(0 0 4px var(--arch-glow-warn));
+}
+
+.arch-edge-flow.is-danger {
+  stroke: var(--led-danger);
+  filter: drop-shadow(0 0 5px var(--arch-glow-danger));
+}
+
+/* Fallback for single-layer .arch-edge paths */
+.arch-edge:not(.arch-edge-flow) {
   fill: none;
   stroke: var(--border-strong);
   color: var(--border-strong);
@@ -553,33 +897,34 @@
   transition: stroke var(--dur-base) ease, color var(--dur-base) ease, stroke-width var(--dur-base) ease, opacity var(--dur-base) ease;
 }
 
-.arch-edge.is-active,
-.arch-edge.is-warn,
-.arch-edge.is-danger {
+.arch-edge:not(.arch-edge-flow).is-active,
+.arch-edge:not(.arch-edge-flow).is-warn,
+.arch-edge:not(.arch-edge-flow).is-danger {
   opacity: 1;
   stroke-width: 2.5;
-  stroke-dasharray: 8 6;
-  animation: archSignalFlow 1.05s linear infinite;
+  stroke-dasharray: 12 22;
+  stroke-linecap: round;
+  animation: archSignalFlow 0.95s linear infinite;
 }
 
-.arch-edge.is-active {
+.arch-edge:not(.arch-edge-flow).is-active {
   stroke: var(--led-ok);
   color: var(--led-ok);
 }
 
-.arch-edge.is-warn {
+.arch-edge:not(.arch-edge-flow).is-warn {
   stroke: var(--led-warn);
   color: var(--led-warn);
 }
 
-.arch-edge.is-danger {
+.arch-edge:not(.arch-edge-flow).is-danger {
   stroke: var(--led-danger);
   color: var(--led-danger);
 }
 
 @keyframes archSignalFlow {
   from {
-    stroke-dashoffset: 28;
+    stroke-dashoffset: 34;
   }
   to {
     stroke-dashoffset: 0;
@@ -588,7 +933,50 @@
 
 .arch-explain {
   padding: 12px 14px;
-  min-height: 76px;
+  min-height: 88px;
+  border-left: 3px solid var(--border-strong);
+  transition: border-left-color var(--dur-base) ease;
+}
+
+.arch-explain[data-tone="ok"] {
+  border-left-color: var(--led-ok);
+}
+
+.arch-explain[data-tone="warn"] {
+  border-left-color: var(--led-warn);
+}
+
+.arch-explain[data-tone="danger"] {
+  border-left-color: var(--led-danger);
+}
+
+.arch-explain-inner,
+#arch-explain-inner {
+  transition:
+    opacity 160ms var(--ease-out-expo),
+    transform 160ms var(--ease-out-expo);
+}
+
+.arch-explain-inner.is-swapping,
+#arch-explain-inner.is-swapping {
+  opacity: 0;
+  transform: translate3d(0, 4px, 0);
+}
+
+@keyframes archExplainFade {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.arch-explain-inner.is-entering,
+#arch-explain-inner.is-entering {
+  animation: archExplainFade 160ms var(--ease-out-expo) both;
 }
 
 .arch-explain strong {
@@ -794,7 +1182,8 @@ body.has-dirty-bar .toast-stack {
 
 @media (max-width: 639px) {
   .gates-grid,
-  .wiz-rehearse-grid {
+  .wiz-rehearse-grid,
+  .wiz-summary-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -848,6 +1237,12 @@ body.has-dirty-bar .toast-stack {
     min-width: 0;
     width: 100%;
     height: auto;
+  }
+}
+
+@media (max-width: 560px) {
+  .arch-explain {
+    min-height: 172px;
   }
 }
 

@@ -69,6 +69,7 @@ const _ctx = {
   confirmDialog: null,
   onSwitchView: null,
   onSetCoverOpen: null,
+  onTriggerBackup: null,
   onJumpToProxy: null,
   onOpenWizard: null,
 };
@@ -477,6 +478,18 @@ export function renderSealView() {
       ? `${t('audit.pass_title')} (${formatLocalDateTime(audit.created_at_utc, true)})`
       : t('audit.wait_sub');
   }
+  const btnStep1 = $('btn-step1-action');
+  if (btnStep1) {
+    if (audit.available) {
+      btnStep1.textContent = t('seal.step1_btn');
+      btnStep1.setAttribute('data-goto', 'audit');
+      btnStep1.classList.remove('hw-btn-primary');
+    } else {
+      btnStep1.textContent = t('seal.step1_btn_build');
+      btnStep1.removeAttribute('data-goto');
+      btnStep1.classList.add('hw-btn-primary');
+    }
+  }
 
   const repoOk = Boolean(repo.reachable && repo.is_private === true);
   if ($('step-2-led')) $('step-2-led').className = `led ${repoOk ? 'led-ok' : repo.is_private === false ? 'led-danger' : 'led-warn'}`;
@@ -548,6 +561,7 @@ export function initSeal(callbacks = {}) {
   _ctx.confirmDialog = callbacks.confirmDialog || null;
   _ctx.onSwitchView = callbacks.onSwitchView || null;
   _ctx.onSetCoverOpen = callbacks.onSetCoverOpen || null;
+  _ctx.onTriggerBackup = callbacks.onTriggerBackup || null;
   _ctx.onJumpToProxy = callbacks.onJumpToProxy || null;
   _ctx.onOpenWizard = callbacks.onOpenWizard || null;
 
@@ -586,6 +600,16 @@ export function initSeal(callbacks = {}) {
     });
   }
 
+  bind('btn-step1-action', () => {
+    const audit = store.getState().bootstrap?.audit || {};
+    if (audit.available) {
+      if (typeof _ctx.onSwitchView === 'function') _ctx.onSwitchView('audit');
+    } else if (typeof _ctx.onTriggerBackup === 'function') {
+      _ctx.onTriggerBackup();
+    } else if (typeof _ctx.onSwitchView === 'function') {
+      _ctx.onSwitchView('overview');
+    }
+  });
   bind('btn-step2-fix', () => {
     const slug = (store.getState().repo?.slug || '').trim();
     if (!slug && typeof _ctx.onOpenWizard === 'function') {

@@ -10,6 +10,7 @@
 import * as api from '../api.js';
 import * as store from '../store.js';
 import { t, getLang } from '../i18n.js';
+import { createIcon, mountIcon } from '../icons.js';
 import { showToast } from '../ui/toast.js';
 import {
   clearEl,
@@ -17,6 +18,7 @@ import {
   formatLocalDateTime,
   formatNumber,
   setTag,
+  flashCopyButton,
 } from '../format.js';
 
 const $ = (id) => document.getElementById(id);
@@ -96,16 +98,26 @@ export function renderAuditView() {
   const heroLed = $('audit-hero-led');
   const heroTitle = $('audit-hero-title');
   const heroSub = $('audit-hero-sub');
+  const summaryEl = $('audit-verdict-summary');
   const genAt = $('audit-generated-at');
   const ratioBadge = $('audit-ratio-badge');
   const encBadge = $('audit-encrypted-badge');
   const hitsBadge = $('audit-hits-badge');
 
   if (!audit.available) {
-    if (heroCard) heroCard.classList.remove('is-failed');
-    if (heroLed) heroLed.className = 'led led-idle';
+    if (heroCard) {
+      heroCard.classList.remove('is-passed', 'is-failed');
+    }
+    if (heroLed) {
+      heroLed.className = 'audit-verdict-seal';
+      mountIcon(heroLed, 'shield', { size: 18 });
+    }
     if (heroTitle) heroTitle.textContent = t('audit.wait_title');
     if (heroSub) heroSub.textContent = t('audit.wait_sub');
+    if (summaryEl) {
+      clearEl(summaryEl);
+      summaryEl.classList.add('is-hidden');
+    }
     if (genAt) genAt.textContent = t('audit.time_label', { time: '--' });
     if (ratioBadge) {
       ratioBadge.textContent = '-- / 7';
@@ -115,10 +127,45 @@ export function renderAuditView() {
     setTag(hitsBadge, '--', 'tag-neutral');
   } else {
     const ok = Boolean(audit.passed);
-    if (heroCard) heroCard.classList.toggle('is-failed', !ok);
-    if (heroLed) heroLed.className = `led ${ok ? 'led-ok' : 'led-danger led-pulse'}`;
+    if (heroCard) {
+      heroCard.classList.toggle('is-passed', ok);
+      heroCard.classList.toggle('is-failed', !ok);
+    }
+    if (heroLed) {
+      heroLed.className = `audit-verdict-seal ${ok ? 'is-passed' : 'is-failed'}`;
+      mountIcon(heroLed, ok ? 'shield-check' : 'shield-alert', { size: 18 });
+    }
     if (heroTitle) heroTitle.textContent = ok ? t('audit.pass_title') : t('audit.fail_title');
     if (heroSub) heroSub.textContent = ok ? t('audit.pass_sub') : t('audit.fail_sub');
+    if (summaryEl) {
+      clearEl(summaryEl);
+      summaryEl.classList.remove('is-hidden');
+      const archCfg = cfg.archive || {};
+      const addChip = (text, cls) => {
+        const chip = document.createElement('span');
+        chip.className = `tag mono ${cls}`;
+        chip.textContent = text;
+        summaryEl.appendChild(chip);
+      };
+
+      if (archCfg.adapter === 'folder') {
+        addChip(t('audit.summary_folder'), 'tag-neutral');
+      } else {
+        const ab = archCfg.astrbot || {};
+        const wlCount = Array.isArray(ab.whitelist_groups) ? ab.whitelist_groups.length : 0;
+        addChip(t('audit.summary_groups', { n: wlCount }), 'tag-neutral');
+        const privPolicy = audit.private_chat_policy || ab.private_chat_policy || 'strip_all';
+        const privCls = privPolicy === 'strip_all' ? 'tag-ok' : privPolicy === 'whitelist_only' ? 'tag-info' : 'tag-warn';
+        addChip(t('audit.summary_private', { policy: getLocalizedPolicyLabel(privPolicy) }), privCls);
+      }
+
+      const hits = audit.total_hits || 0;
+      addChip(t('audit.summary_leaks', { hits }), hits === 0 ? 'tag-ok' : 'tag-danger');
+      addChip(
+        audit.encrypted ? t('audit.encrypted_yes') : t('audit.encrypted_no'),
+        audit.encrypted ? 'tag-ok' : 'tag-neutral'
+      );
+    }
     if (genAt) genAt.textContent = t('audit.time_label', { time: formatLocalDateTime(audit.created_at_utc) });
     if (ratioBadge) {
       ratioBadge.textContent = `${passedCount} / ${gates.length || 7}`;
@@ -147,7 +194,7 @@ export function renderAuditView() {
     displayGates.forEach((g) => {
       const card = document.createElement('article');
       const hasVal = g.passed !== null && g.passed !== undefined;
-      card.className = `panel gate-card${hasVal && !g.passed ? ' is-failed' : ''}`;
+      card.className = `panel gate-card${!hasVal ? '' : g.passed ? ' is-passed' : ' is-failed'}`;
 
       const top = document.createElement('div');
       top.className = 'gate-top';
@@ -166,7 +213,16 @@ export function renderAuditView() {
 
       const badge = document.createElement('span');
       badge.className = `tag mono ${!hasVal ? 'tag-neutral' : g.passed ? 'tag-ok' : 'tag-danger'}`;
-      badge.textContent = !hasVal ? '--' : g.passed ? t('audit.gate_pass') : t('audit.gate_fail');
+      if (!hasVal) {
+        badge.textContent = '--';
+      } else if (g.passed) {
+        badge.appendChild(createIcon('check', { size: 11, strokeWidth: 2.3 }));
+        const lbl = document.createElement('span');
+        lbl.textContent = t('audit.gate_pass');
+        badge.appendChild(lbl);
+      } else {
+        badge.textContent = t('audit.gate_fail');
+      }
 
       top.appendChild(titleSpan);
       top.appendChild(badge);
@@ -174,7 +230,13 @@ export function renderAuditView() {
 
       const val = document.createElement('div');
       val.className = `gate-val mono ${!hasVal ? '' : g.passed ? 'is-ok' : 'is-danger'}`;
-      val.textContent = hasVal ? `${g.hits ?? 0} ${t('common.hits_unit')}` : '--';
+      if (!hasVal) {
+        val.textContent = '--';
+      } else if (g.passed) {
+        val.textContent = t('audit.gate_zero_leaks');
+      } else {
+        val.textContent = t('audit.gate_risk_hits', { hits: g.hits ?? 0 });
+      }
       card.appendChild(val);
 
       // Gate 3 policy-scoped indicator pill
@@ -242,6 +304,7 @@ export function initAudit({ onRerunAudit } = {}) {
   if (copyBtn) {
     copyBtn.addEventListener('click', async () => {
       const ok = await api.copyText(copyBtn.dataset.sha);
+      flashCopyButton(copyBtn, ok);
       showToast(t(ok ? 'toast.copy_ok' : 'toast.copy_fail'), ok ? 'ok' : 'warn', 2200);
     });
   }

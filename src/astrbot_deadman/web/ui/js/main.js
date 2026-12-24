@@ -74,6 +74,7 @@ const LOCAL_ACTIVITY_THROTTLE_MS = 1000;
 
 const _app = {
   theme: 'dark',
+  themeSwitchRaf: null,
   isRefreshing: false,
   initialLangAdopted: false,
   onboardingAutoOpened: false,
@@ -217,10 +218,25 @@ function applyTheme(theme, persist = true) {
   hideTooltip();
   const normalized = theme === 'light' ? 'light' : 'dark';
   _app.theme = normalized;
-  document.documentElement.dataset.theme = normalized;
+  const root = document.documentElement;
+  if (root.dataset.theme !== normalized) {
+    if (_app.themeSwitchRaf !== null) {
+      window.cancelAnimationFrame(_app.themeSwitchRaf);
+      _app.themeSwitchRaf = null;
+    }
+    root.classList.add('is-theme-switching');
+    root.dataset.theme = normalized;
+    void root.offsetHeight;
+    _app.themeSwitchRaf = window.requestAnimationFrame(() => {
+      _app.themeSwitchRaf = null;
+      root.classList.remove('is-theme-switching');
+    });
+  } else {
+    root.dataset.theme = normalized;
+  }
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
-    metaTheme.setAttribute('content', normalized === 'light' ? '#e7e9ee' : '#0b0c10');
+    metaTheme.setAttribute('content', normalized === 'light' ? '#eceae4' : '#0b0c10');
   }
   const lbl = $('theme-toggle-text');
   if (lbl) {
@@ -551,9 +567,20 @@ function renderSaveBar() {
   if (tagsHost) {
     clearEl(tagsHost);
     dirtySections.forEach((sec) => {
-      const tag = document.createElement('span');
+      const tag = document.createElement('button');
+      tag.type = 'button';
       tag.className = 'save-bar-tag mono';
+      tag.dataset.section = sec;
       tag.textContent = t(`savebar.section.${sec}`);
+      tag.addEventListener('click', () => {
+        const targetId = `sec-${sec}`;
+        if (store.getState().activeView !== 'rules') {
+          switchView('rules');
+          window.setTimeout(() => jumpToSection(targetId), 80);
+        } else {
+          jumpToSection(targetId);
+        }
+      });
       tagsHost.appendChild(tag);
     });
   }
@@ -694,6 +721,7 @@ function bindGlobalEvents() {
   });
 
   document.querySelectorAll('[data-goto]').forEach((btn) => {
+    if (btn.id === 'btn-step1-action') return;
     btn.addEventListener('click', () => switchView(btn.dataset.goto));
   });
 
@@ -780,6 +808,7 @@ function init() {
     onRefresh: loadBootstrap,
     onOpenArmModal: openArmModal,
     onRequestDisarm: requestDisarm,
+    onSwitchView: switchView,
   });
 
   initRules({
@@ -792,6 +821,10 @@ function init() {
     confirmDialog,
     onSwitchView: switchView,
     onSetCoverOpen: setCoverOpen,
+    onTriggerBackup() {
+      switchView('overview');
+      triggerBackupSync('main');
+    },
     onJumpToProxy() {
       switchView('rules');
       window.setTimeout(() => jumpToSection('sec-proxy'), 120);

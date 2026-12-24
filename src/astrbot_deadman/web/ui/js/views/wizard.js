@@ -15,6 +15,7 @@
 import * as api from '../api.js';
 import * as store from '../store.js';
 import { t, getLang } from '../i18n.js';
+import { createIcon } from '../icons.js';
 import { createSegmented } from '../ui/segmented.js';
 import { openModal, closeModal } from '../ui/modal.js';
 import { showToast } from '../ui/toast.js';
@@ -22,6 +23,7 @@ import { mountScopePicker } from '../components/scope-picker.js';
 import {
   clearEl,
   clamp,
+  formatPopupShort,
   setTag,
   wirePasswordToggle,
   refreshPasswordToggles,
@@ -131,13 +133,146 @@ function updateFooterForStep() {
   if (finishBtn) finishBtn.classList.toggle('is-hidden', step < 4);
 }
 
+function renderWizardSummaryCard() {
+  const card = $('wiz-summary-card');
+  if (!card) return;
+  clearEl(card);
+
+  const st = store.getState();
+  const d = st.draft;
+  const b = st.bootstrap || {};
+  const audit = st.audit || b.audit || {};
+  const status = st.status || b.status || {};
+  const repoSlug = ($('wiz-repo-slug')?.value || '').trim() || d.github.repo || st.repo?.slug || '';
+
+  // Header
+  const head = document.createElement('div');
+  head.className = 'wiz-summary-head';
+
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'wiz-summary-title-row';
+  titleWrap.appendChild(createIcon('check-circle', { size: 15 }));
+  const titleSpan = document.createElement('span');
+  titleSpan.textContent = t('wizard.s4_summary_title');
+  titleWrap.appendChild(titleSpan);
+
+  const modeBadge = document.createElement('span');
+  modeBadge.className = `tag mono ${status.armed ? 'tag-danger' : 'tag-ok'}`;
+  modeBadge.textContent = status.armed ? t('top.mode_armed') : t('wizard.s4_summary_badge');
+
+  head.appendChild(titleWrap);
+  head.appendChild(modeBadge);
+  card.appendChild(head);
+
+  // 2x2 Live Configuration Recap Grid
+  const grid = document.createElement('div');
+  grid.className = 'wiz-summary-grid';
+
+  const addItem = (labelKey, valueText, ledCls = 'led-ok', isWarn = false) => {
+    const item = document.createElement('div');
+    item.className = `wiz-summary-item${isWarn ? ' is-warn' : ''}`;
+
+    const kEl = document.createElement('span');
+    kEl.className = 'wiz-summary-k';
+    const led = document.createElement('span');
+    led.className = `led ${ledCls}`;
+    led.setAttribute('aria-hidden', 'true');
+    const kTxt = document.createElement('span');
+    kTxt.textContent = t(labelKey);
+    kEl.appendChild(led);
+    kEl.appendChild(kTxt);
+
+    const vEl = document.createElement('span');
+    vEl.className = 'wiz-summary-v mono';
+    vEl.textContent = valueText;
+
+    item.appendChild(kEl);
+    item.appendChild(vEl);
+    grid.appendChild(item);
+  };
+
+  // 1. Scope
+  if (d.archive.adapter === 'folder') {
+    const modeLabel = d.archive.folder.pii_mode === 'scrub_and_audit'
+      ? t('archive.scope_folder_scrub')
+      : t('archive.scope_folder_scan');
+    addItem('wizard.s4_sum_scope', t('wizard.s4_scope_folder', { mode: modeLabel }), 'led-ok');
+  } else {
+    const ab = d.archive.astrbot;
+    const wl = Array.isArray(ab.whitelist_groups) ? ab.whitelist_groups.length : 0;
+    const priv = t(`private.mode.${ab.private_chat_policy || 'strip_all'}_short`);
+    const plugins = (st.discovered.adapter === 'astrbot' && st.discovered.data && Array.isArray(st.discovered.data.plugins))
+      ? st.discovered.data.plugins.length
+      : Object.keys(ab.plugin_policies || {}).length;
+    addItem('wizard.s4_sum_scope', t('wizard.s4_scope_astrbot', { wl, priv, plugins }), 'led-ok');
+  }
+
+  // 2. Cloud Vault
+  if (repoSlug) {
+    addItem('wizard.s4_sum_vault', t('wizard.s4_vault_ok', { repo: repoSlug, h: _ctx.intervalHours }), 'led-ok');
+  } else {
+    addItem('wizard.s4_sum_vault', t('wizard.s4_vault_unset'), 'led-warn', true);
+  }
+
+  // 3. First Pack & Audit
+  if (audit.available) {
+    const gates = Array.isArray(audit.gates) ? audit.gates : [];
+    const passed = gates.filter((g) => g.passed).length;
+    const total = gates.length || 7;
+    if (audit.passed) {
+      addItem('wizard.s4_sum_audit', t('wizard.s4_audit_pass', { passed, total }), 'led-ok');
+    } else {
+      addItem('wizard.s4_sum_audit', t('wizard.s4_audit_fail', { passed, total, hits: audit.total_hits || 0 }), 'led-danger', true);
+    }
+  } else {
+    addItem('wizard.s4_sum_audit', t('wizard.s4_audit_pending'), 'led-idle');
+  }
+
+  // 4. Timing & Encryption
+  const warnH = d.timing.warning_hours || 48;
+  const trigH = d.timing.trigger_hours || 72;
+  const popup = formatPopupShort(d.timing.popup_seconds || 300);
+  const enc = d.archive.encryption_enabled ? t('wizard.s4_enc_on') : t('wizard.s4_enc_off');
+  addItem('wizard.s4_sum_timing', t('wizard.s4_timing_val', { warn: warnH, trigger: trigH, popup, enc }), 'led-ok');
+
+  card.appendChild(grid);
+}
+
 function goToWizardStep(step) {
-  _ctx.step = clamp(Number(step) || 1, 1, 4);
+  const prevStep = _ctx.step;
+  const nextStep = clamp(Number(step) || 1, 1, 4);
+  const bodyEl = document.querySelector('#modal-wizard .wizard-body');
+  if (bodyEl) {
+    bodyEl.dataset.dir = nextStep >= prevStep ? 'fwd' : 'back';
+  }
+  _ctx.step = nextStep;
+
+  const stepper = document.querySelector('#modal-wizard .wizard-stepper');
+  if (stepper) {
+    stepper.dataset.step = String(_ctx.step);
+  }
+  const progressFill = $('wiz-progress-fill');
+  if (progressFill) {
+    progressFill.style.transform = `scaleX(${_ctx.step / 4})`;
+  }
 
   document.querySelectorAll('.wiz-step-tab').forEach((tab) => {
     const s = Number(tab.dataset.step);
-    tab.classList.toggle('is-active', s === _ctx.step);
-    tab.classList.toggle('is-done', s < _ctx.step);
+    const isAct = s === _ctx.step;
+    const isDone = s < _ctx.step;
+    tab.classList.toggle('is-active', isAct);
+    tab.classList.toggle('is-done', isDone);
+    tab.setAttribute('aria-selected', isAct ? 'true' : 'false');
+
+    const badge = tab.querySelector('.wiz-step-badge');
+    if (badge) {
+      clearEl(badge);
+      if (isDone) {
+        badge.appendChild(createIcon('check', { size: 11, strokeWidth: 2.5 }));
+      } else {
+        badge.textContent = String(s);
+      }
+    }
   });
 
   [1, 2, 3, 4].forEach((n) => {
@@ -159,6 +294,9 @@ function goToWizardStep(step) {
   }
   if (_ctx.step === 3) {
     renderWizardAuditSummary();
+  }
+  if (_ctx.step === 4) {
+    renderWizardSummaryCard();
   }
 }
 
@@ -241,7 +379,8 @@ export function openWizardModal(startStep = 1) {
   if ($('wiz-message-input')) $('wiz-message-input').value = (msg.text || '').trim() || t('wizard.s2_msg_default');
   if ($('wiz-bootstrap-status')) $('wiz-bootstrap-status').textContent = '';
 
-  goToWizardStep(startStep);
+  _ctx.step = clamp(Number(startStep) || 1, 1, 4);
+  goToWizardStep(_ctx.step);
 
   openModal('modal-wizard', {
     dismissable: true,
@@ -294,6 +433,7 @@ export function renderWizardLocale() {
   updateFooterForStep();
   renderWizDryrunBadge();
   renderWizardAuditSummary();
+  if (_ctx.step === 4) renderWizardSummaryCard();
   refreshPasswordToggles($('modal-wizard'));
   if (_ctx.scopePicker) _ctx.scopePicker.render({ forceRebuild: true });
 }

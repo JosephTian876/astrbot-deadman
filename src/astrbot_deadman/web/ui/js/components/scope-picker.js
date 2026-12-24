@@ -296,6 +296,7 @@ export function mountScopePicker(containerEl, options = {}) {
     pluginFilter: 'all',
     selectedPlugins: new Set(),
     expandedPlugins: new Set(),
+    pluginListExpanded: false,
     legendOpen: false,
     inactiveDrawerOpen: false,
     privateSearch: '',
@@ -479,6 +480,10 @@ export function mountScopePicker(containerEl, options = {}) {
       selAllCb: null,
       selAllTxt: null,
       pluginCountMeta: null,
+      pluginExpandListBtn: null,
+      pluginMoreFoot: null,
+      policyLegendItems: new Map(),
+      policyBarSegs: new Map(),
       pluginListEl: null,
       pluginNoMatchEl: null,
       pluginRows: [], // Array<{ pid, plugin, bucket, searchHaystack, wrap, cb, polSeg, effLine }>
@@ -1292,19 +1297,87 @@ export function mountScopePicker(containerEl, options = {}) {
     selAllLabel.appendChild(selAllCb);
     selAllLabel.appendChild(selAllTxt);
 
+    const headRight = document.createElement('div');
+    headRight.className = 'plugin-list-head-right';
+
     const countMeta = document.createElement('span');
     countMeta.className = 'mono';
+    headRight.appendChild(countMeta);
+
+    if (!isCompact) {
+      const expandListBtn = document.createElement('button');
+      expandListBtn.type = 'button';
+      expandListBtn.className = 'hw-btn hw-btn-micro plugin-expand-list-btn is-hidden';
+      expandListBtn.setAttribute('aria-expanded', local.pluginListExpanded ? 'true' : 'false');
+      expandListBtn.addEventListener('click', () => {
+        local.pluginListExpanded = !local.pluginListExpanded;
+        syncPluginViewportUI(sc);
+      });
+      sc.pluginExpandListBtn = expandListBtn;
+      headRight.appendChild(expandListBtn);
+    }
 
     sc.selAllCb = selAllCb;
     sc.selAllTxt = selAllTxt;
     sc.pluginCountMeta = countMeta;
 
     listHead.appendChild(selAllLabel);
-    listHead.appendChild(countMeta);
+    listHead.appendChild(headRight);
     shell.appendChild(listHead);
 
+    // Live 4-Color Policy Summary Bar + Inline Micro-Legend (updated in-place!)
+    const policySummary = document.createElement('div');
+    policySummary.className = 'plugin-policy-summary';
+
+    const policyLegend = document.createElement('div');
+    policyLegend.className = 'policy-legend';
+
+    const policyBarTrack = document.createElement('div');
+    policyBarTrack.className = 'policy-bar-track';
+    policyBarTrack.setAttribute('aria-hidden', 'true');
+
+    [
+      { key: 'rule', cls: 'is-rule' },
+      { key: 'holdback', cls: 'is-holdback' },
+      { key: 'generic_scrub', cls: 'is-scrub' },
+      { key: 'exclude', cls: 'is-exclude' },
+    ].forEach(({ key, cls }) => {
+      const item = document.createElement('span');
+      item.className = `policy-legend-item ${cls}`;
+      item.dataset.policy = key;
+
+      const dot = document.createElement('span');
+      dot.className = `policy-dot ${cls}`;
+      dot.dataset.policy = key;
+      dot.setAttribute('aria-hidden', 'true');
+
+      const cnt = document.createElement('span');
+      cnt.className = 'mono';
+      cnt.textContent = '0';
+
+      const lbl = document.createElement('span');
+      lbl.textContent = t(`policy.${key}_short`);
+
+      item.appendChild(dot);
+      item.appendChild(cnt);
+      item.appendChild(lbl);
+      policyLegend.appendChild(item);
+      sc.policyLegendItems.set(key, { item, cnt });
+
+      const seg = document.createElement('span');
+      seg.className = `policy-bar-seg ${cls} is-empty`;
+      seg.dataset.policy = key;
+      seg.style.display = 'none';
+      policyBarTrack.appendChild(seg);
+      sc.policyBarSegs.set(key, seg);
+    });
+
+    policySummary.appendChild(policyLegend);
+    policySummary.appendChild(policyBarTrack);
+    shell.appendChild(policySummary);
+
     const listEl = document.createElement('div');
-    listEl.className = 'plugin-list';
+    listEl.className = `plugin-list${!isCompact && local.pluginListExpanded ? ' is-expanded' : ''}`;
     const noMatchEl = document.createElement('div');
     noMatchEl.className = 'empty-line is-hidden';
     noMatchEl.style.padding = '16px 14px';
@@ -1314,6 +1387,19 @@ export function mountScopePicker(containerEl, options = {}) {
     sc.pluginListEl = listEl;
     sc.pluginNoMatchEl = noMatchEl;
     shell.appendChild(listEl);
+
+    if (!isCompact) {
+      const moreFoot = document.createElement('button');
+      moreFoot.type = 'button';
+      moreFoot.className = 'plugin-list-more-foot is-hidden';
+      moreFoot.addEventListener('click', () => {
+        local.pluginListExpanded = true;
+        syncPluginViewportUI(sc);
+      });
+      sc.pluginMoreFoot = moreFoot;
+      shell.appendChild(moreFoot);
+    }
+
     mainWrap.appendChild(shell);
     block.appendChild(mainWrap);
     return block;
@@ -1528,6 +1614,7 @@ export function mountScopePicker(containerEl, options = {}) {
 
     syncInputIfNotFocused(sc.astrbotDirInput, ab.data_dir || '');
     sc.btnDiscAstrbot.disabled = Boolean(discovered.loading);
+    sc.btnDiscAstrbot.classList.toggle('is-loading', Boolean(discovered.loading));
     sc.btnDiscAstrbotSpan.textContent = discovered.loading ? t('rules.discovering') : t('rules.btn_discover');
 
     // Candidate chips (rebuild only when candidate list changes)
@@ -1964,6 +2051,7 @@ export function mountScopePicker(containerEl, options = {}) {
     if (!showWl) return;
 
     sc.scanPrivBtn.disabled = Boolean(discovered.loading);
+    sc.scanPrivBtn.classList.toggle('is-loading', Boolean(discovered.loading));
     sc.scanPrivIcon.classList.toggle('icon-spin', Boolean(discovered.loading));
     sc.scanPrivLbl.textContent = discovered.loading ? t('private.scanning') : t('private.scan_btn');
 
@@ -2016,6 +2104,37 @@ export function mountScopePicker(containerEl, options = {}) {
     sc.pluginCountMeta.textContent = `${visibleCount} / ${sc.currentPlugins.length}`;
   }
 
+  function syncPluginViewportUI(sc, visibleCountArg) {
+    if (isCompact || !sc.pluginListEl) return;
+    let visibleCount = visibleCountArg;
+    if (typeof visibleCount !== 'number') {
+      visibleCount = 0;
+      for (const row of sc.pluginRows) {
+        if (!row.wrap.classList.contains('is-hidden')) visibleCount += 1;
+      }
+    }
+    const expandable = visibleCount > 7;
+    const expanded = local.pluginListExpanded || !expandable;
+    sc.pluginListEl.classList.toggle('is-expanded', expanded);
+
+    if (sc.pluginExpandListBtn) {
+      sc.pluginExpandListBtn.classList.toggle('is-hidden', !expandable);
+      if (expandable) {
+        sc.pluginExpandListBtn.setAttribute('aria-expanded', local.pluginListExpanded ? 'true' : 'false');
+        sc.pluginExpandListBtn.textContent = local.pluginListExpanded
+          ? t('plugins.list.collapse')
+          : t('plugins.list.expand_all', { n: visibleCount });
+      }
+    }
+    if (sc.pluginMoreFoot) {
+      const showFoot = expandable && !local.pluginListExpanded;
+      sc.pluginMoreFoot.classList.toggle('is-hidden', !showFoot);
+      if (showFoot) {
+        sc.pluginMoreFoot.textContent = t('plugins.list.more_foot', { n: visibleCount });
+      }
+    }
+  }
+
   function applyPluginFilterVisibility(sc) {
     const ab = store.getState().draft.archive.astrbot;
     const policyMap = ab.plugin_policies || {};
@@ -2047,6 +2166,7 @@ export function mountScopePicker(containerEl, options = {}) {
 
     sc.pluginNoMatchEl.classList.toggle('is-hidden', visibleCount > 0);
     syncPluginSelectionUI(sc);
+    syncPluginViewportUI(sc, visibleCount);
 
     if (newlyRevealedSegs.length > 0) {
       requestAnimationFrame(() => {
@@ -2172,6 +2292,11 @@ export function mountScopePicker(containerEl, options = {}) {
       } else if (bucket === 'needs_review') {
         statusBadge.className = 'tag tag-warn';
         statusBadge.textContent = t('plugins.badge.needs_review');
+        setTooltip(statusBadge, {
+          title: t('tip.needs_review.title'),
+          body: t('tip.needs_review.body'),
+          tone: 'warn',
+        });
       } else {
         statusBadge.className = 'tag tag-neutral';
         statusBadge.textContent = t('plugins.badge.no_data');
@@ -2206,7 +2331,7 @@ export function mountScopePicker(containerEl, options = {}) {
         const txt = document.createElement('span');
         txt.textContent = dataInfo.text;
         dataPill.appendChild(txt);
-        dataPill.appendChild(createIcon('chevron-down', { size: 11 }));
+        dataPill.appendChild(createIcon('chevron-down', { size: 11, className: 'icon-svg plugin-pill-chevron' }));
       } else {
         dataPill = document.createElement('span');
         dataPill.className = 'plugin-data-pill is-empty';
@@ -2389,10 +2514,12 @@ export function mountScopePicker(containerEl, options = {}) {
       sc.lastPluginPolicyKey = policyKey;
 
       const counts = { all: sc.pluginRows.length, needs_review: 0, builtin: 0, no_data: 0, orphan: 0, excluded: 0 };
+      const policyCounts = { rule: 0, holdback: 0, generic_scrub: 0, exclude: 0 };
       for (const row of sc.pluginRows) {
         const eff = getEffectivePluginPolicy(row.plugin, policyMap, defaultUnknown);
         counts[row.bucket] += 1;
         if (eff === 'exclude') counts.excluded += 1;
+        if (policyCounts[eff] !== undefined) policyCounts[eff] += 1;
 
         // Smooth in-place update without tearing down row or ResizeObserver!
         if (row.lastEffPolicy !== eff) {
@@ -2408,6 +2535,28 @@ export function mountScopePicker(containerEl, options = {}) {
           }
         }
       }
+
+      // In-place 4-color policy summary bar & micro-legend update (ZERO DOM teardown!)
+      ['rule', 'holdback', 'generic_scrub', 'exclude'].forEach((pol) => {
+        const n = policyCounts[pol] || 0;
+        const leg = sc.policyLegendItems.get(pol);
+        if (leg) {
+          leg.cnt.textContent = String(n);
+          leg.item.classList.toggle('is-zero', n === 0);
+        }
+        const seg = sc.policyBarSegs.get(pol);
+        if (seg) {
+          seg.classList.toggle('is-empty', n === 0);
+          if (n > 0) {
+            seg.style.display = '';
+            seg.style.flexGrow = String(n);
+            seg.style.flexBasis = '0';
+          } else {
+            seg.style.display = 'none';
+            seg.style.flexGrow = '0';
+          }
+        }
+      });
 
       // Update orphan preset button & filter counts in-place
       sc.btnOrphan.classList.toggle('is-hidden', counts.orphan === 0);
@@ -2457,6 +2606,7 @@ export function mountScopePicker(containerEl, options = {}) {
 
     syncInputIfNotFocused(sc.folderDirInput, fl.source_dir || '');
     sc.btnScanFolder.disabled = Boolean(discovered.loading);
+    sc.btnScanFolder.classList.toggle('is-loading', Boolean(discovered.loading));
     sc.btnScanFolderSpan.textContent = discovered.loading ? t('rules.discovering') : t('rules.btn_discover');
 
     sc.folderDeadmanCb.checked = fl.respect_deadmanignore !== false;
