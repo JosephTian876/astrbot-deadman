@@ -21,8 +21,33 @@
 当你持续失联超过设定阈值（默认 72 小时）且未在本地倒计时窗口或手机端拦截时，它会自动将预先完成**深度脱敏与 7/7 零泄漏审计**的私有仓库切换为公开（或交付给持有密码的亲友），同时向预设联系人发送通知与详尽的恢复指南，让你长期陪伴社区的 **AstrBot 机器人记忆与人设**（或任意指定目录的数字资产）得以安全延续。
 
 <p align="center">
-  <img src="docs/astrbot-deadman-architecture.png" alt="astrbot-deadman 本地与云端双保险工作原理架构图" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-overview-zh-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-overview-zh-light.webp" />
+    <img src="docs/screenshots/hero-overview-zh-dark.webp" alt="astrbot-deadman 黑匣子控制台全景（自动适配 GitHub 深/浅色模式）" width="100%" />
+  </picture>
 </p>
+
+<p align="center">
+  <sub>黑匣子主控台驾驶舱 · 自动适配你的 GitHub 深/浅色模式（内置 3D 物理安全保护盖、72h 精密微点阵倒计时与四铆钉寄语铭牌）</sub>
+</p>
+
+<details>
+<summary>🎨 展开同屏对比：黑曜石暗黑 × 暖白博朗陶瓷浅色双主题</summary>
+<br />
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hero-overview-zh-dark.webp" alt="黑曜石暗黑主题" width="100%" />
+      <sub><strong>黑曜石钨钢暗黑主题</strong>（Obsidian Tungsten）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hero-overview-zh-light.webp" alt="暖白博朗陶瓷浅色主题" width="100%" />
+      <sub><strong>暖白博朗陶瓷浅色主题</strong>（Warm Braun Alabaster Ceramic）</sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ---
 
@@ -52,6 +77,52 @@
 - **10 平台零依赖 Webhook 通知中心**：纯 Python 标准库实现，内置 **Telegram、Discord、Bark、Server酱、PushPlus、飞书、钉钉、企业微信、ntfy、Generic JSON**，并支持 AstrBot OpenAPI、桌面通知与 SMTP 邮件，可在控制台逐条在线测试。
 - **PAT 过期监控 & 60 天 Actions 防停用看门狗**：本地与云端均读取 GitHub 响应头监测 Fine-Grained PAT 有效期并在 `30d / 7d / 1d / expired` 分级预警；云端每 ≥45 天向独立 `state/cloud_state.json` 写入看门狗心跳防止 GitHub 60 天自动停用定时任务，且绝不污染 `heartbeat.json` 里的 `last_alive_utc`。
 - **模块化双语黑匣子 Web 控制台 + 4 步向导 + Demo 演练模式**：零构建原生 ES 模块前端（无外部 CDN），工业仪表风格深/浅双主题（`中文 / EN` 即时切换），集成**向导与规则页统一的数据范围选择器**、带脏状态标签与 `Ctrl+S` 的**底部悬浮保存栏**、**3+4 均衡排布的 7 道审计门禁矩阵**、**动态交互式原理架构图**、物理掀盖安全锁、实时 SSE 构建日志与零风险 `astrbot-deadman demo` 体验模式。
+
+---
+
+## 界面与交互画廊
+
+<p align="center">
+  <img src="docs/screenshots/motion-cockpit-zh.gif" alt="3D 安全保护盖掀盖、正式上膛核验窗与深/浅主题一帧原子切换实机演示" width="88%" />
+</p>
+<p align="center">
+  <sub>实机交互动效：掀开 3D 博朗红安全保护盖 → 触发 4/4 上膛核验窗 → 一帧原子切换暖白陶瓷主题 → 重置计时翠绿脉冲</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-wizard-zh.webp" alt="4 步零门槛新手向导" width="100%" />
+      <br />
+      <sub><strong>① 4 步零门槛新手向导</strong> · 全程图形化配置与 2×2 就绪总览，免手写 YAML</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-scope-plugins-zh.webp" alt="3 档私聊策略与 4 档插件快配" width="100%" />
+      <br />
+      <sub><strong>② 3 档私聊 + 4 档插件快配</strong> · 自动识别插件中文名、已卸载残留与大白话悬停气泡</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-audit-zh.webp" alt="7/7 零泄漏审计门禁矩阵" width="100%" />
+      <br />
+      <sub><strong>③ 7/7 零泄漏独立审计矩阵</strong> · 任意门禁命中即中止上传，醒目核验 <code>0 泄露</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-autostart-notify-zh.webp" alt="双独立开机自启与 10 平台通知中心" width="100%" />
+      <br />
+      <sub><strong>④ 双开机自启 + 10 平台通知中心</strong> · 0 MB 静默守护、可选后台控制台与多通道 Webhook</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 工作原理与双保险架构
+
+<p align="center">
+  <img src="docs/astrbot-deadman-architecture.png" alt="astrbot-deadman 本地与云端双保险工作原理架构图" width="100%" />
+</p>
 
 ---
 

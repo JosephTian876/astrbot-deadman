@@ -21,8 +21,33 @@
 If you go unreachable past your configured threshold (default: 72 hours) without vetoing via the local countdown dialog or your phone, `astrbot-deadman` automatically publishes your pre-audited, privacy-sanitized continuity archive (or unlocks an optional AEAD-encrypted release for trusted passphrase holders), notifies designated contacts, and ships a self-contained bilingual `RESTORE-GUIDE.md` so your **AstrBot community companion**—or any designated folder—can continue safely without exposing your private life or credentials.
 
 <p align="center">
-  <img src="docs/astrbot-deadman-architecture-en.png" alt="astrbot-deadman dual-failover architecture blueprint" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/hero-overview-en-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/hero-overview-en-light.webp" />
+    <img src="docs/screenshots/hero-overview-en-dark.webp" alt="astrbot-deadman Black-Box Web Console (auto-adapts to GitHub Dark/Light theme)" width="100%" />
+  </picture>
 </p>
+
+<p align="center">
+  <sub>Black-Box Cockpit Console · Automatically matches your GitHub Dark/Light theme (3D acrylic safety cover, precision 72h dot-matrix chronometer &amp; 4-rivet sealed plaque)</sub>
+</p>
+
+<details>
+<summary>🎨 Compare Obsidian Dark &amp; Warm Braun Ceramic Light side by side</summary>
+<br />
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hero-overview-en-dark.webp" alt="Obsidian Tungsten Dark Theme" width="100%" />
+      <sub><strong>Obsidian Tungsten Dark</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/hero-overview-en-light.webp" alt="Warm Braun Alabaster Ceramic Light Theme" width="100%" />
+      <sub><strong>Warm Braun Alabaster Ceramic Light</strong></sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ---
 
@@ -52,6 +77,52 @@ Honest boundaries matter more than feature checklists. Review this table before 
 - **10-Platform Zero-Dependency Webhook Hub**: Pure Python stdlib notifications for **Telegram, Discord, Bark, ServerChan, PushPlus, Feishu/Lark, DingTalk, WeCom, ntfy, and Generic JSON**, alongside AstrBot OpenAPI, desktop toasts, and SMTP email—each individually testable in the Web UI.
 - **PAT Expiration Monitor & 60-Day Actions Anti-Disable Watchdog**: Reads GitHub's `github-authentication-token-expiration` header locally and in the cloud for staged `30d / 7d / 1d / expired` alerts. Every ≥45 days without repo commits, the cloud watchdog pings an isolated `state/cloud_state.json` to prevent GitHub's 60-day scheduled workflow auto-disable **without ever touching `last_alive_utc`**.
 - **Modular Bilingual Black-Box Web Console + 4-Step Wizard + Demo Mode**: Zero-build native ES-module frontend (zero external CDNs), precision hardware-inspired Dark/Light themes (`中文 / EN` instant toggle), a **unified Scope Picker shared between Wizard Step 1 and the Rules tab**, a **Sticky Floating Save Bar** with dirty-section chips & `Ctrl+S`, a **balanced 3+4 7-Gate Audit Matrix**, an **animated interactive Architecture diagram**, physical flip-up safety cover interlock, live SSE build logs, and zero-side-effect `astrbot-deadman demo` sandbox.
+
+---
+
+## Console & Interactive Gallery
+
+<p align="center">
+  <img src="docs/screenshots/motion-cockpit-en.gif" alt="Live motion preview: 3D safety cover interlock, 4/4 arming checklist modal, and atomic Dark-to-Light Braun ceramic theme switch" width="88%" />
+</p>
+<p align="center">
+  <sub>Live Motion Preview: Flip open the 3D Braun-red safety cover → 4/4 Arming Interlock checklist → 1-frame atomic Light Ceramic switch → emerald keepalive pulse</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-wizard-en.webp" alt="4-Step Zero-Friction Setup Wizard" width="100%" />
+      <br />
+      <sub><strong>1. 4-Step Setup Wizard</strong> · Guided visual initialization &amp; 2×2 ready summary, zero hand-edited YAML</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-scope-plugins-en.webp" alt="3-Mode Private Chat Policy & 4-Tier Plugin Manager" width="100%" />
+      <br />
+      <sub><strong>2. 3-Mode DMs &amp; 4-Tier Plugin Picker</strong> · Auto-localized plugin metadata, orphan detection &amp; plain-language tooltips</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-audit-en.webp" alt="7/7 Zero-Leak Audit Matrix" width="100%" />
+      <br />
+      <sub><strong>3. Independent 7/7 Zero-Leak Audit</strong> · Hard-blocks upload on any single hit; crystal-clear <code>0 leaks</code> verdict</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/gallery-autostart-notify-en.webp" alt="Dual Optional Autostart & 10-Platform Webhook Hub" width="100%" />
+      <br />
+      <sub><strong>4. Dual Autostart &amp; 10-Platform Notifications</strong> · 0 MB silent guardian, opt-in headless console &amp; multi-channel webhooks</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Dual-Failover Architecture
+
+<p align="center">
+  <img src="docs/astrbot-deadman-architecture-en.png" alt="astrbot-deadman dual-failover architecture blueprint" width="100%" />
+</p>
 
 ---
 
