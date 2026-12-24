@@ -5,6 +5,7 @@
 **跨平台零服务器死手开关引擎 · 为 AstrBot 与通用目录打造的深度脱敏归档移交方案**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0F8A5F.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/JosephTian876/astrbot-deadman?color=C92B24&label=Release)](https://github.com/JosephTian876/astrbot-deadman/releases/latest)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-2563EB.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-475569.svg)](#3-分钟快速上手)
 [![Zero-Leak Audit](https://img.shields.io/badge/Audit-7%2F7%20Zero--Leak%20Gates-C9353F.svg)](SECURITY.md)

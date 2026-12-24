@@ -5,6 +5,7 @@
 **Cross-Platform Zero-Server Dead-Man's Switch Engine with Deep Privacy-Sanitized Archive Handover for AstrBot & Generic Folders**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0F8A5F.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/JosephTian876/astrbot-deadman?color=C92B24&label=Release)](https://github.com/JosephTian876/astrbot-deadman/releases/latest)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-2563EB.svg)](pyproject.toml)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Docker-475569.svg)](#3-minute-quickstart)
 [![Zero-Leak Audit](https://img.shields.io/badge/Audit-7%2F7%20Zero--Leak%20Gates-C9353F.svg)](SECURITY.md)
@@ -20,7 +21,7 @@
 If you go unreachable past your configured threshold (default: 72 hours) without vetoing via the local countdown dialog or your phone, `astrbot-deadman` automatically publishes your pre-audited, privacy-sanitized continuity archive (or unlocks an optional AEAD-encrypted release for trusted passphrase holders), notifies designated contacts, and ships a self-contained bilingual `RESTORE-GUIDE.md` so your **AstrBot community companion**—or any designated folder—can continue safely without exposing your private life or credentials.
 
 <p align="center">
-  <img src="docs/astrbot-deadman-architecture.png" alt="astrbot-deadman dual-failover architecture blueprint" width="100%" />
+  <img src="docs/astrbot-deadman-architecture-en.png" alt="astrbot-deadman dual-failover architecture blueprint" width="100%" />
 </p>
 
 ---
