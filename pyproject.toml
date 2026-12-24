@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astrbot-deadman"
-version = "1.1.1"
+version = "1.2.0"
 description = "Cross-platform dead-man's switch engine with pluggable sanitized archive adapters for AstrBot and generic folders."
 readme = "README.md"
 license = "MIT"
