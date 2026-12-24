@@ -13,6 +13,8 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -68,6 +70,67 @@ def _is_within_root(target: Path, root_resolved: Path) -> bool:
         return False
 
 
+def is_junction(path: Union[str, os.PathLike[str], os.DirEntry[str]]) -> bool:
+    """Return True if ``path`` is a Windows NTFS directory junction (Python 3.10+).
+
+    Uses ``os.path.isjunction`` when available (Python 3.12+), respects monkeypatched
+    ``Path.is_junction`` / ``DirEntry.is_junction`` helpers, and falls back on Windows
+    Python 3.10/3.11 to ``os.lstat(path).st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT``.
+    """
+    try:
+        if isinstance(path, os.DirEntry):
+            fs_path: Union[str, Path] = Path(path.path)
+            entry_junc = getattr(path, "is_junction", None)
+            if callable(entry_junc):
+                try:
+                    if entry_junc():
+                        return True
+                except TypeError:
+                    pass
+        else:
+            p_obj = path if isinstance(path, Path) else Path(path)
+            fs_path = p_obj
+            path_junc = getattr(p_obj, "is_junction", None)
+            if callable(path_junc):
+                try:
+                    if path_junc():
+                        return True
+                except TypeError:
+                    pass
+
+        os_isjunction = getattr(os.path, "isjunction", None)
+        if callable(os_isjunction):
+            return bool(os_isjunction(fs_path))
+
+        if sys.platform == "win32":
+            st = os.lstat(fs_path)
+            mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            if getattr(st, "st_reparse_tag", 0) == mount_tag:
+                return True
+            file_attrs = getattr(st, "st_file_attributes", 0)
+            reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            if (file_attrs & reparse_attr) and not stat.S_ISLNK(st.st_mode):
+                return bool(stat.S_ISDIR(st.st_mode))
+        return False
+    except (OSError, ValueError):
+        return False
+
+
+def is_symlink_or_junction(path: Union[str, os.PathLike[str], os.DirEntry[str]]) -> bool:
+    """Return True if ``path`` is a symlink or a Windows NTFS directory junction (Python 3.10+)."""
+    try:
+        if isinstance(path, os.DirEntry):
+            if path.is_symlink():
+                return True
+        else:
+            p_obj = path if isinstance(path, Path) else Path(path)
+            if p_obj.is_symlink():
+                return True
+    except (OSError, ValueError):
+        return False
+    return is_junction(path)
+
+
 def ensure_within_root(candidate: Path, root: Path) -> Path:
     """Strictly validate that ``candidate`` resolves inside ``root`` (anti-symlink-escape).
 
@@ -98,11 +161,7 @@ def ensure_within_root(candidate: Path, root: Path) -> Path:
             break
 
     for node in check_nodes:
-        try:
-            is_link = node.is_symlink() or (hasattr(node, "is_junction") and node.is_junction())
-        except OSError:
-            is_link = False
-        if not is_link:
+        if not is_symlink_or_junction(node):
             continue
         try:
             raw_target = Path(_strip_win_device_prefix(os.readlink(node)))
@@ -927,7 +986,9 @@ __all__ = [
     "detect_text_encoding",
     "ensure_within_root",
     "get_adapter",
+    "is_junction",
     "is_sqlite_file",
+    "is_symlink_or_junction",
     "list_adapters",
     "mask_secret_preview",
     "parse_checksums_file",

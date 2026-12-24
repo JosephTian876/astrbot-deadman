@@ -90,7 +90,9 @@ from astrbot_deadman.adapters.base import (
     check_free_disk_space,
     compute_file_sha256,
     ensure_within_root,
+    is_junction,
     is_sqlite_file,
+    is_symlink_or_junction,
     parse_checksums_file,
     reassemble_split_archive,
     register_adapter,
@@ -867,10 +869,7 @@ def _finalize_main_db_tables(
 
 def _is_symlink_or_junction(path: Path) -> bool:
     """Return True if ``path`` is a symlink or Windows NTFS directory junction."""
-    try:
-        return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
-    except OSError:
-        return False
+    return is_symlink_or_junction(path)
 
 
 def _compute_included_dir_bytes(target_dir: Path, root_dir: Path) -> int:
@@ -895,7 +894,7 @@ def _compute_included_dir_bytes(target_dir: Path, root_dir: Path) -> int:
                     resolved_sub = ensure_within_root(sub, root_dir)
                 except SecurityPathError:
                     continue
-                if hasattr(sub, "is_junction") and sub.is_junction():
+                if is_junction(sub):
                     try:
                         current.resolve().relative_to(resolved_sub)
                         continue
@@ -1289,9 +1288,15 @@ def _stage_extra_directory(
                 continue
             sub = current / d
             try:
-                ensure_within_root(sub, root_dir)
+                resolved_sub = ensure_within_root(sub, root_dir)
             except SecurityPathError:
                 continue
+            if is_junction(sub):
+                try:
+                    current.resolve().relative_to(resolved_sub)
+                    continue
+                except ValueError:
+                    pass
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 

@@ -36,6 +36,7 @@ from astrbot_deadman.adapters.base import (
     detect_text_encoding,
     ensure_within_root,
     is_sqlite_file,
+    is_symlink_or_junction,
     parse_checksums_file,
     reassemble_split_archive,
     register_adapter,
@@ -1338,10 +1339,7 @@ class FolderAdapter(ArchiveAdapter):
                     )
                     continue
 
-                is_dir_link = d_path.is_symlink() or (
-                    hasattr(d_path, "is_junction") and d_path.is_junction()
-                )
-                if is_dir_link:
+                if is_symlink_or_junction(d_path):
                     warnings.append(
                         f"Skipped internal symlink directory to avoid traversal cycles: {d_rel}"
                     )

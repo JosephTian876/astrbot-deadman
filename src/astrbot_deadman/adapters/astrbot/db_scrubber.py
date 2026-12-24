@@ -82,6 +82,8 @@ from astrbot_deadman.adapters.astrbot.umo import (
 from astrbot_deadman.adapters.base import (
     SecurityPathError,
     ensure_within_root,
+    is_junction,
+    is_symlink_or_junction,
 )
 from astrbot_deadman.core.models import (
     PRIVATE_CHAT_POLICIES,
@@ -341,10 +343,7 @@ SymlinkEscapeError = SecurityPathError
 
 def _is_symlink_or_junction(path: Path) -> bool:
     """Return True if ``path`` is a symlink or a Windows NTFS directory junction."""
-    try:
-        return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
-    except OSError:
-        return False
+    return is_symlink_or_junction(path)
 
 
 def is_sqlite_file(path: Path) -> bool:
@@ -2155,7 +2154,7 @@ def sanitize_plugin_code_dir(
                     report.notes.append(f"Blocked external symlink/junction dir: {d}")
                     continue
                 # Prevent traversal cycles if an NTFS junction points to an ancestor inside root.
-                if hasattr(sub, "is_junction") and sub.is_junction():
+                if is_junction(sub):
                     try:
                         current.resolve().relative_to(resolved_sub)
                         report.files_skipped += 1
@@ -3245,7 +3244,7 @@ def scrub_plugin_data(
                     report_obj.files_skipped += 1
                     report_obj.notes.append(f"Blocked external symlink/junction dir: {d}")
                     continue
-                if hasattr(sub, "is_junction") and sub.is_junction():
+                if is_junction(sub):
                     try:
                         current_dir.resolve().relative_to(resolved_sub)
                         report_obj.files_skipped += 1

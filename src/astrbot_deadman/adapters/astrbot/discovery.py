@@ -53,6 +53,7 @@ from astrbot_deadman.adapters.astrbot.umo import (
 from astrbot_deadman.adapters.base import (
     SecurityPathError,
     ensure_within_root,
+    is_symlink_or_junction,
     scrub_secret_patterns,
 )
 from astrbot_deadman.core.config import AstrBotAdapterConfig, DeadmanConfig
@@ -158,15 +159,7 @@ _ARCHIVE_EXTENSIONS = frozenset(
 
 def _is_link_or_junction(entry_or_path: Union[os.DirEntry[str], Path]) -> bool:
     """Return True if ``entry_or_path`` is a symlink or a Windows NTFS junction."""
-    try:
-        if entry_or_path.is_symlink():
-            return True
-        is_junction = getattr(entry_or_path, "is_junction", None)
-        if callable(is_junction) and is_junction():
-            return True
-    except OSError:
-        return False
-    return False
+    return is_symlink_or_junction(entry_or_path)
 
 
 def _is_within_root(candidate: Path, root: Path) -> bool:

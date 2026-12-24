@@ -18,6 +18,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -81,6 +82,35 @@ def _resolve_normalized(path: Path) -> Path:
     return Path(stripped) if stripped != resolved_str else resolved
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if ``path`` is a symlink or a Windows NTFS junction (Python 3.10+)."""
+    try:
+        if path.is_symlink():
+            return True
+        path_junc = getattr(path, "is_junction", None)
+        if callable(path_junc):
+            try:
+                if path_junc():
+                    return True
+            except TypeError:
+                pass
+        os_isjunction = getattr(os.path, "isjunction", None)
+        if callable(os_isjunction):
+            return bool(os_isjunction(path))
+        if sys.platform == "win32":
+            st = os.lstat(path)
+            mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            if getattr(st, "st_reparse_tag", 0) == mount_tag:
+                return True
+            file_attrs = getattr(st, "st_file_attributes", 0)
+            reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            if (file_attrs & reparse_attr) and not stat.S_ISLNK(st.st_mode):
+                return bool(stat.S_ISDIR(st.st_mode))
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def _ensure_within_root(candidate: Path, root: Path) -> Path:
     """Ensure a generated unit/plist path stays strictly within its configured root dir."""
     root_resolved = _resolve_normalized(root)
@@ -99,11 +129,7 @@ def _ensure_within_root(candidate: Path, root: Path) -> Path:
         if _resolve_normalized(parent) == root_resolved:
             break
     for node in check_nodes:
-        try:
-            is_link = node.is_symlink() or (hasattr(node, "is_junction") and node.is_junction())
-        except OSError:
-            is_link = False
-        if not is_link:
+        if not _is_symlink_or_junction(node):
             continue
         try:
             raw_target = Path(_strip_win_device_prefix(os.readlink(node)))

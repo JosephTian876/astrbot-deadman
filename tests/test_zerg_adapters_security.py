@@ -68,6 +68,9 @@ from astrbot_deadman.adapters.astrbot.umo import is_private_whitelisted
 from astrbot_deadman.adapters.base import (
     SecurityPathError,
     detect_text_encoding,
+    ensure_within_root,
+    is_junction,
+    is_symlink_or_junction,
     parse_checksums_file,
 )
 from astrbot_deadman.adapters.folder import FolderAdapter
@@ -794,6 +797,105 @@ def test_p0_3_and_m7_junction_and_allowed_root_escape_blocked(
             ctx=ScrubContext(),
             allowed_root=data_dir,
         )
+
+
+def test_windows_ntfs_junction_py310_py311_lstat_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Windows NTFS junctions are detected and blocked even without os.path.isjunction.
+
+    Python 3.10 and 3.11 lack ``os.path.isjunction`` / ``Path.is_junction``; forcing
+    ``os.path.isjunction = None`` exercises the exact ``os.lstat().st_reparse_tag``
+    fallback used on those interpreters.
+    """
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "exfil.txt").write_text("EXFILTRATED_OUTSIDE_DATA", encoding="utf-8")
+
+    data_dir = tmp_path / "astrbot_data"
+    plug_dir = data_dir / "plugins" / "demo_plug"
+    pdata_dir = data_dir / "plugin_data" / "demo_plug"
+    plug_dir.mkdir(parents=True)
+    pdata_dir.mkdir(parents=True)
+    (plug_dir / "main.py").write_text("# clean plugin\n", encoding="utf-8")
+    (pdata_dir / "clean.txt").write_text("clean data\n", encoding="utf-8")
+
+    junc_code = plug_dir / "escape_junc"
+    junc_data = pdata_dir / "escape_junc"
+    real_junc = _try_windows_junction(junc_code, outside) and _try_windows_junction(
+        junc_data, outside
+    )
+
+    monkeypatch.setattr(os.path, "isjunction", None, raising=False)
+
+    if real_junc:
+        assert is_junction(junc_code) is True
+        assert is_symlink_or_junction(junc_code) is True
+        assert is_junction(plug_dir) is False
+        assert is_symlink_or_junction(plug_dir) is False
+
+        with pytest.raises(SecurityPathError):
+            ensure_within_root(junc_code, data_dir)
+
+        dst_code = tmp_path / "staged_code_310"
+        rep_code = sanitize_plugin_code_dir(
+            "demo_plug", plug_dir, dst_code, allowed_root=data_dir
+        )
+        assert (dst_code / "main.py").is_file()
+        assert not (dst_code / "escape_junc" / "exfil.txt").exists()
+        assert rep_code.files_skipped >= 1
+
+        dst_data = tmp_path / "staged_data_310"
+        scrub_plugin_data(
+            "demo_plug",
+            "generic_scrub",
+            pdata_dir,
+            dst_data,
+            ctx=ScrubContext(),
+            allowed_root=data_dir,
+        )
+        assert (dst_data / "clean.txt").is_file()
+        assert not (dst_data / "escape_junc" / "exfil.txt").exists()
+
+        clean_size = (pdata_dir / "clean.txt").stat().st_size
+        code_size = (plug_dir / "main.py").stat().st_size
+        skipped: List[Tuple[str, str]] = []
+        tot_b, _summary, _rule_b = _scan_plugin_data_dir_safe(
+            pdata_dir,
+            data_dir,
+            sensitive_ids=(),
+            on_symlink_skip=lambda n, k: skipped.append((n, k)),
+        )
+        assert tot_b == clean_size
+        assert ("escape_junc", "dir") in skipped
+        assert _compute_dir_size_safe(pdata_dir, data_dir) == clean_size
+        assert _compute_included_dir_bytes(plug_dir, data_dir) == code_size
+
+        folder_cfg = DeadmanConfig(base_dir=tmp_path)
+        folder_cfg.archive.adapter = "folder"
+        folder_cfg.archive.folder.source_dir = str(plug_dir)
+        folder_summary = FolderAdapter().discover(folder_cfg)
+        assert folder_summary.estimated_size_bytes == code_size
+    else:
+        # POSIX fallback: verify the Windows lstat st_reparse_tag branch directly.
+        fake_junc = tmp_path / "sim_junction"
+        fake_junc.mkdir()
+
+        class _FakeStat:
+            st_reparse_tag = 0xA0000003
+            st_file_attributes = 0x410
+            st_mode = 0o040755
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(Path, "is_junction", None, raising=False)
+        monkeypatch.setattr(
+            os,
+            "lstat",
+            lambda p, *a, **kw: _FakeStat() if Path(p) == fake_junc else os.stat(p),
+        )
+        assert is_junction(fake_junc) is True
+        assert is_symlink_or_junction(fake_junc) is True
+        assert is_junction(plug_dir) is False
 
 
 # ---------------------------------------------------------------------------
