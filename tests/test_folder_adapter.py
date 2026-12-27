@@ -875,7 +875,8 @@ def test_folder_adapter_split_archive_dual_checksums_and_verify_restore(tmp_path
     assert verify.checks["extracted_files"] == 2
 
     # Tampering with a part must make verify_restore fail closed.
-    part_files[1].write_bytes(part_files[1].read_bytes()[:-1] + b"\xff")
+    raw = part_files[1].read_bytes()
+    part_files[1].write_bytes(raw[:-1] + bytes([raw[-1] ^ 0xFF]))
     tampered_verify = adapter.verify_restore(result, cfg, workdir)
     assert tampered_verify is not None
     assert tampered_verify.passed is False

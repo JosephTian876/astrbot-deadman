@@ -1307,7 +1307,21 @@ class DeadmanController:
     ) -> TickResult:
         """Execute one serialized 4-stage deadman evaluation tick."""
         with self._tick_lock:
-            return self._tick_serialized(dry_run=dry_run, force_push=force_push)
+            res = self._tick_serialized(dry_run=dry_run, force_push=force_push)
+        idle_str = f"{res.idle_hours:.2f}h" if res.idle_hours is not None else "n/a"
+        log_fn = logger.warning if (not res.ok or res.released) else logger.info
+        log_fn(
+            "tick stage=%s action=%s source=%s idle_h=%s armed=%s paused=%s pushed=%s%s",
+            res.stage,
+            res.action,
+            res.last_alive_source or "-",
+            idle_str,
+            res.armed,
+            res.paused,
+            res.pushed_to_cloud,
+            f" detail={res.detail}" if (not res.ok or res.released) else "",
+        )
+        return res
 
     def _tick_serialized(
         self,
@@ -2438,6 +2452,43 @@ class DeadmanController:
         progress_cb: Optional[Callable[..., None]] = None,
     ) -> BackupSyncResult:
         """Build, audit, optionally verify/encrypt, and atomically upload continuity archive."""
+        res = self._run_backup_sync_locked(force=force, progress_cb=progress_cb)
+        audit_summary = (
+            f"passed={res.audit_report.passed}/hits={res.audit_report.total_hits}"
+            if res.audit_report is not None
+            else "none"
+        )
+        if res.ok:
+            logger.info(
+                "backup-sync stage=%s reason=%s adapter=%s skipped=%s audit=%s "
+                "uploaded=%s artifacts=%d",
+                res.stage,
+                res.reason,
+                res.adapter_id or self.cfg.archive.adapter,
+                res.skipped,
+                audit_summary,
+                res.uploaded,
+                len(res.artifacts),
+            )
+        else:
+            log_fn = logger.warning if res.skipped else logger.error
+            log_fn(
+                "backup-sync failed stage=%s reason=%s adapter=%s audit=%s deleted=%d detail=%s",
+                res.stage,
+                res.reason,
+                res.adapter_id or self.cfg.archive.adapter,
+                audit_summary,
+                len(res.artifacts_deleted),
+                res.detail,
+            )
+        return res
+
+    def _run_backup_sync_locked(
+        self,
+        force: bool = False,
+        progress_cb: Optional[Callable[..., None]] = None,
+    ) -> BackupSyncResult:
+        """Serialized backup-sync implementation guarded by ``self._backup_lock``."""
         with self._backup_lock:
             now = self._now()
             now_iso = format_utc_datetime(now)
@@ -2899,6 +2950,7 @@ class DeadmanController:
             if state.trigger_locked or state.triggered_public_utc:
                 state.trigger_locked = True
                 self.state_store.save(state)
+                logger.warning("keepalive refused: trigger_locked=True source=%s", source)
                 return ControlResult(
                     ok=False,
                     action="keepalive",
@@ -2950,6 +3002,12 @@ class DeadmanController:
                         state.last_error = f"keepalive_push_failed: {sync_res.detail}"
                     self.state_store.save(state)
 
+        logger.info(
+            "keepalive source=%s last_alive=%s pushed=%s",
+            cleaned_source,
+            now_iso,
+            pushed,
+        )
         return ControlResult(
             ok=True,
             action="keepalive",
@@ -3033,6 +3091,13 @@ class DeadmanController:
                         self.state_store.save(state)
                     pushed = True
 
+        logger.info(
+            "%s at=%s pushed=%s trigger_locked=%s",
+            "pause" if desired else "resume",
+            now_iso,
+            pushed,
+            locked,
+        )
         return ControlResult(
             ok=True,
             action="set_paused",
@@ -3062,6 +3127,7 @@ class DeadmanController:
             if desired and locked:
                 state.trigger_locked = True
                 self.state_store.save(state)
+                logger.warning("arm refused: post-trigger read-only lock is active")
                 return ControlResult(
                     ok=False,
                     action="set_armed",
@@ -3115,6 +3181,10 @@ class DeadmanController:
                 state = self.state_store.load()
                 if sync_res is None or not sync_res.ok:
                     self.state_store.save(state)
+                    logger.warning(
+                        "arm failed: cloud sync error=%s",
+                        sync_res.detail if sync_res else "unknown_error",
+                    )
                     return ControlResult(
                         ok=False,
                         action="set_armed",
@@ -3136,6 +3206,7 @@ class DeadmanController:
                 state.last_cloud_push_utc = now_iso
                 state.last_cloud_sync_utc = now_iso
                 self.state_store.save(state)
+            logger.info("arm local_only=False pushed=True")
             return ControlResult(
                 ok=True,
                 action="set_armed",
@@ -3190,6 +3261,12 @@ class DeadmanController:
                         self.state_store.save(state)
                     pushed = True
 
+        logger.info(
+            "%s local_only=%s pushed=%s",
+            "arm" if desired else "disarm",
+            force_local_only,
+            pushed,
+        )
         return ControlResult(
             ok=True,
             action="set_armed",
@@ -3224,6 +3301,7 @@ class DeadmanController:
         with self._state_lock:
             state = self.state_store.load()
             if not confirm or confirm not in accepted:
+                logger.warning("unlock-trigger refused: invalid recovery confirmation")
                 return ControlResult(
                     ok=False,
                     action="unlock_post_trigger",
@@ -3314,6 +3392,7 @@ class DeadmanController:
                         cs_push_res.detail,
                     )
 
+        logger.info("unlock-trigger cleared at=%s pushed=%s", now_iso, pushed)
         return ControlResult(
             ok=True,
             action="unlock_post_trigger",
@@ -3495,6 +3574,12 @@ class DeadmanController:
 
         mono = monotonic_fn or time.monotonic
         summary = DaemonSummary(started_at_utc=self._now_iso())
+        logger.info(
+            "daemon started tick_interval=%.1fs backup_interval=%.1fs dry_run=%s",
+            float(tick_interval_seconds),
+            float(backup_check_interval_seconds),
+            dry_run,
+        )
 
         start = mono()
         next_tick = start if run_immediately else (start + float(tick_interval_seconds))
@@ -3539,6 +3624,12 @@ class DeadmanController:
                 stop_event.wait(timeout=max(0.001, wait_seconds))
 
         summary.stopped_at_utc = self._now_iso()
+        logger.info(
+            "daemon stopped ticks=%d backup_checks=%d errors=%d",
+            summary.ticks_executed,
+            summary.backup_checks_executed,
+            len(summary.errors),
+        )
         return summary
 
 

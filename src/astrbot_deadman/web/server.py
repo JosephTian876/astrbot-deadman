@@ -83,6 +83,11 @@ from astrbot_deadman.core.interfaces import (
     SchedulerProvider,
     SecretStore,
 )
+from astrbot_deadman.core.logging_utils import (
+    DEFAULT_LOG_LOGGER,
+    attach_file_logging,
+    detach_file_logging,
+)
 from astrbot_deadman.core.models import (
     AuditGateResult,
     AuditReport,
@@ -6737,18 +6742,36 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
         port=args.port,
         demo_mode=True if args.demo else None,
     )
-    server.bind()
-    if server.is_headless_auth_required():
-        tok = server.ensure_headless_auth_token()
-        if tok:
-            logger.info(
-                "Headless auth enabled on %s (token stored in SecretStore key '%s').",
-                server.base_url,
-                server.cfg.web.auth_token_secret_key,
-            )
-            # Never log raw token if scrubbing is active, only print hint when interactive.
-            _ = scrub_secret("", tok)
-    server.serve_forever()
+    file_handler: Optional[logging.Handler] = None
+    owns_file_handler = False
+    if not server.demo_mode:
+        log_path = server.cfg.resolved_log_file()
+        if log_path is not None:
+            pkg_logger = logging.getLogger(DEFAULT_LOG_LOGGER)
+            pre_existing = set(pkg_logger.handlers)
+            file_handler = attach_file_logging(log_path, level=logging.INFO)
+            owns_file_handler = file_handler is not None and file_handler not in pre_existing
+
+    try:
+        server.bind()
+        if not server.demo_mode:
+            logger.info("Web Console serving at %s/", server.base_url)
+        if server.is_headless_auth_required():
+            tok = server.ensure_headless_auth_token()
+            if tok:
+                logger.info(
+                    "Headless auth enabled on %s (token stored in SecretStore key '%s').",
+                    server.base_url,
+                    server.cfg.web.auth_token_secret_key,
+                )
+                # Never log raw token if scrubbing is active, only print hint when interactive.
+                _ = scrub_secret("", tok)
+        server.serve_forever()
+    finally:
+        if not server.demo_mode:
+            logger.info("Web Console stopped.")
+        if owns_file_handler:
+            detach_file_logging(file_handler)
     return 0
 
 

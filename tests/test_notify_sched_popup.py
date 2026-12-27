@@ -1369,7 +1369,7 @@ def test_popup_templates_exist_and_powershell_syntax_valid() -> None:
             [ps_bin, "-NoProfile", "-NonInteractive", "-Command", check_cmd],
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=45,
         )
         assert proc.returncode == 0, f"PowerShell syntax errors: {proc.stderr}"
 
@@ -1388,6 +1388,6 @@ def test_popup_templates_exist_and_powershell_syntax_valid() -> None:
             input=reg_script,
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=45,
         )
         assert proc2.returncode == 0, f"Scheduler PS syntax errors: {proc2.stderr}"

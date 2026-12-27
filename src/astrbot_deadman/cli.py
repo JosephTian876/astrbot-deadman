@@ -16,6 +16,13 @@ from typing import Any, Dict, Optional, Sequence
 from astrbot_deadman import APP_NAME, __version__
 from astrbot_deadman.core.config import CLOUD_CHECK_INTERVALS, load_config
 from astrbot_deadman.core.controller import DeadmanController
+from astrbot_deadman.core.logging_utils import (
+    DEFAULT_LOG_LOGGER,
+    _SecretRedactingFilter,
+    _SecretRedactingFormatter,
+    attach_file_logging,
+    detach_file_logging,
+)
 from astrbot_deadman.core.runtime import is_frozen, runtime_base_dir
 from astrbot_deadman.core.scheduler import create_scheduler_provider
 from astrbot_deadman.core.secret_store import create_default_secret_store
@@ -33,6 +40,45 @@ from astrbot_deadman.web.server import (
     bootstrap_private_repository,
     discover_source,
 )
+
+logger = logging.getLogger(__name__)
+_CLI_CONSOLE_HANDLER_ATTR = "_deadman_cli_console_handler"
+
+
+def _configure_console_logging(verbose: bool, *, json_mode: bool = False) -> None:
+    """Configure stderr logging without blocking INFO records destined for the file handler.
+
+    Under ``--json`` (without ``--verbose``), stderr logging is silenced so machine-readable
+    CLI output produces zero stderr noise while ``deadman.log`` still captures warnings/errors.
+    """
+    if verbose:
+        console_level = logging.DEBUG
+    elif json_mode:
+        console_level = logging.CRITICAL + 1
+    else:
+        console_level = logging.WARNING
+
+    root = logging.getLogger()
+    cli_handler: Optional[logging.Handler] = None
+    for existing in root.handlers:
+        if getattr(existing, _CLI_CONSOLE_HANDLER_ATTR, False):
+            cli_handler = existing
+            break
+
+    if cli_handler is None and not root.handlers:
+        cli_handler = logging.StreamHandler()
+        cli_handler.setFormatter(
+            _SecretRedactingFormatter("%(levelname)s %(name)s: %(message)s", use_utc=False)
+        )
+        cli_handler.addFilter(_SecretRedactingFilter())
+        setattr(cli_handler, _CLI_CONSOLE_HANDLER_ATTR, True)
+        root.addHandler(cli_handler)
+
+    if cli_handler is not None:
+        cli_handler.setLevel(console_level)
+
+    if cli_handler is not None or not root.handlers:
+        root.setLevel(logging.DEBUG if verbose else logging.WARNING)
 
 
 def _resolve_config_path(explicit: Optional[Path]) -> Path:
@@ -123,8 +169,12 @@ def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
         if server.is_headless_auth_required():
             server.ensure_headless_auth_token()
         mode_tag = " [DEMO]" if server.demo_mode else ""
+        if not server.demo_mode:
+            logger.info("console foreground serving at %s/", server.base_url)
         print(f"{APP_NAME} Web Console{mode_tag} serving at {server.base_url}/", flush=True)
         server.serve_forever()
+        if not server.demo_mode:
+            logger.info("console foreground stopped")
         return 0
 
     res = launch_console(
@@ -134,6 +184,17 @@ def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
         no_browser=bool(args.no_browser),
         demo_mode=demo,
     )
+    if not demo:
+        if res.get("ok"):
+            logger.info(
+                "console launch ok=True host=%s port=%s pid=%s reused=%s",
+                res.get("host"),
+                res.get("port"),
+                res.get("pid"),
+                res.get("reused"),
+            )
+        else:
+            logger.error("console launch failed: %s", res.get("detail", "unknown error"))
     if as_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
     elif res.get("ok"):
@@ -340,6 +401,19 @@ def _cmd_bootstrap_repo(args: argparse.Namespace) -> int:
         config_path=cfg_path,
     )
     ok = status_code == 200 and bool(payload.get("ok"))
+    if ok:
+        logger.info(
+            "bootstrap-repo ok=True repo=%s files=%d",
+            payload.get("repo"),
+            len(payload.get("files_bootstrapped", [])),
+        )
+    else:
+        logger.error(
+            "bootstrap-repo failed repo=%s status=%d detail=%s",
+            args.repo,
+            status_code,
+            payload.get("detail", "bootstrap failed"),
+        )
     human = (
         f"Bootstrapped private repository {payload.get('repo')} "
         f"({len(payload.get('files_bootstrapped', []))} files)."
@@ -361,6 +435,7 @@ def _cmd_arm(args: argparse.Namespace) -> int:
             "error": "invalid_confirm_text",
             "detail": "Confirmation required: pass --confirm 'CONFIRM ARM' or '确认启用'.",
         }
+        logger.warning("arm blocked: invalid_confirm_text")
         _emit(err, as_json=bool(args.json), human_text=f"Error: {err['detail']}")
         return 2
 
@@ -374,6 +449,7 @@ def _cmd_arm(args: argparse.Namespace) -> int:
                 "remote_detail": snap.detail,
                 "detail": f"GitHub unreachable: {snap.detail}",
             }
+            logger.warning("arm blocked: remote_unreachable detail=%s", snap.detail)
             _emit(err, as_json=bool(args.json), human_text=f"Error: {err['detail']}")
             return 1
         if snap.is_private is not True:
@@ -382,6 +458,7 @@ def _cmd_arm(args: argparse.Namespace) -> int:
                 "error": "repo_not_private",
                 "detail": "Refused to arm: repository is not private.",
             }
+            logger.warning("arm blocked: repo_not_private")
             _emit(err, as_json=bool(args.json), human_text=f"Error: {err['detail']}")
             return 1
         if not snap.has_cloud_release_secret:
@@ -390,6 +467,7 @@ def _cmd_arm(args: argparse.Namespace) -> int:
                 "error": "missing_release_secret",
                 "detail": "Refused to arm: DEADMAN_RELEASE_TOKEN secret is not set.",
             }
+            logger.warning("arm blocked: missing_release_secret")
             _emit(err, as_json=bool(args.json), human_text=f"Error: {err['detail']}")
             return 1
 
@@ -425,6 +503,7 @@ def _cmd_unlock_trigger(args: argparse.Namespace) -> int:
             "error": "invalid_confirm_text",
             "detail": "Confirmation required: pass --confirm 'UNLOCK' or '确认解除锁定'.",
         }
+        logger.warning("unlock-trigger blocked: invalid_confirm_text")
         _emit(err, as_json=bool(args.json), human_text=f"Error: {err['detail']}")
         return 2
 
@@ -539,6 +618,14 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
         ok, detail = (
             provider.install(sched_cfg) if action == "install" else provider.uninstall(sched_cfg)
         )
+        (logger.info if ok else logger.warning)(
+            "tasks action=%s scope=%s provider=%s ok=%s detail=%s",
+            action,
+            scope,
+            provider.name,
+            ok,
+            detail,
+        )
         tasks = provider.inspect()
         _emit(
             {
@@ -558,6 +645,14 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
             provider.install_web_autostart(sched_cfg)
             if action == "install"
             else provider.uninstall_web_autostart(sched_cfg)
+        )
+        (logger.info if ok else logger.warning)(
+            "tasks action=%s scope=%s provider=%s ok=%s detail=%s",
+            action,
+            scope,
+            provider.name,
+            ok,
+            detail,
         )
         web_info = provider.inspect_web_autostart()
         _emit(
@@ -584,6 +679,14 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
     )
     ok = g_ok and w_ok
     detail = f"{g_detail}; {w_detail}"
+    (logger.info if ok else logger.warning)(
+        "tasks action=%s scope=%s provider=%s ok=%s detail=%s",
+        action,
+        scope,
+        provider.name,
+        ok,
+        detail,
+    )
     _emit(
         {
             "ok": ok,
@@ -892,9 +995,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.DEBUG if getattr(args, "verbose", False) else logging.WARNING,
-        format="%(levelname)s %(name)s: %(message)s",
+    _configure_console_logging(
+        bool(getattr(args, "verbose", False)),
+        json_mode=bool(getattr(args, "json", False)),
     )
 
     cmd = args.command
@@ -910,7 +1013,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.status = False
         cmd = "console"
 
+    is_demo_cmd = cmd == "demo" or (
+        cmd in ("console", "web") and bool(getattr(args, "demo", False))
+    )
+    file_handler: Optional[logging.Handler] = None
+    owns_file_handler = False
+
     try:
+        if cmd != "decrypt" and not is_demo_cmd:
+            cfg_path = _resolve_config_path(getattr(args, "config", None))
+            cfg = load_config(cfg_path, missing_ok=True)
+            if not cfg.profile.demo_mode:
+                log_path = cfg.resolved_log_file()
+                if log_path is not None:
+                    pkg_logger = logging.getLogger(DEFAULT_LOG_LOGGER)
+                    pre_existing = set(pkg_logger.handlers)
+                    log_level = (
+                        logging.DEBUG if getattr(args, "verbose", False) else logging.INFO
+                    )
+                    file_handler = attach_file_logging(log_path, level=log_level)
+                    owns_file_handler = (
+                        file_handler is not None and file_handler not in pre_existing
+                    )
+
         if cmd in ("console", "web"):
             return _cmd_console(args, force_demo=False)
         if cmd == "demo":
@@ -946,11 +1071,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
+        logger.error("CLI command '%s' failed: %s: %s", cmd, type(exc).__name__, exc)
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": type(exc).__name__, "detail": str(exc)}))
         else:
             print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if owns_file_handler:
+            detach_file_logging(file_handler)
 
     parser.print_help()
     return 2

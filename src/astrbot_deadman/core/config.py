@@ -1408,8 +1408,25 @@ class DeadmanConfig:
         base_dir: Optional[Union[str, Path]] = None,
     ) -> Path:
         """Resolve a relative or absolute path anchored at base_dir or this config's directory."""
-        anchor = base_dir if base_dir is not None else self.base_dir
+        if base_dir is not None:
+            anchor: Optional[Union[str, Path]] = base_dir
+        elif self.base_dir is not None:
+            anchor = self.base_dir
+        elif self.config_path is not None:
+            anchor = Path(self.config_path).expanduser().resolve().parent
+        else:
+            anchor = None
         return resolve_path(rel_or_abs, base_dir=anchor)
+
+    def resolved_log_file(self) -> Optional[Path]:
+        """Resolve ``log_file`` anchored at this config's directory, or ``None`` if blank."""
+        raw = (self.log_file or "").strip()
+        if not raw:
+            return None
+        try:
+            return self.resolve_path(raw)
+        except (OSError, ValueError):
+            return None
 
 
 def resolve_path(
