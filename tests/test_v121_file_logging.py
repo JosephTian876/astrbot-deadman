@@ -14,13 +14,14 @@ from typing import Any, Dict, List
 
 import pytest
 
-from astrbot_deadman.cli import _configure_console_logging
+from astrbot_deadman.cli import _configure_console_logging, _emit, _safe_print
 from astrbot_deadman.cli import main as cli_main
 from astrbot_deadman.core.config import DeadmanConfig, save_config
 from astrbot_deadman.core.controller import DeadmanController
 from astrbot_deadman.core.logging_utils import (
     DEFAULT_LOG_LOGGER,
     REDACTED_PLACEHOLDER,
+    _EncodingSafeStreamHandler,
     _SafeRotatingFileHandler,
     _SecretRedactingFilter,
     _SecretRedactingFormatter,
@@ -793,3 +794,265 @@ def test_resolved_log_file_anchors_to_config_path_when_cwd_differs(
         log_file="state/deadman.log",
     )
     assert cfg_override.resolved_log_file() == (override_dir / "state" / "deadman.log").resolve()
+
+
+def test_cli_subprocess_cp1252_lossless_json_and_zero_stderr(tmp_path: Path) -> None:
+    """Under PYTHONIOENCODING=cp1252, --json falls back losslessly to ASCII JSON."""
+    _cfg, cfg_path, _src = _make_folder_config(tmp_path, log_file="state/deadman.log")
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"
+
+    proc_arm = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "astrbot_deadman",
+            "--config",
+            str(cfg_path),
+            "arm",
+            "--confirm",
+            "WRONG",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="cp1252",
+        env=env,
+        timeout=30,
+    )
+    assert proc_arm.returncode == 2, f"stdout={proc_arm.stdout!r}, stderr={proc_arm.stderr!r}"
+    assert proc_arm.stderr == "", f"Unexpected stderr under cp1252 --json: {proc_arm.stderr!r}"
+    assert proc_arm.stdout.isascii(), "cp1252 JSON fallback must emit pure ASCII JSON"
+    parsed = json.loads(proc_arm.stdout)
+    assert parsed["ok"] is False
+    assert parsed["error"] == "invalid_confirm_text"
+    assert "确认启用" in parsed["detail"]
+
+    # Non-JSON plain text and --help with CJK phrases also succeed cleanly on cp1252 pipes
+    proc_plain = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "astrbot_deadman",
+            "--config",
+            str(cfg_path),
+            "arm",
+            "--confirm",
+            "WRONG",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="cp1252",
+        env=env,
+        timeout=30,
+    )
+    assert proc_plain.returncode == 2
+    assert "CONFIRM ARM" in proc_plain.stdout
+
+    proc_help = subprocess.run(
+        [sys.executable, "-m", "astrbot_deadman", "arm", "--help"],
+        capture_output=True,
+        text=True,
+        encoding="cp1252",
+        env=env,
+        timeout=30,
+    )
+    assert proc_help.returncode == 0
+    assert "CONFIRM ARM" in proc_help.stdout
+
+
+def test_cli_subprocess_utf8_preserves_literal_cjk_json(tmp_path: Path) -> None:
+    """Under PYTHONIOENCODING=utf-8, --json emits readable unescaped UTF-8 CJK."""
+    _cfg, cfg_path, _src = _make_folder_config(tmp_path, log_file="state/deadman.log")
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    proc_arm = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "astrbot_deadman",
+            "--config",
+            str(cfg_path),
+            "arm",
+            "--confirm",
+            "WRONG",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=30,
+    )
+    assert proc_arm.returncode == 2
+    assert proc_arm.stderr == ""
+    assert "确认启用" in proc_arm.stdout
+    parsed = json.loads(proc_arm.stdout)
+    assert parsed["ok"] is False
+    assert "确认启用" in parsed["detail"]
+
+
+def test_cli_subprocess_gbk_and_emit_narrow_encoding_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify gbk subprocess, gbk+emoji / cp1252 _emit() fallbacks, and pythonw stream=None."""
+    _cfg, cfg_path, _src = _make_folder_config(tmp_path, log_file="state/deadman.log")
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "gbk"
+
+    proc_gbk = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "astrbot_deadman",
+            "--config",
+            str(cfg_path),
+            "arm",
+            "--confirm",
+            "WRONG",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="gbk",
+        env=env,
+        timeout=30,
+    )
+    assert proc_gbk.returncode == 2
+    assert proc_gbk.stderr == ""
+    assert "确认启用" in proc_gbk.stdout
+    assert "确认启用" in json.loads(proc_gbk.stdout)["detail"]
+
+    # 1. GBK stream + emoji: JSON falls back losslessly to ASCII; plain text preserves CJK
+    gbk_json_raw = io.BytesIO()
+    gbk_json_stream = io.TextIOWrapper(gbk_json_raw, encoding="gbk", errors="strict")
+    payload_emoji = {"ok": True, "detail": "确认启用 🤖"}
+    _emit(payload_emoji, as_json=True, human_text="确认启用 🤖", stream=gbk_json_stream)
+    gbk_json_stream.flush()
+    gbk_json_text = gbk_json_raw.getvalue().decode("gbk")
+    assert gbk_json_text.isascii()
+    assert json.loads(gbk_json_text) == payload_emoji
+
+    gbk_plain_raw = io.BytesIO()
+    gbk_plain_stream = io.TextIOWrapper(gbk_plain_raw, encoding="gbk", errors="strict")
+    _emit(payload_emoji, as_json=False, human_text="确认启用 🤖", stream=gbk_plain_stream)
+    gbk_plain_stream.flush()
+    gbk_plain_text = gbk_plain_raw.getvalue().decode("gbk")
+    assert "确认启用" in gbk_plain_text
+    assert "?" in gbk_plain_text
+
+    # 2. cp1252 stream (even with errors="replace"!): JSON stays 100% lossless via ASCII escape
+    for err_mode in ("strict", "replace"):
+        cp_raw = io.BytesIO()
+        cp_stream = io.TextIOWrapper(cp_raw, encoding="cp1252", errors=err_mode)
+        _emit(payload_emoji, as_json=True, human_text="确认启用 🤖", stream=cp_stream)
+        cp_stream.flush()
+        decoded = cp_raw.getvalue().decode("cp1252")
+        assert json.loads(decoded) == payload_emoji
+
+    cp_plain_raw = io.BytesIO()
+    cp_plain_stream = io.TextIOWrapper(cp_plain_raw, encoding="cp1252", errors="strict")
+    _emit(payload_emoji, as_json=False, human_text="Error: 确认启用 🤖", stream=cp_plain_stream)
+    cp_plain_stream.flush()
+    assert "Error:" in cp_plain_raw.getvalue().decode("cp1252")
+
+    # 3. stream=None and sys.stdout=None (pythonw.exe) must never crash
+    _emit(payload_emoji, as_json=True, human_text="确认启用 🤖", stream=None)
+    _emit(payload_emoji, as_json=False, human_text="确认启用 🤖", stream=None)
+    _safe_print("确认启用 🤖", stream=None)
+    monkeypatch.setattr(sys, "stdout", None)
+    _emit(payload_emoji, as_json=True, human_text="确认启用 🤖")
+    _emit(payload_emoji, as_json=False, human_text="确认启用 🤖")
+    _safe_print("确认启用 🤖")
+
+
+def test_cli_top_level_exception_handler_safe_on_cp1252(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Top-level cli.main except block never re-throws UnicodeEncodeError on CJK/emoji errors."""
+    _cfg, cfg_path, _src = _make_folder_config(tmp_path, log_file="state/deadman.log")
+
+    def _boom(_args: Any) -> int:
+        raise RuntimeError("配置错误：路径包含中文 🤖")
+
+    monkeypatch.setattr("astrbot_deadman.cli._cmd_status", _boom)
+
+    # 1. --json mode writes lossless ASCII JSON to cp1252 stdout
+    out_raw = io.BytesIO()
+    err_raw = io.BytesIO()
+    out_stream = io.TextIOWrapper(out_raw, encoding="cp1252", errors="strict")
+    err_stream = io.TextIOWrapper(err_raw, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+    rc_json = cli_main(["--config", str(cfg_path), "status", "--json"])
+    out_stream.flush()
+    err_stream.flush()
+    assert rc_json == 1
+    parsed = json.loads(out_raw.getvalue().decode("cp1252"))
+    assert parsed["ok"] is False
+    assert parsed["error"] == "RuntimeError"
+    assert parsed["detail"] == "配置错误：路径包含中文 🤖"
+
+    # 2. Plain text mode writes degraded error cleanly to cp1252 stderr without re-raising
+    out_raw2 = io.BytesIO()
+    err_raw2 = io.BytesIO()
+    out_stream2 = io.TextIOWrapper(out_raw2, encoding="cp1252", errors="strict")
+    err_stream2 = io.TextIOWrapper(err_raw2, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", out_stream2)
+    monkeypatch.setattr(sys, "stderr", err_stream2)
+    rc_plain = cli_main(["--config", str(cfg_path), "status"])
+    out_stream2.flush()
+    err_stream2.flush()
+    assert rc_plain == 1
+    err_text = err_raw2.getvalue().decode("cp1252")
+    assert "Error:" in err_text
+    assert "--- Logging error ---" not in err_text
+
+
+def test_encoding_safe_console_stream_handler_cp1252_redacts_without_logging_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console StreamHandler logs CJK + emoji + secret traceback on strict cp1252 cleanly."""
+    raw = io.BytesIO()
+    cp1252_stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    stderr_capture = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr_capture)
+
+    handler = _EncodingSafeStreamHandler(cp1252_stream)
+    handler.setFormatter(
+        _SecretRedactingFormatter("%(levelname)s %(name)s: %(message)s", use_utc=False)
+    )
+    handler.addFilter(_SecretRedactingFilter())
+
+    test_logger = logging.getLogger("astrbot_deadman.test_cp1252_console_handler")
+    saved_handlers = list(test_logger.handlers)
+    saved_propagate = test_logger.propagate
+    saved_level = test_logger.level
+    test_logger.handlers = [handler]
+    test_logger.propagate = False
+    test_logger.setLevel(logging.DEBUG)
+    secret = "gh" + "p_" + "Cp1252ConsoleRedactionSecret987654"
+    try:
+        try:
+            raise RuntimeError(f"中文失败 🤖 token={secret}")
+        except RuntimeError:
+            test_logger.exception("同步异常 确认启用 🤖 key=%s", secret)
+        cp1252_stream.flush()
+        output = raw.getvalue().decode("cp1252")
+        assert "ERROR astrbot_deadman.test_cp1252_console_handler:" in output
+        assert REDACTED_PLACEHOLDER in output
+        assert secret not in output
+        assert "--- Logging error ---" not in output
+        assert stderr_capture.getvalue() == ""
+
+        # stream=None (pythonw.exe) must also be a silent no-op
+        handler.setStream(None)  # type: ignore[arg-type]
+        test_logger.warning("pythonw 中文测试 🤖")
+        assert stderr_capture.getvalue() == ""
+    finally:
+        test_logger.handlers = saved_handlers
+        test_logger.propagate = saved_propagate
+        test_logger.setLevel(saved_level)

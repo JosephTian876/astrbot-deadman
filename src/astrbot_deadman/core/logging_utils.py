@@ -19,9 +19,11 @@ Provides a lightweight, pure-stdlib logging helper attached to the
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -38,6 +40,88 @@ REDACTED_PLACEHOLDER = "[REDACTED]"
 
 _LOGGING_LOCK = threading.RLock()
 _ORIGINAL_LOGGER_LEVELS: Dict[str, int] = {}
+_DEFAULT_STDOUT: Any = object()
+
+
+def _sanitize_text_for_stream(text: str, stream: Any) -> str:
+    """Return a copy of ``text`` encodable by ``stream`` (degrading with ``?``)."""
+    encoding = getattr(stream, "encoding", None) or "ascii"
+    try:
+        return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+    except LookupError:
+        return text.encode("ascii", errors="replace").decode("ascii", errors="replace")
+
+
+def _write_text_safe(text: str, stream: Any) -> None:
+    """Write raw ``text`` to ``stream`` without raising ``UnicodeEncodeError``."""
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        safe = _sanitize_text_for_stream(text, stream)
+        try:
+            stream.write(safe)
+        except UnicodeEncodeError:
+            stream.write(text.encode("ascii", errors="replace").decode("ascii", errors="replace"))
+
+
+def safe_print(
+    text: str = "",
+    *,
+    stream: Any = _DEFAULT_STDOUT,
+    flush: bool = False,
+) -> None:
+    """Print ``text`` + newline safely without changing the stream's codec.
+
+    When ``stream`` is omitted, writes to ``sys.stdout``. When ``stream`` (or
+    ``sys.stdout`` under ``pythonw.exe``) is ``None``, returns cleanly.
+    """
+    target = sys.stdout if stream is _DEFAULT_STDOUT else stream
+    if target is None:
+        return
+    _write_text_safe(f"{text}\n", target)
+    if flush:
+        try:
+            target.flush()
+        except OSError:
+            pass
+
+
+def format_json_for_stream(payload: Any, stream: Any) -> str:
+    """Serialize ``payload`` as indented JSON with lossless ASCII fallback for narrow pipes."""
+    raw = json.dumps(payload, indent=2, ensure_ascii=False)
+    encoding = getattr(stream, "encoding", None)
+    if encoding:
+        try:
+            raw.encode(encoding)
+            return raw
+        except (UnicodeEncodeError, LookupError):
+            return json.dumps(payload, indent=2, ensure_ascii=True)
+    return raw
+
+
+def emit_json(
+    payload: Any,
+    *,
+    stream: Any = _DEFAULT_STDOUT,
+    flush: bool = False,
+) -> None:
+    """Write JSON ``payload`` to ``stream``, falling back losslessly to ASCII JSON if needed."""
+    target = sys.stdout if stream is _DEFAULT_STDOUT else stream
+    if target is None:
+        return
+    rendered = format_json_for_stream(payload, target)
+    try:
+        target.write(f"{rendered}\n")
+    except UnicodeEncodeError:
+        ascii_rendered = json.dumps(payload, indent=2, ensure_ascii=True)
+        target.write(f"{ascii_rendered}\n")
+    if flush:
+        try:
+            target.flush()
+        except OSError:
+            pass
 
 # Patterns split lightly on static prefixes so repository leak scanners never false-positive.
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
@@ -245,6 +329,28 @@ class _SecretRedactingFormatter(logging.Formatter):
         if isinstance(record.exc_text, str) and record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
         return redact_secrets(super().format(record))
+
+
+class _EncodingSafeStreamHandler(logging.StreamHandler):
+    """``StreamHandler`` that safely writes to non-UTF-8 or ``None`` console streams.
+
+    Preserves the stream's native pipe encoding (never mutating stdout/stderr codecs out
+    from under parent processes) while degrading unencodable characters with ``?``
+    instead of triggering ``--- Logging error ---``.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        stream = self.stream
+        if stream is None:
+            return
+        try:
+            msg = self.format(record)
+            _write_text_safe(msg + self.terminator, stream)
+            self.flush()
+        except RecursionError:
+            raise
+        except Exception:
+            self.handleError(record)
 
 
 class _SafeRotatingFileHandler(RotatingFileHandler):
@@ -554,10 +660,17 @@ __all__ = [
     "DEFAULT_LOG_LOGGER",
     "DEFAULT_LOG_MAX_BYTES",
     "REDACTED_PLACEHOLDER",
+    "_DEFAULT_STDOUT",
+    "_EncodingSafeStreamHandler",
     "_SafeRotatingFileHandler",
     "_SecretRedactingFilter",
     "_SecretRedactingFormatter",
+    "_sanitize_text_for_stream",
+    "_write_text_safe",
     "attach_file_logging",
     "detach_file_logging",
+    "emit_json",
+    "format_json_for_stream",
     "redact_secrets",
+    "safe_print",
 ]

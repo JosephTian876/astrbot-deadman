@@ -383,6 +383,47 @@ def _prompt_passphrase() -> str:
     return line.rstrip("\r\n")
 
 
+_DEFAULT_STDOUT: Any = object()
+
+
+def _safe_print(text: str = "", *, stream: Any = _DEFAULT_STDOUT) -> None:
+    target = sys.stdout if stream is _DEFAULT_STDOUT else stream
+    if target is None:
+        return
+    output = f"{text}\n"
+    try:
+        target.write(output)
+    except UnicodeEncodeError:
+        encoding = getattr(target, "encoding", None) or "ascii"
+        try:
+            safe = output.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except LookupError:
+            safe = output.encode("ascii", errors="replace").decode("ascii", errors="replace")
+        try:
+            target.write(safe)
+        except UnicodeEncodeError:
+            target.write(
+                output.encode("ascii", errors="replace").decode("ascii", errors="replace")
+            )
+
+
+def _emit_json(payload: Any, *, stream: Any = _DEFAULT_STDOUT) -> None:
+    target = sys.stdout if stream is _DEFAULT_STDOUT else stream
+    if target is None:
+        return
+    raw = json.dumps(payload, indent=2, ensure_ascii=False)
+    encoding = getattr(target, "encoding", None)
+    if encoding:
+        try:
+            raw.encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            raw = json.dumps(payload, indent=2, ensure_ascii=True)
+    try:
+        target.write(f"{raw}\n")
+    except UnicodeEncodeError:
+        target.write(f"{json.dumps(payload, indent=2, ensure_ascii=True)}\n")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -417,57 +458,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     src: Path = args.archive
     if not src.is_file():
-        print(f"Error: File not found: {src}", file=sys.stderr)
+        _safe_print(f"Error: File not found: {src}", stream=sys.stderr)
         return 1
 
     try:
         header = inspect_envelope(src)
     except (DecryptionError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 1
 
     if args.inspect:
-        print(json.dumps(header, indent=2, ensure_ascii=False))
+        _emit_json(header)
         return 0
 
     try:
         import cryptography  # noqa: F401
     except ImportError:
-        print(
+        _safe_print(
             "Error: The 'cryptography' package is required. "
             "Install it with: pip install cryptography",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 2
 
     dst: Path = args.output if args.output is not None else _safe_default_output(src, header)
     if dst.exists() and not args.force:
-        print(
+        _safe_print(
             f"Error: Output file already exists: {dst} (use --force to overwrite).",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 1
 
     try:
         passphrase = _prompt_passphrase()
     except (EOFError, KeyboardInterrupt):
-        print("\nCancelled.", file=sys.stderr)
+        _safe_print("\nCancelled.", stream=sys.stderr)
         return 130
 
     if not passphrase:
-        print("Error: Passphrase cannot be empty.", file=sys.stderr)
+        _safe_print("Error: Passphrase cannot be empty.", stream=sys.stderr)
         return 1
 
     try:
         meta = decrypt_file(src, dst, passphrase)
     except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 2
     except (DecryptionError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 1
 
-    print(
+    _safe_print(
         f"OK: decrypted {dst} ({meta['orig_size']} bytes, sha256={meta['orig_sha256']})"
     )
     return 0

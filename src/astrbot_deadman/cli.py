@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import json
 import logging
 import os
 import signal
@@ -17,11 +16,17 @@ from astrbot_deadman import APP_NAME, __version__
 from astrbot_deadman.core.config import CLOUD_CHECK_INTERVALS, load_config
 from astrbot_deadman.core.controller import DeadmanController
 from astrbot_deadman.core.logging_utils import (
+    _DEFAULT_STDOUT,
     DEFAULT_LOG_LOGGER,
+    _EncodingSafeStreamHandler,
+    _sanitize_text_for_stream,
     _SecretRedactingFilter,
     _SecretRedactingFormatter,
+    _write_text_safe,
     attach_file_logging,
     detach_file_logging,
+    emit_json,
+    safe_print,
 )
 from astrbot_deadman.core.runtime import is_frozen, runtime_base_dir
 from astrbot_deadman.core.scheduler import create_scheduler_provider
@@ -66,7 +71,7 @@ def _configure_console_logging(verbose: bool, *, json_mode: bool = False) -> Non
             break
 
     if cli_handler is None and not root.handlers:
-        cli_handler = logging.StreamHandler()
+        cli_handler = _EncodingSafeStreamHandler()
         cli_handler.setFormatter(
             _SecretRedactingFormatter("%(levelname)s %(name)s: %(message)s", use_utc=False)
         )
@@ -91,11 +96,52 @@ def _resolve_config_path(explicit: Optional[Path]) -> Path:
     return default_local.resolve()
 
 
-def _emit(payload: Any, *, as_json: bool, human_text: str) -> None:
+def _safe_print(
+    text: str = "",
+    *,
+    stream: Any = _DEFAULT_STDOUT,
+    flush: bool = False,
+) -> None:
+    """Write ``text`` cleanly to ``stream`` (default ``sys.stdout``) without encoding crashes."""
+    safe_print(text, stream=stream, flush=flush)
+
+
+def _emit(
+    payload: Any,
+    *,
+    as_json: bool,
+    human_text: str,
+    stream: Any = _DEFAULT_STDOUT,
+) -> None:
     if as_json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        emit_json(payload, stream=stream)
     else:
-        print(human_text)
+        _safe_print(human_text, stream=stream)
+
+
+def _safe_input(prompt: str, *, fallback_prompt: Optional[str] = None) -> str:
+    chosen = prompt
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding:
+        try:
+            chosen.encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            chosen = (
+                fallback_prompt
+                if fallback_prompt is not None
+                else _sanitize_text_for_stream(prompt, sys.stdout)
+            )
+    return input(chosen).strip()
+
+
+class _EncodingSafeArgumentParser(argparse.ArgumentParser):
+    """``ArgumentParser`` whose help/error output degrades cleanly on non-UTF-8 pipes."""
+
+    def _print_message(self, message: str, file: Any = None) -> None:
+        if not message:
+            return
+        target = sys.stderr if file is None else file
+        _write_text_safe(message, target)
 
 
 def _prompt_secret(prompt: str) -> str:
@@ -171,7 +217,7 @@ def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
         mode_tag = " [DEMO]" if server.demo_mode else ""
         if not server.demo_mode:
             logger.info("console foreground serving at %s/", server.base_url)
-        print(f"{APP_NAME} Web Console{mode_tag} serving at {server.base_url}/", flush=True)
+        _safe_print(f"{APP_NAME} Web Console{mode_tag} serving at {server.base_url}/", flush=True)
         server.serve_forever()
         if not server.demo_mode:
             logger.info("console foreground stopped")
@@ -196,14 +242,17 @@ def _cmd_console(args: argparse.Namespace, *, force_demo: bool = False) -> int:
         else:
             logger.error("console launch failed: %s", res.get("detail", "unknown error"))
     if as_json:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        emit_json(res)
     elif res.get("ok"):
         mode_tag = " [DEMO]" if res["demo_mode"] else ""
-        print(f"{APP_NAME} Web Console{mode_tag}: {res['url']}")
+        _safe_print(f"{APP_NAME} Web Console{mode_tag}: {res['url']}")
         if not res["browser_opened"]:
-            print(f"Open in browser ({res['browser_detail']}).")
+            _safe_print(f"Open in browser ({res['browser_detail']}).")
     else:
-        print(f"Error: {res.get('detail', 'Failed to launch console')}", file=sys.stderr)
+        _safe_print(
+            f"Error: {res.get('detail', 'Failed to launch console')}",
+            stream=sys.stderr,
+        )
     return 0 if res.get("ok") else 1
 
 
@@ -239,7 +288,10 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             controller=controller,
         )
         console_server.start_in_thread()
-        print(f"Embedded Web Console listening at {console_server.base_url}/", flush=True)
+        _safe_print(
+            f"Embedded Web Console listening at {console_server.base_url}/",
+            flush=True,
+        )
 
     try:
         summary = controller.run_daemon(
@@ -331,11 +383,11 @@ def _cmd_backup_sync(args: argparse.Namespace) -> int:
         if len(p_args) == 3 and isinstance(p_args[1], int) and isinstance(p_args[2], int):
             asset, done_b, total_b = p_args
             pct = (done_b / total_b * 100.0) if total_b > 0 else 100.0
-            print(f"  upload {asset}: {pct:.1f}%", flush=True)
+            _safe_print(f"  upload {asset}: {pct:.1f}%", flush=True)
         elif p_args:
-            print("  " + " ".join(str(x) for x in p_args), flush=True)
+            _safe_print("  " + " ".join(str(x) for x in p_args), flush=True)
         elif p_kwargs:
-            print(f"  {p_kwargs}", flush=True)
+            _safe_print(f"  {p_kwargs}", flush=True)
 
     res = controller.run_backup_sync(force=bool(args.force), progress_cb=_progress)
     _emit(
@@ -352,7 +404,7 @@ def _cmd_discover(args: argparse.Namespace) -> int:
     try:
         candidates, summary = discover_source(cfg, adapter_id=args.adapter, path_override=args.path)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 2
 
     payload = {"ok": True, "candidates": candidates, "discovery": summary.to_dict()}
@@ -383,7 +435,10 @@ def _cmd_bootstrap_repo(args: argparse.Namespace) -> int:
     message_text: Optional[str] = None
     if args.message_file is not None:
         if not args.message_file.is_file():
-            print(f"Error: message file not found: {args.message_file}", file=sys.stderr)
+            _safe_print(
+                f"Error: message file not found: {args.message_file}",
+                stream=sys.stderr,
+            )
             return 1
         message_text = args.message_file.read_text(encoding="utf-8-sig")
 
@@ -428,7 +483,10 @@ def _cmd_arm(args: argparse.Namespace) -> int:
     cfg_path = _resolve_config_path(args.config)
     confirm = (args.confirm or "").strip()
     if not confirm and sys.stdin is not None and sys.stdin.isatty():
-        confirm = input("Type 'CONFIRM ARM' (or '确认启用') to arm the switch: ").strip()
+        confirm = _safe_input(
+            "Type 'CONFIRM ARM' (or '确认启用') to arm the switch: ",
+            fallback_prompt="Type 'CONFIRM ARM' to arm the switch: ",
+        )
     if confirm.lower() not in ARM_CONFIRM_PHRASES:
         err = {
             "ok": False,
@@ -496,7 +554,10 @@ def _cmd_unlock_trigger(args: argparse.Namespace) -> int:
     cfg_path = _resolve_config_path(args.config)
     confirm = (args.confirm or "").strip()
     if not confirm and sys.stdin is not None and sys.stdin.isatty():
-        confirm = input("Type 'UNLOCK' (or '确认解除锁定') to clear post-trigger lock: ").strip()
+        confirm = _safe_input(
+            "Type 'UNLOCK' (or '确认解除锁定') to clear post-trigger lock: ",
+            fallback_prompt="Type 'UNLOCK' to clear post-trigger lock: ",
+        )
     if confirm.lower() not in UNLOCK_CONFIRM_PHRASES:
         err = {
             "ok": False,
@@ -516,43 +577,43 @@ def _cmd_unlock_trigger(args: argparse.Namespace) -> int:
 def _cmd_decrypt(args: argparse.Namespace) -> int:
     src: Path = args.archive
     if not src.is_file():
-        print(f"Error: File not found: {src}", file=sys.stderr)
+        _safe_print(f"Error: File not found: {src}", stream=sys.stderr)
         return 1
 
     try:
         header = inspect_envelope(src)
     except (CryptoError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 1
 
     if args.inspect:
-        print(json.dumps(header, indent=2, ensure_ascii=False))
+        emit_json(header)
         return 0
 
     dst: Path = (
         args.output if args.output is not None else _safe_default_decrypt_output(src, header)
     )
     if dst.exists() and not args.force:
-        print(
+        _safe_print(
             f"Error: Output file already exists: {dst} (use --force to overwrite).",
-            file=sys.stderr,
+            stream=sys.stderr,
         )
         return 1
 
     try:
         passphrase = _prompt_secret("Enter archive passphrase: ")
     except (EOFError, KeyboardInterrupt):
-        print("\nCancelled.", file=sys.stderr)
+        _safe_print("\nCancelled.", stream=sys.stderr)
         return 130
 
     if not passphrase:
-        print("Error: Passphrase cannot be empty.", file=sys.stderr)
+        _safe_print("Error: Passphrase cannot be empty.", stream=sys.stderr)
         return 1
 
     try:
         meta = StreamingAeadCipher().decrypt_file(src, dst, passphrase)
     except (DecryptionError, CryptoError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 1
 
     payload = {
@@ -728,7 +789,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable verbose debug logging.",
     )
 
-    parser = argparse.ArgumentParser(
+    parser = _EncodingSafeArgumentParser(
         prog=APP_NAME,
         description="Cross-platform dead-man's switch engine with sanitized continuity archives.",
     )
@@ -1073,9 +1134,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except Exception as exc:
         logger.error("CLI command '%s' failed: %s: %s", cmd, type(exc).__name__, exc)
         if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": type(exc).__name__, "detail": str(exc)}))
+            emit_json({"ok": False, "error": type(exc).__name__, "detail": str(exc)})
         else:
-            print(f"Error: {exc}", file=sys.stderr)
+            _safe_print(f"Error: {exc}", stream=sys.stderr)
         return 1
     finally:
         if owns_file_handler:

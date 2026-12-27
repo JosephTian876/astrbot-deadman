@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from astrbot_deadman import APP_NAME
 from astrbot_deadman.core.config import DeadmanConfig, load_config
+from astrbot_deadman.core.logging_utils import emit_json, safe_print
 from astrbot_deadman.core.runtime import detached_subprocess_env, is_frozen, runtime_base_dir
 from astrbot_deadman.web.server import CONSOLE_SERVER_META_FILENAME
 
@@ -618,19 +619,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.stop:
         res = stop_console(config_path=args.config)
         if args.json:
-            print(json.dumps(res, indent=2, ensure_ascii=False))
+            emit_json(res)
         else:
-            print(res["detail"])
+            safe_print(res["detail"])
         return 0 if res.get("ok") else 1
 
     if args.status:
         res = console_status(config_path=args.config, host=args.host, port=args.port)
         if args.json:
-            print(json.dumps(res, indent=2, ensure_ascii=False))
+            emit_json(res)
         else:
             state = "running" if res["running"] else "stopped"
             mode = " [DEMO]" if res["demo_mode"] else ""
-            print(f"Console status: {state}{mode} ({res['url']}, pid={res['pid']})")
+            safe_print(f"Console status: {state}{mode} ({res['url']}, pid={res['pid']})")
         return 0
 
     res = launch_console(
@@ -641,14 +642,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         demo_mode=args.demo,
     )
     if args.json:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        emit_json(res)
     elif res.get("ok"):
         mode_tag = " [DEMO MODE]" if res["demo_mode"] else ""
-        print(f"AstrBot Deadman Console{mode_tag} listening at: {res['url']}")
+        safe_print(f"AstrBot Deadman Console{mode_tag} listening at: {res['url']}")
         if not res["browser_opened"]:
-            print(f"Open the URL above in your browser ({res['browser_detail']}).")
+            safe_print(f"Open the URL above in your browser ({res['browser_detail']}).")
     else:
-        print(f"Error: {res.get('detail', 'Failed to launch console')}", file=sys.stderr)
+        safe_print(
+            f"Error: {res.get('detail', 'Failed to launch console')}",
+            stream=sys.stderr,
+        )
     return 0 if res.get("ok") else 1
 
 
