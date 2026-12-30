@@ -1493,3 +1493,73 @@ def test_core_package_lazy_exports() -> None:
     assert core_pkg.UNLOCK_CONFIRM_PHRASE == UNLOCK_CONFIRM_PHRASE
     assert "DeadmanController" in dir(core_pkg)
 
+
+@pytest.mark.parametrize(
+    ("raw_reason", "expected_en_fragment", "expected_zh_fragment"),
+    [
+        (
+            "Zero-leak audit failed (passed=False, total_hits=4).",
+            "stage 'audit': Zero-leak audit failed (passed=False, total_hits=4). All unverified",
+            "阶段失败：Zero-leak audit failed (passed=False, total_hits=4)。所有未通过",
+        ),
+        (
+            "零泄漏审计未通过。",
+            "stage 'audit': 零泄漏审计未通过. All unverified",
+            "阶段失败：零泄漏审计未通过。所有未通过",
+        ),
+        (
+            "Upload timed out...",
+            "stage 'audit': Upload timed out. All unverified",
+            "阶段失败：Upload timed out。所有未通过",
+        ),
+        (
+            "Sandbox verification failed! 。 ",
+            "stage 'audit': Sandbox verification failed. All unverified",
+            "阶段失败：Sandbox verification failed。所有未通过",
+        ),
+        (
+            "sandbox import failed",
+            "stage 'audit': sandbox import failed. All unverified",
+            "阶段失败：sandbox import failed。所有未通过",
+        ),
+        (
+            "...",
+            "stage 'audit': unknown error. All unverified",
+            "阶段失败：未知错误。所有未通过",
+        ),
+        (
+            "   ",
+            "stage 'audit': unknown error. All unverified",
+            "阶段失败：未知错误。所有未通过",
+        ),
+    ],
+)
+def test_build_backup_failed_event_no_double_punctuation(
+    tmp_path: Path,
+    raw_reason: str,
+    expected_en_fragment: str,
+    expected_zh_fragment: str,
+) -> None:
+    """_build_backup_failed_event normalizes trailing punctuation in both zh and en."""
+    forbidden_pairs = ("..", ".。", "。。", "。.", "!.", "!。", "！。", "?.", "?。", "？。")
+
+    for lang, expected_fragment in (("en", expected_en_fragment), ("zh", expected_zh_fragment)):
+        cfg, cfg_path = _make_config(tmp_path / lang, encryption_enabled=False)
+        cfg.profile.language = lang
+        controller = DeadmanController(
+            cfg,
+            config_path=cfg_path,
+            secret_store=MemorySecretStore(),
+            activity_provider=FakeActivityProvider(
+                last_alive=datetime(2026, 5, 1, 4, 0, 0, tzinfo=timezone.utc)
+            ),
+            notifier=NotificationHub(),
+            popup_provider=FakePopupProvider(),
+        )
+        event = controller._build_backup_failed_event("audit", raw_reason)
+        assert event.kind == "backup_failed"
+        assert expected_fragment in event.body
+        for bad in forbidden_pairs:
+            assert bad not in event.body, f"Unexpected double punctuation {bad!r} in {event.body!r}"
+
+

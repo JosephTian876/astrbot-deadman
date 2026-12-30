@@ -1025,16 +1025,19 @@ class DeadmanController:
 
     def _build_backup_failed_event(self, stage: str, reason: str) -> NotifyEvent:
         brand = self.cfg.profile.brand_name
+        clean_reason = str(reason or "").strip().rstrip(".。!！?？ \t\r\n")
         if self._lang() == "en":
             title = f"[{brand}] Backup sync failed closed ({stage})"
+            reason_display = clean_reason or "unknown error"
             body = (
-                f"Continuity backup failed during stage '{stage}': {reason}. "
+                f"Continuity backup failed during stage '{stage}': {reason_display}. "
                 "All unverified archive artifacts were removed and nothing was uploaded."
             )
         else:
             title = f"[{brand}] 归档备份失败已安全中止（{stage}）"
+            reason_display = clean_reason or "未知错误"
             body = (
-                f"延续备份在 '{stage}' 阶段失败：{reason}。"
+                f"延续备份在 '{stage}' 阶段失败：{reason_display}。"
                 "所有未通过校验的归档产物已立即删除，未执行上传。"
             )
         return NotifyEvent(

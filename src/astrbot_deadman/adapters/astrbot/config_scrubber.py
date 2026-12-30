@@ -995,6 +995,19 @@ def scrub_known_indicators_in_text(
     return current, reasons
 
 
+def _harvest_os_username_from_path(value: Any, harvested_os_usernames: Set[str]) -> None:
+    """Extract an OS username from a structured filesystem path configuration field."""
+    if not isinstance(value, str) or not value.strip():
+        return
+    for path_re in (_WINDOWS_HOME_RE, _MACOS_HOME_RE, _LINUX_HOME_RE):
+        match = path_re.search(value)
+        if match:
+            uname = match.group(1).strip()
+            if uname:
+                harvested_os_usernames.add(uname)
+            return
+
+
 def scrub_os_home_paths(
     text: str,
     *,
@@ -1037,7 +1050,11 @@ def scrub_os_home_paths(
             if preserve_placeholder_users and uname_lower in BENIGN_DOC_PLACEHOLDER_USERS:
                 return match.group(0)
             hit_flag = True
-            if harvested_os_usernames is not None and uname:
+            if (
+                harvested_os_usernames is not None
+                and uname
+                and uname_lower not in BENIGN_DOC_PLACEHOLDER_USERS
+            ):
                 harvested_os_usernames.add(uname)
             return "<REDACTED_PATH>"
 
@@ -1372,7 +1389,11 @@ class CompiledTextScrubber:
                         if _preserve and uname_lower in BENIGN_DOC_PLACEHOLDER_USERS:
                             return match.group(0)
                         hit_flag = True
-                        if harvested_os_usernames_sink is not None and uname:
+                        if (
+                            harvested_os_usernames_sink is not None
+                            and uname
+                            and uname_lower not in BENIGN_DOC_PLACEHOLDER_USERS
+                        ):
                             harvested_os_usernames_sink.add(uname)
                         return "<REDACTED_PATH>"
 
@@ -2352,6 +2373,7 @@ def scrub_astrbot_main_config(
             ssl_cfg = dash["ssl"]
             for sfield in ("cert_file", "key_file", "ca_certs"):
                 if _is_non_empty_value(ssl_cfg.get(sfield)):
+                    _harvest_os_username_from_path(ssl_cfg.get(sfield), harvested_os_usernames)
                     _record_redaction(
                         redactions,
                         file_path=file_path,
@@ -2467,6 +2489,8 @@ def scrub_astrbot_main_config(
     ):
         if _is_non_empty_value(data.get(top_key)):
             raw_val = str(data[top_key])
+            if top_key == "backup_dir":
+                _harvest_os_username_from_path(raw_val, harvested_os_usernames)
             host = _extract_host(raw_val)
             if host and not _is_official_host(host, official_hosts):
                 harvested_relay_hosts.add(host)

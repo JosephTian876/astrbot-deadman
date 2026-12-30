@@ -957,7 +957,7 @@ class ScrubContext:
             custom_denylist=self.custom_denylist,
             harvested_secrets=self.harvested_secrets,
             relay_hosts=self.all_relay_hosts(),
-            os_usernames=self.os_usernames,
+            os_usernames=self.all_os_usernames(),
             private_chat_policy=self.private_chat_policy,
             retained_private_umos=self.retained_private_umos,
             private_whitelist=self.private_whitelist,

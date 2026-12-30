@@ -667,6 +667,8 @@ def _scrub_text_with_harvest(
         kwargs["relay_hosts"] = relay_set
     elif "harvested_relay_hosts" in params:
         kwargs["harvested_relay_hosts"] = relay_set
+    if "os_usernames" in params:
+        kwargs["os_usernames"] = _filter_os_usernames(harvested_os_usernames)
     if "private_chat_policy" in params:
         kwargs["private_chat_policy"] = private_chat_policy
     if "private_whitelist" in params:
@@ -2177,9 +2179,90 @@ class AstrBotAdapter(ArchiveAdapter):
             )
             kb_exported_count = len(exported_kb_ids)
 
-            # 4. Plugin code directories -> directories/plugins/<name>/...
+            # Initialize per-plugin dispositions in discovery order before staging data & code.
+            plugin_dispositions: Dict[str, Dict[str, Any]] = {
+                plugin.plugin_id: {"policy": plugin.effective_policy}
+                for plugin in ctx.summary.plugins
+            }
+
+            # 4. Plugin data directories -> directories/plugin_data/<name>/... (strict 4-tier)
+            _emit_progress(progress_cb, "plugin_data", "Applying 4-tier plugin data policies")
+            for plugin in ctx.summary.plugins:
+                pid = plugin.plugin_id
+                policy = plugin.effective_policy
+                src_data = ctx.plugin_data_dirs.get(pid)
+                if src_data is not None and src_data.is_dir():
+                    try:
+                        ensure_within_root(src_data, ctx.data_dir)
+                    except SecurityPathError:
+                        src_data = None
+                dir_name = src_data.name if src_data is not None else pid
+                dst_data = staging_dir / "directories" / "plugin_data" / dir_name
+                data_rep = scrub_plugin_data(
+                    pid,
+                    policy,
+                    src_data,
+                    dst_data,
+                    ctx=scrub_ctx,
+                    rule=ctx.matched_rules.get(pid),
+                    allowed_root=ctx.data_dir,
+                )
+                if dst_data.is_dir() and not any(dst_data.rglob("*")):
+                    shutil.rmtree(dst_data, ignore_errors=True)
+                plugin_dispositions[pid]["data_action"] = data_rep.action
+                plugin_dispositions[pid]["data_files"] = data_rep.files_copied
+                plugin_dispositions[pid]["sqlite_scrubbed"] = data_rep.sqlite_scrubbed
+
+            # Sync harvested indicators from main_db, KBs, and plugin_data before staging extras.
+            harvested_secrets.update(scrub_ctx.harvested_secrets)
+            if hasattr(scrub_ctx, "harvested_relay_hosts"):
+                harvested_relay_hosts.update(scrub_ctx.harvested_relay_hosts)
+            harvested_os_usernames.update(scrub_ctx.harvested_os_usernames)
+
+            # 5. Optional directories/t2i_templates/ & directories/skills/
+            _emit_progress(progress_cb, "extras", "Staging t2i_templates and skills")
+            for extra_name in ("t2i_templates", "skills"):
+                _stage_extra_directory(
+                    src_dir=ctx.data_dir / extra_name,
+                    root_dir=ctx.data_dir,
+                    dst_dir=staging_dir / "directories" / extra_name,
+                    archive_prefix=f"directories/{extra_name}",
+                    scrub_ctx=scrub_ctx,
+                    redactions=all_redactions,
+                    harvested_secrets=harvested_secrets,
+                    harvested_relay_hosts=harvested_relay_hosts,
+                    harvested_os_usernames=harvested_os_usernames,
+                )
+
+            # Merge all redactions & harvested indicators discovered across DB, KB, plugin_data,
+            # and extras, then refresh filtered sets BEFORE scrubbing plugin code so scrubber
+            # and auditor operate on the exact same signal sets (zero build-stage harvest skew).
+            all_redactions.extend(scrub_ctx.redactions)
+            harvested_secrets.update(scrub_ctx.harvested_secrets)
+            if hasattr(scrub_ctx, "harvested_relay_hosts"):
+                harvested_relay_hosts.update(scrub_ctx.harvested_relay_hosts)
+            harvested_os_usernames.update(scrub_ctx.harvested_os_usernames)
+
+            filtered_secrets = _filter_harvested_secrets(harvested_secrets)
+            filtered_relay_hosts = _filter_relay_hosts(
+                harvested_relay_hosts,
+                cfg.archive.astrbot.extra_official_api_hosts,
+            )
+            filtered_os_usernames = _filter_os_usernames(harvested_os_usernames)
+
+            scrub_ctx.harvested_secrets.update(filtered_secrets)
+            scrub_ctx.harvested_os_usernames.update(filtered_os_usernames)
+            if hasattr(scrub_ctx, "os_usernames"):
+                scrub_ctx.os_usernames.update(filtered_os_usernames)
+            if hasattr(scrub_ctx, "relay_hosts"):
+                scrub_ctx.relay_hosts.update(filtered_relay_hosts)
+            if hasattr(scrub_ctx, "harvested_relay_hosts"):
+                scrub_ctx.harvested_relay_hosts.update(filtered_relay_hosts)
+            if hasattr(scrub_ctx, "invalidate_scrub_cache"):
+                scrub_ctx.invalidate_scrub_cache()
+
+            # 6. Plugin code directories -> directories/plugins/<name>/...
             _emit_progress(progress_cb, "plugins", "Sanitizing plugin code directories")
-            plugin_dispositions: Dict[str, Dict[str, Any]] = {}
             try:
                 code_fn_params = inspect.signature(sanitize_plugin_code_dir).parameters
             except (TypeError, ValueError):
@@ -2187,7 +2270,6 @@ class AstrBotAdapter(ArchiveAdapter):
             for plugin in ctx.summary.plugins:
                 pid = plugin.plugin_id
                 policy = plugin.effective_policy
-                plugin_dispositions[pid] = {"policy": policy}
                 if policy == "exclude":
                     continue
                 src_code = ctx.plugin_code_dirs.get(pid)
@@ -2227,54 +2309,6 @@ class AstrBotAdapter(ArchiveAdapter):
                     )
                     plugin_dispositions[pid]["code_files"] = code_rep.files_copied
                     plugin_dispositions[pid]["code_skipped"] = code_rep.files_skipped
-
-            # 5. Plugin data directories -> directories/plugin_data/<name>/... (strict 4-tier)
-            _emit_progress(progress_cb, "plugin_data", "Applying 4-tier plugin data policies")
-            for plugin in ctx.summary.plugins:
-                pid = plugin.plugin_id
-                policy = plugin.effective_policy
-                src_data = ctx.plugin_data_dirs.get(pid)
-                if src_data is not None and src_data.is_dir():
-                    try:
-                        ensure_within_root(src_data, ctx.data_dir)
-                    except SecurityPathError:
-                        src_data = None
-                dir_name = src_data.name if src_data is not None else pid
-                dst_data = staging_dir / "directories" / "plugin_data" / dir_name
-                data_rep = scrub_plugin_data(
-                    pid,
-                    policy,
-                    src_data,
-                    dst_data,
-                    ctx=scrub_ctx,
-                    rule=ctx.matched_rules.get(pid),
-                    allowed_root=ctx.data_dir,
-                )
-                if dst_data.is_dir() and not any(dst_data.rglob("*")):
-                    shutil.rmtree(dst_data, ignore_errors=True)
-                plugin_dispositions[pid]["data_action"] = data_rep.action
-                plugin_dispositions[pid]["data_files"] = data_rep.files_copied
-                plugin_dispositions[pid]["sqlite_scrubbed"] = data_rep.sqlite_scrubbed
-
-            # 6. Optional directories/t2i_templates/ & directories/skills/
-            _emit_progress(progress_cb, "extras", "Staging t2i_templates and skills")
-            for extra_name in ("t2i_templates", "skills"):
-                _stage_extra_directory(
-                    src_dir=ctx.data_dir / extra_name,
-                    root_dir=ctx.data_dir,
-                    dst_dir=staging_dir / "directories" / extra_name,
-                    archive_prefix=f"directories/{extra_name}",
-                    scrub_ctx=scrub_ctx,
-                    redactions=all_redactions,
-                    harvested_secrets=harvested_secrets,
-                    harvested_relay_hosts=harvested_relay_hosts,
-                    harvested_os_usernames=harvested_os_usernames,
-                )
-
-            # Merge redactions & harvested indicators recorded inside ScrubContext.
-            all_redactions.extend(scrub_ctx.redactions)
-            harvested_secrets.update(scrub_ctx.harvested_secrets)
-            harvested_os_usernames.update(scrub_ctx.harvested_os_usernames)
 
             # 7. Build official AstrBot v1.1 manifest.json (AstrBotImporter.pre_check compatible).
             _emit_progress(progress_cb, "manifest", "Generating manifest.json (v1.1)")

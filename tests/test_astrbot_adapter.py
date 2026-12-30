@@ -1738,3 +1738,270 @@ def test_r3_plugin_config_scrubs_private_only_session_ids_and_webchat_cids(
 
     report = adapter.audit(result, cfg, workdir)
     assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]
+
+
+def test_placeholder_os_usernames_in_db_do_not_pollute_harvest_or_break_plugin_code(
+    tmp_path: Path,
+) -> None:
+    """Free-form DB paths with placeholder usernames scrub cleanly without poisoning Gate 6."""
+    from astrbot_deadman.adapters.astrbot.config_scrubber import (
+        CompiledTextScrubber,
+        scrub_os_home_paths,
+    )
+
+    # 1. Unit verification: scrub_os_home_paths & CompiledTextScrubber redact placeholders when
+    #    preserve_placeholder=False WITHOUT adding them to harvested_os_usernames.
+    win_user_path = "C:\\" + "Users\\" + "user\\Documents\\notes.txt"
+    linux_ubuntu_path = "/home/" + "ubuntu/workspace/demo.py"
+    win_real_path = "C:\\" + "Users\\" + "devworker99\\secret.txt"
+
+    sink_direct: set[str] = set()
+    scrubbed_direct, reasons_direct = scrub_os_home_paths(
+        f"Win={win_user_path} Lin={linux_ubuntu_path} Real={win_real_path}",
+        harvested_os_usernames=sink_direct,
+        preserve_placeholder_users=False,
+    )
+    assert win_user_path not in scrubbed_direct
+    assert linux_ubuntu_path not in scrubbed_direct
+    assert win_real_path not in scrubbed_direct
+    assert scrubbed_direct.count("<REDACTED_PATH>") == 3
+    assert reasons_direct
+    assert sink_direct == {"devworker99"}
+
+    sink_compiled: set[str] = set()
+    compiled = CompiledTextScrubber(preserve_placeholder_home_paths=False)
+    scrubbed_compiled, reasons_compiled = compiled.scrub(
+        f"Win={win_user_path} Lin={linux_ubuntu_path} Real={win_real_path}",
+        harvested_os_usernames_sink=sink_compiled,
+    )
+    assert win_user_path not in scrubbed_compiled
+    assert linux_ubuntu_path not in scrubbed_compiled
+    assert win_real_path not in scrubbed_compiled
+    assert scrubbed_compiled.count("<REDACTED_PATH>") == 3
+    assert reasons_compiled
+    assert sink_compiled == {"devworker99"}
+
+    # 2. End-to-end: whitelisted group conversation_events contains placeholder Win/Linux home
+    #    paths while plugin code contains benign fallback paths.
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    plugin_dir = env["data_dir"] / "plugins" / "astrbot_plugin_placeholder_paths"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    benign_qq_path = "/home/" + "user/.config/QQ"
+    benign_ubuntu_path = "/home/" + "ubuntu/.config/demo"
+    (plugin_dir / "config.py").write_text(
+        f'NAPCAT_KNOWN_DESTS = ["{benign_qq_path}"]\n'
+        f'FALLBACK_ROOTS = ["{benign_ubuntu_path}"]\n',
+        encoding="utf-8",
+    )
+
+    event_payload = json.dumps(
+        {
+            "role": "user",
+            "content": f"Example paths {win_user_path} and {linux_ubuntu_path}",
+        }
+    )
+    with closing(sqlite3.connect(str(env["data_dir"] / "data_v4.db"))) as conn:
+        conn.execute(
+            "INSERT INTO conversation_events VALUES "
+            "(1, 6, 'ev-ph-1', 'message.appended', 1, ?, NULL)",
+            (event_payload,),
+        )
+        conn.commit()
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    adapter = AstrBotAdapter()
+    workdir = tmp_path / "work"
+    result = adapter.build(cfg, workdir, tmp_path / "output")
+
+    with zipfile.ZipFile(result.primary_archive, "r") as zf:
+        main_db_text = zf.read("databases/main_db.json").decode("utf-8")
+        assert win_user_path not in main_db_text
+        assert linux_ubuntu_path not in main_db_text
+        assert "<REDACTED_PATH>" in main_db_text
+
+        staged_plugin = zf.read(
+            "directories/plugins/astrbot_plugin_placeholder_paths/config.py"
+        ).decode("utf-8")
+        assert benign_qq_path in staged_plugin
+        assert benign_ubuntu_path in staged_plugin
+
+    report = adapter.audit(result, cfg, workdir)
+    assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]
+    assert report.total_hits == 0
+
+
+def test_db_discovered_real_os_username_scrubbed_from_plugin_code_in_aligned_order(
+    tmp_path: Path,
+) -> None:
+    """Real non-placeholder OS username & secret found ONLY in DB also scrub plugin code."""
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    real_uname = "devworker99"
+    db_win_path = "C:\\" + "Users\\" + real_uname + "\\private\\notes.txt"
+    plugin_lin_path = "/home/" + real_uname + "/app/data"
+    plugin_tilde_path = "~" + real_uname + "/.cache/plugin"
+    db_only_secret = "sk" + "-proj-DbOnlyDiscoveredSecretToken987654321"
+
+    # Seed real username and secret ONLY in data_v4.db (absent from cmd_config & plugin configs).
+    event_payload = json.dumps(
+        {
+            "role": "user",
+            "content": f"Stored at {db_win_path} using token {db_only_secret}",
+        }
+    )
+    with closing(sqlite3.connect(str(env["data_dir"] / "data_v4.db"))) as conn:
+        conn.execute(
+            "INSERT INTO conversation_events VALUES "
+            "(1, 7, 'ev-real-1', 'message.appended', 1, ?, NULL)",
+            (event_payload,),
+        )
+        conn.commit()
+
+    # Plugin code references the same real username (both /home/ and tilde ~user) and secret.
+    plugin_dir = env["data_dir"] / "plugins" / "astrbot_plugin_real_user_ref"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "main.py").write_text(
+        f'DATA_DIR = "{plugin_lin_path}"\n'
+        f'CACHE_DIR = "{plugin_tilde_path}"\n'
+        f'FALLBACK_TOKEN = "{db_only_secret}"\n',
+        encoding="utf-8",
+    )
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    adapter = AstrBotAdapter()
+    workdir = tmp_path / "work"
+    result = adapter.build(cfg, workdir, tmp_path / "output")
+
+    with zipfile.ZipFile(result.primary_archive, "r") as zf:
+        main_db_text = zf.read("databases/main_db.json").decode("utf-8")
+        assert real_uname not in main_db_text
+        assert db_only_secret not in main_db_text
+
+        staged_plugin = zf.read(
+            "directories/plugins/astrbot_plugin_real_user_ref/main.py"
+        ).decode("utf-8")
+        assert real_uname not in staged_plugin
+        assert plugin_lin_path not in staged_plugin
+        assert plugin_tilde_path not in staged_plugin
+        assert db_only_secret not in staged_plugin
+        assert staged_plugin.count("<REDACTED_PATH>") == 2
+        assert "<REDACTED_SECRET>" in staged_plugin
+
+    report = adapter.audit(result, cfg, workdir)
+    assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]
+    assert report.total_hits == 0
+
+
+def test_explicit_placeholder_host_username_still_scrubbed_and_enforced_by_gate6(
+    tmp_path: Path,
+) -> None:
+    """When host's explicit OS username IS literally 'user', plugin code scrubs & Gate 6 catches."""
+    from astrbot_deadman.adapters.astrbot.config_scrubber import (
+        CompiledTextScrubber,
+        scrub_os_home_paths,
+        scrub_plugin_config,
+    )
+
+    qq_user_path = "/home/" + "user/.config/QQ"
+    win_host_backup = "C:\\" + "Users\\" + "user\\backups"
+
+    # Structured plugin config path fields (Layer 2f) still harvest explicit placeholder host user.
+    plug_path_res = scrub_plugin_config(
+        {"workspace_path": win_host_backup},
+        file_path="directories/config/sample_plugin_config.json",
+    )
+    assert plug_path_res.data["workspace_path"] == ""
+    assert "user" in plug_path_res.harvested_os_usernames
+
+    # 1. Explicit os_usernames={"user"} overrides preserve_placeholder and still harvests "user".
+    sink_direct: set[str] = set()
+    scrubbed_direct, reasons_direct = scrub_os_home_paths(
+        f'PATH = "{qq_user_path}"',
+        os_usernames={"user"},
+        harvested_os_usernames=sink_direct,
+        preserve_placeholder_users=True,
+    )
+    assert qq_user_path not in scrubbed_direct
+    assert "<REDACTED_PATH>" in scrubbed_direct
+    assert reasons_direct
+    assert sink_direct == {"user"}
+
+    sink_compiled: set[str] = set()
+    compiled = CompiledTextScrubber(
+        os_usernames={"user"},
+        preserve_placeholder_home_paths=True,
+    )
+    scrubbed_compiled, reasons_compiled = compiled.scrub(
+        f'PATH = "{qq_user_path}"',
+        harvested_os_usernames_sink=sink_compiled,
+    )
+    assert qq_user_path not in scrubbed_compiled
+    assert "<REDACTED_PATH>" in scrubbed_compiled
+    assert reasons_compiled
+    assert sink_compiled == {"user"}
+
+    # 2. End-to-end: structured config path field in cmd_config.json reveals host OS user "user".
+    env = _create_synthetic_astrbot_fixture(tmp_path)
+    cmd_cfg_path = env["data_dir"] / "cmd_config.json"
+    cmd_cfg = json.loads(cmd_cfg_path.read_text(encoding="utf-8"))
+    cmd_cfg["backup_dir"] = win_host_backup
+    cmd_cfg_path.write_text(json.dumps(cmd_cfg, indent=2), encoding="utf-8")
+
+    plugin_dir = env["data_dir"] / "plugins" / "astrbot_plugin_host_user_check"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    plugin_rel = "directories/plugins/astrbot_plugin_host_user_check/config.py"
+    raw_plugin_code = f'NAPCAT_PATH = "{qq_user_path}"\n'
+    (plugin_dir / "config.py").write_text(raw_plugin_code, encoding="utf-8")
+
+    cfg = _make_astrbot_config(tmp_path, env)
+    adapter = AstrBotAdapter()
+    workdir = tmp_path / "work"
+    result = adapter.build(cfg, workdir, tmp_path / "output")
+
+    with zipfile.ZipFile(result.primary_archive, "r") as zf:
+        staged_plugin = zf.read(plugin_rel).decode("utf-8")
+        assert qq_user_path not in staged_plugin
+        assert "<REDACTED_PATH>" in staged_plugin
+
+    report = adapter.audit(result, cfg, workdir)
+    assert report.passed is True, [g.to_dict() for g in report.gates if not g.passed]
+    assert report.total_hits == 0
+
+    # 3. Security verification: if an archive leaks /home/user/.config/QQ when host OS user is
+    #    explicitly "user", Gate 6 MUST fail closed!
+    tampered_zip = tmp_path / "output" / "tampered-host-user.zip"
+    with (
+        zipfile.ZipFile(result.primary_archive, "r") as zin,
+        zipfile.ZipFile(tampered_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+    ):
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        tampered_bytes = raw_plugin_code.encode("utf-8")
+        manifest["checksums"][plugin_rel] = (
+            f"sha256:{hashlib.sha256(tampered_bytes).hexdigest()}"
+        )
+        for info in zin.infolist():
+            if info.filename == plugin_rel:
+                zout.writestr(plugin_rel, tampered_bytes)
+            elif info.filename == "manifest.json":
+                zout.writestr(
+                    "manifest.json",
+                    json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                )
+            else:
+                zout.writestr(info, zin.read(info.filename))
+
+    tampered_result = result.__class__(
+        adapter_id=result.adapter_id,
+        artifacts=[tampered_zip],
+        primary_archive=tampered_zip,
+        is_split=False,
+        encrypted=False,
+        checksums_path=result.checksums_path,
+        audit_report_path=tmp_path / "output" / "tampered-audit-report.json",
+        restore_guide_path=result.restore_guide_path,
+    )
+    tampered_report = adapter.audit(tampered_result, cfg, workdir)
+    assert tampered_report.passed is False
+    gate6 = next(g for g in tampered_report.gates if g.gate_id == "gate_os_paths_and_denylist")
+    assert gate6.passed is False
+    assert gate6.hits >= 2
+
