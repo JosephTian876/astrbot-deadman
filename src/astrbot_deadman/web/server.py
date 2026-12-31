@@ -1169,8 +1169,16 @@ class SlidingWindowRateLimiter:
                 self._prune_expired_locked(cutoff, ts)
                 if len(self._buckets) > self._max_buckets:
                     overflow = len(self._buckets) - self._max_buckets
-                    for old_k in list(self._buckets.keys())[:overflow]:
-                        self._buckets.pop(old_k, None)
+                    # Evict by most-recent activity inside each bucket, NOT by
+                    # dict insertion order: a long-lived but still-active key
+                    # inserted early would otherwise lose its rate-limit state
+                    # (fresh budget) on every overflow eviction.
+                    ranked = sorted(
+                        self._buckets.items(),
+                        key=lambda kv: max(kv[1]) if kv[1] else 0.0,
+                    )
+                    for stale_key, _ in ranked[:overflow]:
+                        self._buckets.pop(stale_key, None)
 
             bucket = self._buckets.get(key)
             if bucket is None:
